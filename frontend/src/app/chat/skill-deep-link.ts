@@ -12,7 +12,7 @@ export type SkillDeepLinkOptions = {
   readonly urlNavigator: UrlNavigator
   /** `refused` leaves the link to be tried again. */
   readonly send: (text: string) => 'sent' | 'empty' | 'refused' | 'dropped-closed'
-  /** The preset deep link, for a `?prompt=` no skill answers to (FR-PROMPT-008). */
+  /** The preset deep link, for a `?prompt=` no skill answers to. */
   readonly legacy: {
     tryAutoSend(ready: boolean): void
     readonly catalog: { readonly presets: readonly { readonly id: string }[] }

@@ -7,7 +7,7 @@ import { PromptCatalogStore } from '@/domains/prompt-catalog/application/prompt-
 import type { UrlNavigator } from '@/domains/prompt-catalog/application/ports'
 import { parsePromptCatalog } from '@/domains/prompt-catalog/domain/public'
 
-// SPEC-013 §3: the anti-corruption boundary — the prompt-catalog store hands over a composed
+// The anti-corruption boundary — the prompt-catalog store hands over a composed
 // prompt and never touches the messaging store beyond calling `send`.
 const createPromptCatalog = (
   bootstrap: ChatBootstrap,
@@ -17,7 +17,7 @@ const createPromptCatalog = (
 ): PromptCatalogStore => {
   const catalog = parsePromptCatalog(bootstrap.presetPrompts, bootstrap.variables)
 
-  // FR-PROMPT-004a: parse-time diagnostics (an uncompilable `validate` regex) are data until now —
+  // Parse-time diagnostics (an uncompilable `validate` regex) are data until now —
   // this is the one place they're actually logged, once each, at startup.
   for (const diagnostic of catalog.diagnostics) {
     logger.warn('prompt_catalog_diagnostic', { message: diagnostic })

@@ -29,7 +29,7 @@ export type AdminStoreParts = {
   readonly skillCatalogGateway: SkillCatalogGateway
 }
 
-// The HTTP-backed admin stores (SPEC-016 §3): request/response reads rather than live socket
+// The HTTP-backed admin stores: request/response reads rather than live socket
 // sessions, so they are built together off the same client. The user-facing skill catalog rides
 // along only to keep the container small.
 export const createAdminStores = (bootstrap: ChatBootstrap, parts: AdminStoreParts) => {

@@ -2,7 +2,7 @@ import type { ConversationId } from '@/shared/kernel/branded'
 
 import type { Turn } from '@/domains/messaging/domain/turn'
 
-/** FR-MSG-032: a turn this session sent has just resolved with a reply the user can read. */
+/** A turn this session sent has just resolved with a reply the user can read. */
 export type SettledReply = {
   readonly outcome: 'answered' | 'failed'
   readonly text: string
@@ -15,7 +15,7 @@ export const settledReplyOf = (turn: Turn | undefined): SettledReply | null =>
     ? null
     : { outcome: turn.status, text: turn.response.raw, conversationId: turn.conversationId }
 
-// FR-MSG-032. Only a pending turn settling counts: transients, abandoned turns and loaded
+// Only a pending turn settling counts: transients, abandoned turns and loaded
 // history are not a reply the user is waiting on.
 export class ReplyAnnouncer {
   readonly #listeners = new Set<(reply: SettledReply) => void>()
