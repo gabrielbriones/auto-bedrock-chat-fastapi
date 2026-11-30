@@ -1,7 +1,5 @@
-import { X } from 'lucide-react'
 import { useEffect, useId, useRef, type KeyboardEvent } from 'react'
 
-import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
@@ -46,8 +44,9 @@ function ParameterControl({ parameter, value, disabled, onValue, onKeyDown, inpu
       type={parameter.inputType === 'number' ? 'number' : 'text'}
       {...(parameter.inputType === 'number' ? { step: 'any' } : {})}
       value={value}
-      placeholder={parameter.placeholder}
+      placeholder={parameter.label || parameter.name}
       onChange={(event) => onValue(event.target.value)}
+      className="h-7 w-[22rem] min-w-0 max-w-full rounded-md border-0 bg-foreground/10 px-2 text-sm shadow-none focus-visible:ring-1 focus-visible:ring-ring/50 dark:bg-foreground/10"
     />
   )
 }
@@ -57,10 +56,9 @@ function ParameterField(props: FieldProps) {
   const { parameter } = props
 
   return (
-    <div className={parameter.inputType === 'checkbox' ? 'flex items-center gap-2' : 'flex min-w-0 flex-col gap-1'}>
-      <label htmlFor={id} className="text-xs font-medium text-muted-foreground">
+    <div className="flex min-w-0 items-center gap-2">
+      <label htmlFor={id} className={parameter.inputType === 'checkbox' ? 'text-xs font-medium text-muted-foreground' : 'sr-only'}>
         {parameter.label || parameter.name}
-        {parameter.required && <span aria-hidden="true"> *</span>}
       </label>
       <ParameterControl {...props} id={id} />
     </div>
@@ -80,7 +78,12 @@ export function SkillParameterForm({ skill, disabled, onValue, onCancel }: Skill
   const fields = parameterFields(skill.option)
   const first = useRef<HTMLElement | null>(null)
   const onKeyDown = (event: KeyboardEvent<HTMLElement>) => {
-    if (event.key === 'Escape') {
+    const emptyFirstInput =
+      event.key === 'Backspace' &&
+      event.currentTarget === first.current &&
+      event.currentTarget instanceof HTMLInputElement &&
+      event.currentTarget.value === ''
+    if (event.key === 'Escape' || emptyFirstInput) {
       event.preventDefault()
       onCancel()
     }
@@ -91,16 +94,10 @@ export function SkillParameterForm({ skill, disabled, onValue, onCancel }: Skill
   }, [skill.option.name])
 
   return (
-    <div role="group" aria-label={COPY.parameters(skill.option.name)} className="flex flex-col gap-2 rounded-lg bg-muted/50 p-2">
-      <div className="flex min-w-0 items-center gap-2">
-        <span className="rounded-md bg-primary/10 px-2 py-0.5 font-mono text-xs font-medium text-primary">/{skill.option.name}</span>
-        <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{skill.option.description || skill.option.title}</span>
-        <Button type="button" variant="ghost" size="icon-xs" aria-label={COPY.cancel} onClick={onCancel}>
-          <X aria-hidden="true" />
-        </Button>
-      </div>
+    <div role="group" aria-label={COPY.parameters(skill.option.name)} className="flex min-w-0 items-center gap-3 px-2 pt-1">
+      <span className="shrink-0 font-mono text-xs font-semibold text-blue-600 dark:text-blue-400">/{skill.option.name}</span>
       {fields.length > 0 && (
-        <div className="grid gap-2 sm:grid-cols-2">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
           {fields.map((parameter, index) => (
             <ParameterField
               key={parameter.name}
