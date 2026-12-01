@@ -159,26 +159,40 @@ message with `//` to send a leading slash as plain text.
 
 While a turn is running, the server keeps reading the socket: `ping` and the
 `conversation_*` frames are answered straight away, so a long tool-calling turn
-does not starve a client heartbeat. Only one turn runs per connection; a second
-`chat` sent before the first turn's `ai_response` is refused with an `error`
-frame (one sent after it is accepted, even while the server is still recording
-the previous turn). A `clear` sent while a turn is running on that conversation
+does not starve a client heartbeat. One turn runs per conversation: a second
+`chat` into a conversation sent before that conversation's `ai_response` is
+refused with an `error` frame whose `code` is `reply_in_progress` (one sent after
+it is accepted, even while the server is still recording the previous turn). A
+`chat` into a **different** conversation of the same connection starts its own
+turn, which runs in parallel with the first. The number of running turns is
+capped per user (`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER`, default 6), however
+many connections they run in (an unverified connection counts its own); a `chat`
+over the limit is refused with an `error` frame whose `code` is `parallel_reply_limit`,
+and is accepted again once one of the running turns has answered. Without
+conversation persistence a connection has a single conversation, so it runs one
+turn at a time.
+A `clear` sent while a turn is running on that conversation
 is refused with a `conversation_error` whose `code` is `turn_in_progress`, since
 the running turn would otherwise restore the cleared history when it finishes.
 If the client disconnects mid-turn, the turn still finishes and is checkpointed —
 reload the conversation to see the answer.
 
 A turn keeps running if the client opens another conversation meanwhile, so its
-progress (`typing`) and `ai_response` frames — including the error variant —
-carry the turn's `conversation_id` (`null` without conversation persistence).
-Ignore those that don't match the conversation on screen; the answer is in that
-conversation's history when it is reloaded.
+progress (`typing`, `tool_call_*`), `ai_response` (including the error variant),
+`usage_updated` and turn `error` frames carry the turn's `conversation_id`
+(`null` without conversation persistence, and on the first `typing` of a turn
+that creates its conversation, which is sent again with the new id once the
+conversation exists). Route each one to its conversation and ignore
+those for conversations not on screen; the answer is in that conversation's
+history when it is reloaded. A refusal's `error` frame names the conversation
+the refused `chat` was for.
 
 Other connections of the same user that have the conversation open (another tab
 or window) follow the turn too: see
 [Running turns in other tabs](conversation-persistence#running-turns-in-other-tabs).
 A `chat` sent into a conversation whose turn is still running, from any of the
-user's connections, is refused with an `error` frame, followed by a replay of the
+user's connections, is refused with an `error` frame (`code`: `reply_in_progress`),
+followed by a replay of the
 running turn (`turn_started` and its frames so far) so the client can follow it.
 
 **Authenticate session:**
@@ -367,11 +381,13 @@ turn's remaining AI calls (currently the conversation title on the turn that
 created a conversation) have finished. `message_id` matches the earlier
 `ai_response.message_id`; `usage` has the same shape with `final: true` and
 replaces the earlier totals. Sent whether or not a title was generated.
+`conversation_id` is the turn's conversation, like on its `ai_response`.
 
 ```json
 {
   "type": "usage_updated",
   "message_id": "f1c2…",
+  "conversation_id": "b16d7f4e-…",
   "usage": {
     "input_tokens": 1410,
     "output_tokens": 288,
@@ -430,7 +446,7 @@ user's connections made the delete; the reply to this connection's own
 **Typing indicator:**
 
 ```json
-{ "type": "typing", "message": "AI is thinking...", "timestamp": "..." }
+{ "type": "typing", "message": "AI is thinking...", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 { "type": "typing", "message": "Calling get_jobs... (1/1)", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
 
@@ -457,7 +473,12 @@ required arguments, or a call skipped by `max_tool_calls`.
 
 ```json
 { "type": "error", "message": "Error description" }
+{ "type": "error", "code": "parallel_reply_limit", "message": "You already have 6 replies running. Wait for one to finish before starting another.", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
+
+`code` is present on a refused `chat` (`reply_in_progress`, `parallel_reply_limit`, `invalid_message`); the
+refused message started no turn, and any turn already running is unaffected. `conversation_id`, when present,
+names the conversation the error belongs to; a turn's `error` without a `code` means that turn has ended.
 
 ---
 

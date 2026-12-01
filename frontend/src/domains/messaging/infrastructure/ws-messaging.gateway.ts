@@ -283,7 +283,8 @@ const toMessagingEvent = (frame: ServerFrame): MessagingEvent | null => {
 }
 
 // The conversation a frame belongs to, for the frames that are scoped to one. A turn keeps running
-// after the user switches away (XMGPLAT-11999), so its progress and answer are scoped like history.
+// after the user switches away (XMGPLAT-11999), and replies of several conversations run at once
+// (XMGPLAT-12310), so their progress, answer, error and usage are scoped like history.
 const conversationOf = (frame: ServerFrame): string | null => {
   switch (frame.type) {
     case 'typing':
@@ -291,6 +292,8 @@ const conversationOf = (frame: ServerFrame): string | null => {
     case 'tool_call_start':
     case 'tool_call_end':
     case 'ai_response':
+    case 'error':
+    case 'usage_updated':
     case 'conversation_loaded':
     case 'conversation_error':
       return frame.conversation_id ?? null

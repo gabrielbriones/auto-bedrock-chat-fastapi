@@ -418,6 +418,22 @@ describe('ServerFrameSchema', () => {
     expect(ServerFrameSchema.safeParse({ ...frame, in_progress: 'yes' }).success).toBe(false)
   })
 
+  // XMGPLAT-12310: a refused chat carries a code, and a reply's error and final usage its conversation.
+  it('accepts error and usage_updated frames scoped to a conversation', () => {
+    const error = { type: 'error', timestamp: '2026-12-01T12:00:00Z', message: 'Too many replies' }
+    const usage = { type: 'usage_updated', timestamp: '2026-12-01T12:00:00Z', message_id: 'm-1', usage: {} }
+
+    expect(ServerFrameSchema.safeParse(error).success).toBe(true)
+    expect(
+      ServerFrameSchema.safeParse({ ...error, code: 'parallel_reply_limit', conversation_id: null }).success,
+    ).toBe(true)
+    expect(ServerFrameSchema.safeParse({ ...error, code: 'reply_in_progress', conversation_id: 'c-1' }).success).toBe(
+      true,
+    )
+    expect(ServerFrameSchema.safeParse({ ...usage, conversation_id: 'c-1' }).success).toBe(true)
+    expect(ServerFrameSchema.safeParse({ ...usage, conversation_id: null }).success).toBe(true)
+  })
+
   // XMGPLAT-11970: a brand-new conversation has a null title until auto-titling runs in the
   // background. A non-nullable `title` here rejected the *entire* array for one untitled
   // conversation, silently dropping the whole roster refresh (the deep-link auto-send flow hits

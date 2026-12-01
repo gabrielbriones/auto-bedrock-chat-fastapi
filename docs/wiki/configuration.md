@@ -114,6 +114,18 @@ hit rate, latency and cost on your model, run
 A tool response over `AUTOCHAT_TOOL_RESPONSE_MAX_BYTES` is not parsed: reading stops and the tool returns a flagged
 `truncated` result. See [Tool Calling — Response Size Limit](tool-calling.md#response-size-limit).
 
+### Chat Turns
+
+| Env Variable                             | Default | Description                                                     |
+| ---------------------------------------- | ------- | --------------------------------------------------------------- |
+| `AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER` | `6`     | Replies one user may run at once, however many tabs they run in |
+
+A conversation runs one reply at a time; replies of different conversations run in parallel up to this limit,
+which bounds Bedrock cost and server load. It must be positive. Only running replies count, not open
+connections: a signed-in user's replies are counted across all of their tabs, and an unverified connection counts
+its own. The count is per process (each worker counts its own connections). A `chat` over the limit is refused with
+an `error` frame whose `code` is `parallel_reply_limit`. See [WebSocket protocol](websocket-client.md#messages-you-send).
+
 ### Session Artifacts
 
 | Env Variable                              | Default     | Description                                                                 |

@@ -289,14 +289,20 @@ def test_isolation_switching_and_reconnection():
     switched = store.activate("connection", "other-thread", "alice")
     with pytest.raises(ArtifactError):
         store.read_region(switched, handle)
+    # A reply on another conversation of the connection runs alongside: each keeps its own scope.
+    assert store.read_region(scope, handle)["text"] == "full\ntext\n"
+    store.deactivate("connection", "thread")
     with pytest.raises(ArtifactError):
         store.put(scope, "late turn", {})
+    assert store.put(switched, "other turn", {})
     restored = store.activate("connection", "thread", "alice")
     assert store.read_region(restored, handle)["text"] == "full\ntext\n"
     assert store.put(restored, "full\ntext\n", {"source": "user_message"}) == handle
     store.delete_session("connection")
     with pytest.raises(ArtifactError):
         store.put(restored, "late turn", {})
+    with pytest.raises(ArtifactError):
+        store.put(switched, "late turn", {})
     store.register_connection("connection", "alice")
     new_scope = store.activate("connection", "thread", "alice")
     with pytest.raises(ArtifactError):
@@ -384,7 +390,7 @@ def test_region_read_revalidates_after_scanning(monkeypatch, invalidate):
         if invalidate == "delete":
             store.delete_session("connection")
         elif invalidate == "switch":
-            store.activate("connection", "other", "alice")
+            store.deactivate("connection", "thread")
         else:
             clock[0] = 10
 
@@ -712,7 +718,7 @@ def test_read_bytes_revalidates_after_reading(monkeypatch, invalidate):
         if invalidate == "delete":
             store.delete_session("connection")
         elif invalidate == "switch":
-            store.activate("connection", "other", "alice")
+            store.deactivate("connection", "thread")
         else:
             clock[0] = 10
         return located

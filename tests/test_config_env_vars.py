@@ -306,6 +306,14 @@ class TestArtifactEnvVars:
                 _load_config(**{name: value})
 
 
+class TestParallelReplyEnvVars:
+    def test_positive_limit_with_default(self):
+        assert _load_config().max_parallel_replies_per_user == 6
+        assert _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="7").max_parallel_replies_per_user == 7
+        with pytest.raises(ValidationError):
+            _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="0")
+
+
 class TestSkillEnvVars:
     def test_persistence_enabled_by_default_and_can_be_disabled(self):
         assert _load_config().skills_persistence_enabled is True

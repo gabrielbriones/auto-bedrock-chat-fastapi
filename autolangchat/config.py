@@ -1151,6 +1151,21 @@ class ChatConfig(BaseSettings):
     )
 
     # ------------------------------------------------------------------
+    # Parallel replies
+    # ------------------------------------------------------------------
+
+    max_parallel_replies_per_user: int = Field(
+        default=6,
+        alias="AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER",
+        ge=1,
+        description=(
+            "How many replies one user may run at once in this process, each in a different "
+            "conversation, regardless of how many connections (browser tabs) they run in. An "
+            "unverified connection counts only its own replies. Bounds Bedrock cost and server load."
+        ),
+    )
+
+    # ------------------------------------------------------------------
     # Conversation Storage Backend
     # ------------------------------------------------------------------
 

@@ -136,7 +136,8 @@ export const ServerFrameSchema = z.discriminatedUnion('type', [
   toolCallEndFrameSchema,
   aiResponseFrameSchema,
   usageUpdatedFrameSchema,
-  serverFrame('error').extend({ message: z.string() }),
+  // A chat refusal carries a `code`; an error of a reply carries its conversation, like its progress.
+  serverFrame('error').extend({ message: z.string(), code: z.string().optional(), conversation_id: z.string().nullable().optional() }),
   ...skillFrameSchemas,
   serverFrame('pong'),
   serverFrame('history').extend({ messages: z.array(messageSchema) }),

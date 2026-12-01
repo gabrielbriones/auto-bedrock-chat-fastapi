@@ -670,6 +670,42 @@ describe('WsMessagingGateway', () => {
     expect(events[1]).toMatchObject({ kind: 'answered', text: 'anonymous' })
   })
 
+  // XMGPLAT-12310: a reply runs in another conversation while this one has its own pending; that
+  // reply's error or final usage must not settle the one shown.
+  it('routes errors and usage updates by conversation like the rest of a reply', () => {
+    const send = jest.fn<(frame: string) => 'sent' | 'dropped-closed'>(() => 'sent')
+    let subscriber: ServerFrameSubscriber | undefined
+    const gateway = new WsMessagingGateway(
+      { send },
+      {
+        subscribe: (next) => {
+          subscriber = next
+          return () => { subscriber = undefined }
+        },
+      },
+      (conversationId) => conversationId === 'current',
+    )
+    const events: MessagingEvent[] = []
+    gateway.onEvent((event) => events.push(event))
+    const usage = { input_tokens: 10, output_tokens: 2, final: true }
+
+    subscriber?.({ type: 'error', timestamp: TIMESTAMP, message: 'elsewhere', conversation_id: 'other' })
+    subscriber?.({ type: 'usage_updated', timestamp: TIMESTAMP, message_id: 'm-9', usage, conversation_id: 'other' })
+    subscriber?.({
+      type: 'error',
+      timestamp: TIMESTAMP,
+      code: 'parallel_reply_limit',
+      message: 'too many',
+      conversation_id: 'current',
+    })
+    subscriber?.({ type: 'error', timestamp: TIMESTAMP, code: 'parallel_reply_limit', message: 'new chat', conversation_id: null })
+    subscriber?.({ type: 'usage_updated', timestamp: TIMESTAMP, message_id: 'm-1', usage, conversation_id: 'current' })
+
+    expect(events.map((event) => event.kind)).toEqual(['failed', 'failed', 'usage-updated'])
+    expect(events[0]).toMatchObject({ text: 'too many' })
+    expect(events[1]).toMatchObject({ text: 'new chat' })
+  })
+
   // The thread exists but its checkpoint is gone: the transcript treats that as an empty load.
   it('maps unavailable history to an empty history load for that conversation', () => {
     const { events, emit } = createHarness()

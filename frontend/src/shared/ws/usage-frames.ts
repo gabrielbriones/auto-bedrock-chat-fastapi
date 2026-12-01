@@ -37,5 +37,6 @@ export const usageUpdatedFrameSchema = z
     timestamp: z.string().min(1),
     message_id: z.string(),
     usage: usageSchema,
+    conversation_id: z.string().nullable().optional(),
   })
   .strict()

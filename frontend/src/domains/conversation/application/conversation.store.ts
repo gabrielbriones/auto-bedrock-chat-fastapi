@@ -8,6 +8,13 @@ import type { ConversationEvent } from '@/domains/conversation/domain/events'
 import { isTurnInProgress } from '@/domains/conversation/domain/pending-turn'
 import { reconcileRoster } from '@/domains/conversation/domain/reconcile-roster'
 import {
+  applyReplyActivity,
+  leaveFollowed,
+  noRunningReplies,
+  type ReplyActivity,
+  type RunningReplies,
+} from '@/domains/conversation/domain/running-replies'
+import {
   awaitFirstTurnId,
   beginBulkDelete,
   clearActive,
@@ -55,6 +62,7 @@ export class ConversationStore {
   #connected: boolean
   #notice: string | null = null
   #requestedId: ConversationId | null | undefined
+  #running: RunningReplies = noRunningReplies
   #unknownId: ConversationId | null = null
   #snapshot: ConversationSnapshot
   #subscriptions: readonly Unsubscribe[] = []
@@ -76,6 +84,9 @@ export class ConversationStore {
     this.#subscriptions = [
       options.gateway.onEvent((event) => {
         this.#handleEvent(event)
+      }),
+      options.gateway.onReplyActivity((activity) => {
+        this.#applyReplyActivity(activity)
       }),
       options.connection.onStateChange((state) => {
         this.#handleConnectionState(state)
@@ -107,6 +118,7 @@ export class ConversationStore {
     if (!this.#visible() && wasVisible) {
       this.#roster = clearActive(this.#roster)
       this.#requestedId = null
+      this.#running = noRunningReplies
       this.#pendingTurn.stop()
       this.#emit()
       return
@@ -132,6 +144,7 @@ export class ConversationStore {
     this.#options.gateway.create()
     this.#roster = awaitFirstTurnId(this.#roster)
     this.#requestedId = null
+    this.#running = leaveFollowed(this.#running, null)
     this.#pendingTurn.stop()
     this.#notice = null
     this.#unknownId = null
@@ -308,6 +321,11 @@ export class ConversationStore {
     // the ones this watch itself issued. A turn the server streams to this tab needs no polling.
     if (event.kind === 'loaded') {
       this.#unknownId = null
+      this.#running = leaveFollowed(this.#running, event.id)
+      // A reload once the answer is checkpointed is sent no `ai_response`: the load says it ended.
+      if (event.inProgress === false) {
+        this.#running = applyReplyActivity(this.#running, { kind: 'ended', id: event.id })
+      }
       this.#pendingTurn.observe(
         event.id,
         event.live !== true && isTurnInProgress(event.inProgress, event.messages),
@@ -342,6 +360,16 @@ export class ConversationStore {
     }
 
     this.#emit()
+  }
+
+  // XMGPLAT-12310: a reply keeps running in its conversation while the user is in another one.
+  #applyReplyActivity(activity: ReplyActivity): void {
+    const running = applyReplyActivity(this.#running, activity)
+
+    if (running !== this.#running) {
+      this.#running = running
+      this.#emit()
+    }
   }
 
   #removesOpenConversation(event: ConversationEvent): boolean {
@@ -414,6 +442,8 @@ export class ConversationStore {
     if (!connected) {
       this.#pendingTurn.stop()
       this.#verified = false
+      // The server lets the replies finish but sends nothing more of them to a new socket.
+      this.#running = noRunningReplies
     }
 
     if (reconnected) {
@@ -480,6 +510,7 @@ export class ConversationStore {
       pendingTurn: this.#pendingTurn.watch,
       unknownId: this.#unknownId,
       awaitingId: this.#roster.awaitingIdForFirstTurn,
+      running: new Set(this.#running.keys()),
     }
   }
 
