@@ -1154,23 +1154,14 @@ class ChatConfig(BaseSettings):
     # Parallel replies
     # ------------------------------------------------------------------
 
-    max_parallel_replies_per_connection: int = Field(
-        default=3,
-        alias="AUTOCHAT_MAX_PARALLEL_REPLIES_PER_CONNECTION",
-        ge=1,
-        description=(
-            "How many replies one WebSocket connection (browser tab) may run at once, each in a "
-            "different conversation. A conversation never runs two replies at once."
-        ),
-    )
-
     max_parallel_replies_per_user: int = Field(
         default=6,
         alias="AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER",
         ge=1,
         description=(
-            "How many replies one verified user may run at once across all of their connections in "
-            "this process. Bounds Bedrock cost and server load."
+            "How many replies one user may run at once in this process, each in a different "
+            "conversation, regardless of how many connections (browser tabs) they run in. An "
+            "unverified connection counts only its own replies. Bounds Bedrock cost and server load."
         ),
     )
 

@@ -28,7 +28,6 @@ def _make_config():
     config.feedback_allow_anonymous = False
     config.conversation_persistence_enabled = False
     config.enable_dynamic_overrides = False
-    config.max_parallel_replies_per_connection = 3
     config.max_parallel_replies_per_user = 6
     return config
 
@@ -618,38 +617,44 @@ async def test_signing_out_or_in_as_someone_else_revokes_every_running_reply_at_
         assert tabs.graph.outcomes == {"a": "revoked", "b": "revoked"}
 
 
-async def test_the_per_tab_parallel_reply_limit_is_enforced_until_a_reply_finishes():
-    async with _AliceTabs(_ParallelGraph(), max_parallel_replies_per_connection=2) as tabs:
+async def test_six_replies_run_in_one_tab_and_a_seventh_waits_until_one_finishes():
+    async with _AliceTabs(_ParallelGraph()) as tabs:
+        for conversation_id in "efg":
+            await tabs.store.create_conversation(conversation_id, "alice")
         ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.chat_in(ws, "b")
-        await tabs.open(ws, "c")
+        for conversation_id in "abcdef":
+            await tabs.chat_in(ws, conversation_id)
+        await tabs.open(ws, "g")
         await ws.inbox.put({"type": "chat", "message": "one too many"})
         await _until(lambda: "error" in ws.types())
 
         refusal = next(m for m in ws.sent if m["type"] == "error")
-        assert (refusal["code"], refusal["conversation_id"]) == ("parallel_reply_limit", "c")
-        assert "2 replies running in this tab" in refusal["message"]
-        assert "c" not in tabs.graph.gates
+        assert (refusal["code"], refusal["conversation_id"]) == ("parallel_reply_limit", "g")
+        assert refusal["message"].startswith("You already have 6 replies running.")
+        assert "g" not in tabs.graph.gates
 
         await tabs.finish(ws, "a")
         await ws.inbox.put({"type": "chat", "message": "now it fits"})
-        await asyncio.wait_for(tabs.graph.gate("c")[0].wait(), 2)
+        await asyncio.wait_for(tabs.graph.gate("g")[0].wait(), 2)
 
 
-async def test_the_per_user_parallel_reply_limit_counts_the_replies_of_every_tab():
+async def test_the_parallel_reply_limit_counts_running_replies_not_tabs():
     async with _AliceTabs(_ParallelGraph(), max_parallel_replies_per_user=2) as tabs:
-        first, second = await tabs.connect(), await tabs.connect()
+        first, second, idle = await tabs.connect(), await tabs.connect(), await tabs.connect()
         await tabs.chat_in(first, "a")
         await tabs.chat_in(second, "b")
-        await tabs.open(first, "c")
-        await first.inbox.put({"type": "chat", "message": "one too many"})
-        await _until(lambda: "error" in first.types())
+        await tabs.open(idle, "c")
+        await idle.inbox.put({"type": "chat", "message": "one too many"})
+        await _until(lambda: "error" in idle.types())
 
-        refusal = next(m for m in first.sent if m["type"] == "error")
+        refusal = next(m for m in idle.sent if m["type"] == "error")
         assert refusal["code"] == "parallel_reply_limit"
-        assert "2 replies running across your tabs" in refusal["message"]
+        assert refusal["message"].startswith("You already have 2 replies running.")
         assert "c" not in tabs.graph.gates
+
+        await tabs.finish(first, "a")
+        await idle.inbox.put({"type": "chat", "message": "now it fits"})
+        await asyncio.wait_for(tabs.graph.gate("c")[0].wait(), 2)
 
 
 async def test_a_chat_into_another_tabs_running_reply_at_the_limit_is_refused_and_replayed_that_reply():

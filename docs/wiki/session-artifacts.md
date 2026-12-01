@@ -104,9 +104,8 @@ Python object/index overhead or existing checkpoint copies; budget additional
 memory for those and for transient serialization. Each worker owns a separate
 store. Check-and-insert operations, expiry, and deletion are synchronized.
 The per-connection quotas are shared by every reply the connection runs in
-parallel; `AUTOCHAT_MAX_PARALLEL_REPLIES_PER_CONNECTION` (default 3) and
-`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER` (default 6) bound how many that is
-(see [Configuration](configuration.md#chat-turns)).
+parallel; `AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER` (default 6) bounds how many
+that is (see [Configuration](configuration.md#chat-turns)).
 
 Archiving a tool result stores its text once (a text result as is, structured JSON pretty-printed, so a little larger
 than its compact form), so keep the per-session quota at least 3x `AUTOCHAT_TOOL_RESPONSE_MAX_BYTES`; the defaults

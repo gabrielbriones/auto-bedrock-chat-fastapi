@@ -528,20 +528,18 @@ class WebSocketChatHandler:
             return None
 
         user_id = self._verified_user_id(websocket, session) if session is not None else None
-        user_replies = self._running_user_replies(user_id)
-        connection_limit = self.config.max_parallel_replies_per_connection
-        user_limit = self.config.max_parallel_replies_per_user
-        if len(replies) >= connection_limit or len(user_replies) >= user_limit:
+        # Only running replies count, however many tabs they run in; an unverified tab counts its own.
+        running = len(self._running_user_replies(user_id)) if user_id is not None else len(replies)
+        limit = self.config.max_parallel_replies_per_user
+        if running >= limit:
             # A reply already running in this conversation gets its usual refusal and replay, not the limit's.
             if session is not None and await self._refuse_chat_into_live_turn(websocket, session):
                 return None
-            limit = connection_limit if len(replies) >= connection_limit else user_limit
-            scope = "in this tab" if len(replies) >= connection_limit else "across your tabs"
             await self._refuse_chat(
                 websocket,
                 session.metadata.get("conversation_id") if session is not None else None,
                 "parallel_reply_limit",
-                f"You already have {limit} replies running {scope}. Wait for one to finish before starting another.",
+                f"You already have {limit} replies running. Wait for one to finish before starting another.",
             )
             return None
 

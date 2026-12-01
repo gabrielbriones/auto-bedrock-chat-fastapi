@@ -307,18 +307,11 @@ class TestArtifactEnvVars:
 
 
 class TestParallelReplyEnvVars:
-    @pytest.mark.parametrize(
-        "name,field,default",
-        [
-            ("AUTOCHAT_MAX_PARALLEL_REPLIES_PER_CONNECTION", "max_parallel_replies_per_connection", 3),
-            ("AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER", "max_parallel_replies_per_user", 6),
-        ],
-    )
-    def test_positive_limits_with_defaults(self, name, field, default):
-        assert getattr(_load_config(), field) == default
-        assert getattr(_load_config(**{name: "7"}), field) == 7
+    def test_positive_limit_with_default(self):
+        assert _load_config().max_parallel_replies_per_user == 6
+        assert _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="7").max_parallel_replies_per_user == 7
         with pytest.raises(ValidationError):
-            _load_config(**{name: "0"})
+            _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="0")
 
 
 class TestSkillEnvVars:

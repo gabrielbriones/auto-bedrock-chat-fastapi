@@ -164,11 +164,10 @@ does not starve a client heartbeat. One turn runs per conversation: a second
 refused with an `error` frame whose `code` is `reply_in_progress` (one sent after
 it is accepted, even while the server is still recording the previous turn). A
 `chat` into a **different** conversation of the same connection starts its own
-turn, which runs in parallel with the first. The number of parallel turns is
-capped per connection (`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_CONNECTION`, default 3)
-and per signed-in user across all of their connections
-(`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER`, default 6); a `chat` over either
-limit is refused with an `error` frame whose `code` is `parallel_reply_limit`,
+turn, which runs in parallel with the first. The number of running turns is
+capped per user (`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER`, default 6), however
+many connections they run in (an unverified connection counts its own); a `chat`
+over the limit is refused with an `error` frame whose `code` is `parallel_reply_limit`,
 and is accepted again once one of the running turns has answered. Without
 conversation persistence a connection has a single conversation, so it runs one
 turn at a time.
@@ -474,7 +473,7 @@ required arguments, or a call skipped by `max_tool_calls`.
 
 ```json
 { "type": "error", "message": "Error description" }
-{ "type": "error", "code": "parallel_reply_limit", "message": "You already have 3 replies running in this tab. Wait for one to finish before starting another.", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
+{ "type": "error", "code": "parallel_reply_limit", "message": "You already have 6 replies running. Wait for one to finish before starting another.", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
 
 `code` is present on a refused `chat` (`reply_in_progress`, `parallel_reply_limit`, `invalid_message`); the
