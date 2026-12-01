@@ -166,11 +166,12 @@ turn exactly like the connection that sent the message:
   is checkpointed, the answer is in the history it gets and no `ai_response` follows.
 
 Only one turn runs per conversation: a `chat` into a conversation with a running
-turn is refused with an `error` frame, followed by `turn_started` and the turn's
+turn is refused with an `error` frame (`code`: `reply_in_progress`), followed by `turn_started` and the turn's
 frames so far (as for a load), because a client that sent at the same moment may
 have dropped the first `turn_started` for its own pending message. Like
 `in_progress`, this is per process — a connection served by another worker sees
-`live: false` and polls.
+`live: false` and polls. Turns of different conversations run in parallel, also on
+one connection, up to the limits in [Configuration](configuration.md#chat-turns).
 
 ### Conversation list across tabs
 

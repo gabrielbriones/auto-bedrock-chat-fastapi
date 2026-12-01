@@ -31,6 +31,8 @@ export type ConversationSnapshot = {
   readonly unknownId: ConversationId | null
   /** FR-CONV-002 / FR-CONV-011: a new, unsaved conversation, which lives at `/chat/ui`. */
   readonly awaitingId: boolean
+  /** XMGPLAT-12310: conversations with a reply running that this tab is sent the end of. */
+  readonly running: ReadonlySet<ConversationId>
 }
 
 export type ConversationStoreOptions = {

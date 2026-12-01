@@ -13,6 +13,7 @@ import {
 } from '@/domains/conversation/application/conversation.store'
 import type { ConnectionSource, ConversationGateway, PendingTurnScheduler } from '@/domains/conversation/application/ports'
 import type { ConversationEvent } from '@/domains/conversation/domain/events'
+import type { ReplyActivity } from '@/domains/conversation/domain/running-replies'
 import { at } from '../domain/conversation.fixture'
 
 const openState: ConnectionState = { status: 'open', attempt: 0, nextRetryAt: null }
@@ -33,6 +34,7 @@ export const createFakeGateway = () => {
   const calls: GatewayCall[] = []
   let result: SendResult = 'sent'
   let publish: ((event: ConversationEvent) => void) | undefined
+  let publishReply: ((activity: ReplyActivity) => void) | undefined
 
   const record = (method: string, ...args: unknown[]): SendResult => {
     calls.push([method, ...args])
@@ -53,6 +55,12 @@ export const createFakeGateway = () => {
         publish = undefined
       }
     },
+    onReplyActivity: (callback) => {
+      publishReply = callback
+      return () => {
+        publishReply = undefined
+      }
+    },
   }
 
   return {
@@ -64,6 +72,9 @@ export const createFakeGateway = () => {
     },
     emit(event: ConversationEvent) {
       publish?.(event)
+    },
+    emitReply(activity: ReplyActivity) {
+      publishReply?.(activity)
     },
   }
 }

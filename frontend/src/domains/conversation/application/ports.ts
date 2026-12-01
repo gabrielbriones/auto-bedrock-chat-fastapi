@@ -2,6 +2,7 @@ import type { ConversationId } from '@/shared/kernel/branded'
 import type { ConnectionState, SendResult, Unsubscribe } from '@/shared/ws/socket-client'
 
 import type { ConversationEvent } from '@/domains/conversation/domain/events'
+import type { ReplyActivity } from '@/domains/conversation/domain/running-replies'
 
 export type RosterPage = {
   readonly limit?: number
@@ -20,6 +21,8 @@ export interface ConversationGateway {
   removeMany(ids: readonly ConversationId[]): SendResult
   removeAll(): SendResult
   onEvent(callback: (event: ConversationEvent) => void): Unsubscribe
+  /** Which conversations have a reply running, read off the reply frames of any conversation. */
+  onReplyActivity(callback: (activity: ReplyActivity) => void): Unsubscribe
 }
 
 export type Cancel = () => void

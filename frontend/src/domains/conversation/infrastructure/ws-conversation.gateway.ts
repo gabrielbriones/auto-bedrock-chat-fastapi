@@ -13,6 +13,7 @@ import type {
   ConversationSummary,
   LoadedMessage,
 } from '@/domains/conversation/domain/events'
+import type { ReplyActivity } from '@/domains/conversation/domain/running-replies'
 
 type SocketWriter = Pick<SocketClient, 'send'>
 type FrameSource = Pick<MessageBus, 'subscribe'>
@@ -90,6 +91,28 @@ const toConversationEvent = (frame: ServerFrame): ConversationEvent | null => {
   }
 }
 
+// XMGPLAT-12310. Reply frames are `messaging`'s, but only whether a reply runs crosses into `conv`.
+const replyIn = (id: string | null | undefined, kind: ReplyActivity['kind']): ReplyActivity | null =>
+  id === null || id === undefined ? null : { kind, id: conversationId(id) }
+
+const toReplyActivity = (frame: ServerFrame): ReplyActivity | null => {
+  switch (frame.type) {
+    case 'turn_started':
+      return replyIn(frame.conversation_id, 'followed')
+    case 'typing':
+    case 'tool_call_start':
+    case 'tool_call_end':
+      return replyIn(frame.conversation_id, 'progress')
+    case 'ai_response':
+      return replyIn(frame.conversation_id, 'ended')
+    // A refused chat carries a `code` and leaves the running reply alone; a bare error ends the reply it names.
+    case 'error':
+      return frame.code === undefined ? replyIn(frame.conversation_id, 'ended') : null
+    default:
+      return null
+  }
+}
+
 // CONTRACT-001 §2.2.
 export class WsConversationGateway implements ConversationGateway {
   readonly #frames: FrameSource
@@ -139,6 +162,16 @@ export class WsConversationGateway implements ConversationGateway {
 
       if (event !== null) {
         callback(event)
+      }
+    })
+  }
+
+  onReplyActivity(callback: (activity: ReplyActivity) => void): Unsubscribe {
+    return this.#frames.subscribe((frame) => {
+      const activity = toReplyActivity(frame)
+
+      if (activity !== null) {
+        callback(activity)
       }
     })
   }

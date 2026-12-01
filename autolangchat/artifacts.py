@@ -219,7 +219,8 @@ class ArtifactStore:
         self.max_bytes = max_bytes
         self._lock = RLock()
         self._connections: Dict[str, Optional[str]] = {}
-        self._active: Dict[str, ArtifactScope] = {}
+        # One scope per (connection, thread): parallel replies of one connection each keep their own.
+        self._active: Dict[Tuple[str, str], ArtifactScope] = {}
         self._artifacts: Dict[str, _Artifact] = {}
         self._generation = 0
         self._closed = False
@@ -238,15 +239,15 @@ class ArtifactStore:
         with self._lock:
             if self._closed or connection_id not in self._connections or self._connections[connection_id] != user_id:
                 raise ArtifactError("Artifact scope is unavailable")
-            active = self._active.get(connection_id)
-            if active is None or active.thread_id != thread_id:
+            active = self._active.get((connection_id, thread_id))
+            if active is None:
                 self._generation += 1
                 active = ArtifactScope(connection_id, thread_id, user_id, self._generation)
-                self._active[connection_id] = active
+                self._active[(connection_id, thread_id)] = active
             return active
 
     def _validate(self, scope: ArtifactScope, *, read: bool = False) -> None:
-        if self._closed or self._active.get(scope.connection_id) != scope:
+        if self._closed or self._active.get((scope.connection_id, scope.thread_id)) != scope:
             if read:
                 self._failed_reads += 1
             raise ArtifactError("Artifact scope is unavailable")
@@ -556,10 +557,12 @@ class ArtifactStore:
                 artifact.scope.user_id,
             ) == (scope.connection_id, scope.thread_id, scope.user_id)
 
-    def deactivate(self, connection_id: str) -> None:
-        """Revoke in-flight scopes without deleting other conversations' artifacts."""
+    def deactivate(self, connection_id: str, thread_id: Optional[str] = None) -> None:
+        """Revoke the connection's scope for ``thread_id`` (all of its scopes if ``None``), keeping the artifacts."""
         with self._lock:
-            self._active.pop(connection_id, None)
+            for key in list(self._active):
+                if key[0] == connection_id and thread_id in (None, key[1]):
+                    del self._active[key]
 
     def delete_thread(self, thread_id: str, user_id: Optional[str]) -> None:
         with self._lock:
@@ -568,9 +571,9 @@ class ArtifactStore:
                 for handle, artifact in self._artifacts.items()
                 if (artifact.scope.thread_id, artifact.scope.user_id) != (thread_id, user_id)
             }
-            for connection_id, scope in list(self._active.items()):
+            for key, scope in list(self._active.items()):
                 if (scope.thread_id, scope.user_id) == (thread_id, user_id):
-                    self.deactivate(connection_id)
+                    del self._active[key]
 
     def delete_user(self, user_id: str) -> None:
         with self._lock:

@@ -50,14 +50,23 @@ preprocessing node (after `init_turn` and RAG) still hold it.
 ## Ownership and lifetime
 
 Artifacts belong to a server-generated connection instance and originating
-conversation/thread. Ordinary conversation switches retain the payload,
-but revoke the old active scope. Switching back on the same live connection
+conversation/thread. Each running reply has its own active scope, keyed by
+connection and conversation, so replies running in parallel on one connection
+(one per conversation, see the
+[WebSocket protocol](websocket-client.md#messages-you-send)) store and read
+their artifacts without affecting each other. Ordinary conversation switches retain the payload,
+but revoke the old conversation's scope. A turn still running on the connection keeps
+its scope until it ends, so opening another conversation or starting a new one
+mid-turn does not fail it; the scope is revoked when the turn ends unless the
+connection is back on that turn's conversation. Switching back on the same live connection
 restores access while the artifact exists. Reconnecting, even with the same
 session ID, does not restore access.
 
 Disconnect, idle expiry, capacity eviction, identity change, logout, and
-shutdown purge the affected connection's artifacts. Explicit history or
-conversation deletion purges affected artifacts, including deletion through
+shutdown purge the affected connection's artifacts and revoke the scopes of all
+of its running replies at once. Explicit history or
+conversation deletion purges affected artifacts and revokes only the scopes of that
+conversation's replies, including deletion through
 the conversation REST API. Revoked in-flight scopes cannot recreate deleted
 content. Unavailable or foreign handles return the same `ArtifactError`.
 
@@ -94,6 +103,10 @@ All numeric limits must be positive. Quotas count UTF-8 payload bytes, not
 Python object/index overhead or existing checkpoint copies; budget additional
 memory for those and for transient serialization. Each worker owns a separate
 store. Check-and-insert operations, expiry, and deletion are synchronized.
+The per-connection quotas are shared by every reply the connection runs in
+parallel; `AUTOCHAT_MAX_PARALLEL_REPLIES_PER_CONNECTION` (default 3) and
+`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER` (default 6) bound how many that is
+(see [Configuration](configuration.md#chat-turns)).
 
 Archiving a tool result stores its text once (a text result as is, structured JSON pretty-printed, so a little larger
 than its compact form), so keep the per-session quota at least 3x `AUTOCHAT_TOOL_RESPONSE_MAX_BYTES`; the defaults
