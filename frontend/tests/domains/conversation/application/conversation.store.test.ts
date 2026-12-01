@@ -494,6 +494,17 @@ describe('ConversationStore running replies', () => {
     expect(running(store)).toEqual([id('a')])
   })
 
+  it('ends a reply of this tab when reloading its conversation reports nothing running', () => {
+    const { store, gateway } = createHarness()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emitReply({ kind: 'progress', id: id('b') })
+    gateway.emit(anEvent.loaded('a', ['user', 'assistant'], false))
+    gateway.emit(anEvent.loaded('b', ['user'], null))
+
+    expect(running(store)).toEqual([id('b')])
+  })
+
   it('forgets every running reply when the socket closes', () => {
     const { store, gateway, connection } = createHarness()
 

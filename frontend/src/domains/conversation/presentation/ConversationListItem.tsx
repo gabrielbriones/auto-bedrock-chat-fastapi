@@ -98,8 +98,8 @@ function RunningIndicator() {
 
 // FR-CONV-014 / FR-CONV-015. Three real controls side by side rather than one clickable row with
 // nested handlers: `Enter` and `Space` activate the title because it is a button, and a click on
-// the checkbox or the options trigger cannot reach it because it never contains them. The
-// stylesheet floats the trigger over the title's right end, so the title keeps the
+// the checkbox or the options trigger cannot reach it because it never contains them. On devices
+// that can hover the stylesheet floats the trigger over the title's right end, so the title keeps the
 // full row width until the row is hovered.
 // Memoised with id-taking callbacks: every store emission and route change re-renders the sidebar,
 // and a dropdown menu per row made that cost tens of milliseconds a commit.

@@ -182,7 +182,8 @@ A turn keeps running if the client opens another conversation meanwhile, so its
 progress (`typing`, `tool_call_*`), `ai_response` (including the error variant),
 `usage_updated` and turn `error` frames carry the turn's `conversation_id`
 (`null` without conversation persistence, and on the first `typing` of a turn
-that creates its conversation). Route each one to its conversation and ignore
+that creates its conversation, which is sent again with the new id once the
+conversation exists). Route each one to its conversation and ignore
 those for conversations not on screen; the answer is in that conversation's
 history when it is reloaded. A refusal's `error` frame names the conversation
 the refused `chat` was for.

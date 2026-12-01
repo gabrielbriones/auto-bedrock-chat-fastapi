@@ -515,7 +515,10 @@ class WebSocketChatHandler:
 
         session = await self.session_manager.get_session(websocket)
         thread_id = self._active_thread_id(session) if session is not None else None
-        if thread_id is not None and thread_id in replies:
+        # A turn whose conversation could not be created runs on the session's own thread.
+        if thread_id is None and session is not None:
+            thread_id = session.session_id
+        if thread_id in replies:
             await self._refuse_chat(
                 websocket,
                 replies[thread_id].conversation_id,
@@ -529,6 +532,9 @@ class WebSocketChatHandler:
         connection_limit = self.config.max_parallel_replies_per_connection
         user_limit = self.config.max_parallel_replies_per_user
         if len(replies) >= connection_limit or len(user_replies) >= user_limit:
+            # A reply already running in this conversation gets its usual refusal and replay, not the limit's.
+            if session is not None and await self._refuse_chat_into_live_turn(websocket, session):
+                return None
             limit = connection_limit if len(replies) >= connection_limit else user_limit
             scope = "in this tab" if len(replies) >= connection_limit else "across your tabs"
             await self._refuse_chat(
@@ -548,10 +554,59 @@ class WebSocketChatHandler:
         except BaseException:
             # A turn cancelled before it ran never sets it, and would count as running forever.
             reply.answered.set()
+            self._forget_user_reply(user_id, reply.answered)
             raise
+        turn.add_done_callback(lambda _: self._forget_user_reply(user_id, reply.answered))
         if reply.thread_id is not None and not reply.answered.is_set():
             replies[reply.thread_id] = reply
         return turn
+
+    def _forget_user_reply(self, user_id: Optional[str], answered: asyncio.Event) -> None:
+        user_replies = self._user_replies.get(user_id) if user_id is not None else None
+        if user_replies is not None:
+            user_replies.discard(answered)
+            if not user_replies:
+                del self._user_replies[user_id]
+
+    async def _refuse_chat_into_live_turn(self, websocket: WebSocket, session: ChatSession) -> bool:
+        """Refuse a chat into a conversation whose turn runs in this process, as that turn would; False if none."""
+        if not self._conversation_persistence_active_for_session(session):
+            return False
+        conversation_id = session.metadata.get("conversation_id")
+        if conversation_id is None:
+            return False
+        async with self._thread_lock(conversation_id):
+            running = self._live_turns.get(conversation_id)
+            if running is None:
+                return False
+            await self._send_turn_refusal(websocket, conversation_id, running)
+        return True
+
+    async def _send_turn_refusal(self, websocket: WebSocket, conversation_id: str, running: _LiveTurn) -> None:
+        """Refuse a chat into ``running``'s conversation and replay ``running`` to a tab that may follow it.
+
+        Call with the conversation's thread lock held.
+        """
+        refusal: List[Dict[str, Any]] = [
+            {
+                "type": "error",
+                "code": "reply_in_progress",
+                "message": "A reply is still running in this conversation. Wait for it to finish.",
+                "conversation_id": conversation_id,
+                "timestamp": datetime.now().isoformat(),
+            }
+        ]
+        # Sent again because a tab that sent at the same time dropped it for its own pending message.
+        if (
+            websocket is not running.origin
+            and websocket not in running.caught_up
+            and self._can_follow(running, websocket)
+        ):
+            refusal += [self._turn_started_frame(conversation_id, running), *running.frames]
+        # Bounded: the running turn's lock is held, and this tab must not keep it. The
+        # replay stops if the tab signs out while it is being sent.
+        await self._send_to_viewers([websocket], refusal[:1])
+        await self._send_to_viewers([websocket], refusal[1:], user_id=running.user_id)
 
     def _running_user_replies(self, user_id: Optional[str]) -> Set[asyncio.Event]:
         """The unanswered replies of verified ``user_id`` in this process; empty for no user."""
@@ -944,26 +999,7 @@ class WebSocketChatHandler:
                         )
                     self._in_flight_threads[thread_id] = self._in_flight_threads.get(thread_id, 0) + 1
                 else:
-                    refusal: List[Dict[str, Any]] = [
-                        {
-                            "type": "error",
-                            "code": "reply_in_progress",
-                            "message": "A reply is still running in this conversation. Wait for it to finish.",
-                            "conversation_id": conversation_id,
-                            "timestamp": datetime.now().isoformat(),
-                        }
-                    ]
-                    # Sent again because a tab that sent at the same time dropped it for its own pending message.
-                    if (
-                        websocket is not running.origin
-                        and websocket not in running.caught_up
-                        and self._can_follow(running, websocket)
-                    ):
-                        refusal += [self._turn_started_frame(conversation_id, running), *running.frames]
-                    # Bounded: the running turn's lock is held, and this tab must not keep it. The
-                    # replay stops if the tab signs out while it is being sent.
-                    await self._send_to_viewers([websocket], refusal[:1])
-                    await self._send_to_viewers([websocket], refusal[1:], user_id=running.user_id)
+                    await self._send_turn_refusal(websocket, conversation_id, running)
             if running is not None:
                 return
             if reply is not None:
@@ -985,7 +1021,10 @@ class WebSocketChatHandler:
             try:
                 # Inside the try: a cancellation while announcing still releases the thread reservation.
                 if direct_frames is not None:
-                    await self._announce_direct_load(websocket, conversation_id, live_turn, direct_frames)
+                    await self._announce_recorded_frames(websocket, conversation_id, live_turn, direct_frames)
+                elif conversation_just_created and live_turn is not None:
+                    # Its first typing went out before the conversation existed, so without an id.
+                    await self._announce_recorded_frames(websocket, conversation_id, live_turn, live_turn.frames[:1])
                 graph_state = await self.chat_graph.ainvoke(
                     {"user_message": user_message},
                     config={
@@ -3656,10 +3695,10 @@ class WebSocketChatHandler:
             {"type": "typing", "message": _THINKING_MESSAGE} | common,
         ]
 
-    async def _announce_direct_load(
+    async def _announce_recorded_frames(
         self, websocket: WebSocket, conversation_id: str | None, turn: _LiveTurn | None, frames: list[dict[str, Any]]
     ) -> None:
-        """Send the reserved turn's ``_direct_load_frames`` to its sender; followers had them at registration."""
+        """Send the reserved turn's first ``frames`` to its sender; followers had them at registration."""
         try:
             for frame in frames:
                 await self._send_turn_frame(websocket, conversation_id, frame, turn, recorded=True)

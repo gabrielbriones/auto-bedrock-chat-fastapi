@@ -322,6 +322,10 @@ export class ConversationStore {
     if (event.kind === 'loaded') {
       this.#unknownId = null
       this.#running = leaveFollowed(this.#running, event.id)
+      // A reload once the answer is checkpointed is sent no `ai_response`: the load says it ended.
+      if (event.inProgress === false) {
+        this.#running = applyReplyActivity(this.#running, { kind: 'ended', id: event.id })
+      }
       this.#pendingTurn.observe(
         event.id,
         event.live !== true && isTurnInProgress(event.inProgress, event.messages),
