@@ -18,7 +18,7 @@ import {
   type ComposerCommands,
   type SlashCommandMenuState,
 } from '@/domains/messaging/presentation/useSlashCommandMenu'
-import { builtinOf } from '@/domains/messaging/presentation/builtin-commands'
+import { builtinOf, unshadowedSkills } from '@/domains/messaging/presentation/builtin-commands'
 
 const { slashMenu: COPY } = MESSAGING_COPY.composer
 
@@ -92,10 +92,10 @@ const useChosenSkill = (epoch: number) => {
 }
 
 // An externally supplied `/name ` (e.g. a preset button) opens that skill's fields, as typing it would.
-const useStartExternalSkill = ({ value, epoch, commands, start }: {
+const useStartExternalSkill = ({ value, epoch, skills, start }: {
   readonly value: string
   readonly epoch: number
-  readonly commands: ComposerCommands | undefined
+  readonly skills: readonly SlashCommandOption[]
   readonly start: (option: SlashCommandOption) => void
 }) => {
   const handledEpoch = useRef(epoch)
@@ -105,7 +105,7 @@ const useStartExternalSkill = ({ value, epoch, commands, start }: {
       return
     }
     handledEpoch.current = epoch
-    const typed = activeSlashCommand(value, commands?.options ?? NO_OPTIONS)
+    const typed = activeSlashCommand(value, skills)
     if (typed !== null && value === `/${typed.name} `) {
       start(typed)
     }
@@ -130,7 +130,7 @@ const useBuiltinCommands = (
   }
   // True when the whole draft was a built-in, now run.
   const runTyped = (text: string): boolean => {
-    const name = builtinOf(text)
+    const name = builtinOf(text, commands?.onClear !== undefined)
     if (name !== null) {
       run(name)
     }
@@ -181,7 +181,8 @@ export const useComposerDraft = ({ value, locked, commands, field, onChange, onS
     setSkill(null)
     focusLater(field)
   }
-  useStartExternalSkill({ value, epoch, commands, start })
+  const skills = unshadowedSkills(commands?.options ?? NO_OPTIONS)
+  useStartExternalSkill({ value, epoch, skills, start })
   const builtins = useBuiltinCommands(commands, onChange, field)
   const choose = (option: SlashCommandOption) => (option.builtin === undefined ? start(option) : builtins.run(option.builtin))
   const menu = useSlashCommandMenu(skill === null ? value : '', commands, choose)
@@ -194,7 +195,7 @@ export const useComposerDraft = ({ value, locked, commands, field, onChange, onS
     textareaMode: textareaModeOf(skill),
     placeholder: placeholderOf(skill),
     change: (text) => {
-      const typed = skill === null ? activeSlashCommand(text, commands?.options ?? NO_OPTIONS) : null
+      const typed = skill === null ? activeSlashCommand(text, skills) : null
       return typed !== null && text === `/${typed.name} ` ? start(typed) : onChange(text)
     },
     setValue: (name, next) => setSkill((current) => current && { ...current, values: { ...current.values, [name]: next } }),

@@ -28,16 +28,23 @@ export const BUILTIN_COMMANDS: readonly SlashCommandOption[] = [
 
 const BUILTIN_TEXT = /^\/(clear|help|\?)\s*$/i
 
-/** The built-ins first; a skill with the same name is shadowed, since the built-in always wins. */
-export const withBuiltins = (skills: readonly SlashCommandOption[]): readonly SlashCommandOption[] => [
-  ...BUILTIN_COMMANDS,
-  ...skills.filter((skill) => !BUILTIN_COMMANDS.some((builtin) => builtin.name === skill.name)),
+/** The built-ins the composer can run; `/clear` needs a way to start a new conversation. */
+export const builtinsFor = (canClear: boolean): readonly SlashCommandOption[] =>
+  BUILTIN_COMMANDS.filter((builtin) => canClear || builtin.builtin !== 'clear')
+
+/** Skills whose name a built-in reserves are never offered or started, even when that built-in is off. */
+export const unshadowedSkills = (skills: readonly SlashCommandOption[]): readonly SlashCommandOption[] =>
+  skills.filter((skill) => !BUILTIN_COMMANDS.some((builtin) => builtin.name === skill.name))
+
+export const withBuiltins = (skills: readonly SlashCommandOption[], canClear: boolean): readonly SlashCommandOption[] => [
+  ...builtinsFor(canClear),
+  ...unshadowedSkills(skills),
 ]
 
 /** The built-in a whole draft names (`/clear`, `/help`, `/?`), else `null`. */
-export const builtinOf = (text: string): BuiltinCommand | null => {
+export const builtinOf = (text: string, canClear: boolean): BuiltinCommand | null => {
   const name = BUILTIN_TEXT.exec(text.trim())?.[1]?.toLowerCase()
-  if (name === undefined) {
+  if (name === undefined || (name === 'clear' && !canClear)) {
     return null
   }
   return name === 'clear' ? 'clear' : 'help'

@@ -86,7 +86,7 @@ export const useSlashCommandMenu = (
   commands: ComposerCommands | undefined,
   onChoose: (option: SlashCommandOption) => void,
 ): SlashCommandMenuState => {
-  const options = withBuiltins(commands?.options ?? NO_OPTIONS)
+  const options = withBuiltins(commands?.options ?? NO_OPTIONS, commands?.onClear !== undefined)
   const listboxId = useId()
   const query = slashQuery(value)
   // The highlight belongs to the query it was made for, so typing more starts again at the top.

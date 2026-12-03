@@ -205,7 +205,7 @@ export function MessageComposer({
     <form ref={formRef} onSubmit={draft.submit} className="sticky bottom-0 z-10 shrink-0 bg-background px-3 pb-3 pt-2 sm:px-4 sm:pb-4">
       <div className="relative mx-auto flex max-w-4xl flex-col gap-1 rounded-xl border border-input bg-background p-2 shadow-sm transition-colors focus-within:border-ring focus-within:ring-2 focus-within:ring-ring/20 forced-colors:focus-within:outline-2 forced-colors:focus-within:outline-offset-2 forced-colors:focus-within:outline-ring dark:bg-input/30">
         <SlashCommandMenu menu={draft.menu} />
-        {draft.helpOpen && <SlashCommandHelp skills={commands?.options ?? []} onClose={draft.closeHelp} />}
+        {draft.helpOpen && !draft.menu.open && <SlashCommandHelp commands={commands} onClose={draft.closeHelp} />}
         {draft.skill !== null && (
           <SkillParameterForm skill={draft.skill} disabled={locked} onValue={draft.setValue} onCancel={draft.cancelSkill} />
         )}

@@ -48,12 +48,14 @@ const Harness = ({
   options = OPTIONS,
   unavailable = false,
   onClear = jest.fn(),
+  canClear = true,
 }: {
   onSend?: (text: string) => void
   onFocus?: () => void
   options?: readonly SlashCommandOption[]
   unavailable?: boolean
   onClear?: () => void
+  canClear?: boolean
 }) => {
   const [draft, setDraft] = useState('')
 
@@ -67,7 +69,7 @@ const Harness = ({
         setDraft('')
         onSend(text)
       }}
-      commands={{ options, onFocus, unavailable, onClear }}
+      commands={{ options, onFocus, unavailable, ...(canClear ? { onClear } : {}) }}
     />
   )
 }
@@ -116,6 +118,44 @@ describe('MessageComposer slash commands', () => {
     await user.keyboard('{Enter}')
 
     expect(onClear).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not offer /clear when the conversation cannot be cleared', async () => {
+    const onSend = jest.fn()
+    const user = setup({ onSend, canClear: false })
+
+    await user.type(field(), '/cl')
+    expect(screen.queryByRole('option', { name: /clear/i })).not.toBeInTheDocument()
+
+    await user.clear(field())
+    await user.type(field(), '/help')
+    await user.keyboard('{Escape}{Enter}')
+    expect(screen.getByRole('region', { name: COPY.slashMenu.help.label })).not.toHaveTextContent('/clear')
+  })
+
+  it('keeps a skill named like a built-in from opening as a skill', async () => {
+    const onSend = jest.fn()
+    const onClear = jest.fn()
+    const user = setup({ onSend, onClear, options: [{ name: 'clear', title: 'Skill', description: '', usage: '/clear', parameters: [] }] })
+
+    await user.type(field(), '/clear ')
+    expect(field()).toHaveValue('/clear ')
+    await user.keyboard('{Enter}')
+
+    expect(onClear).toHaveBeenCalledTimes(1)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it('hides the help while the command menu is open', async () => {
+    const user = setup()
+
+    await user.type(field(), '/help')
+    await user.keyboard('{Escape}{Enter}')
+    expect(screen.getByRole('region', { name: COPY.slashMenu.help.label })).toBeInTheDocument()
+
+    await user.type(field(), '/')
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: COPY.slashMenu.help.label })).not.toBeInTheDocument()
   })
 
   it.each(['/help', '/?'])('shows the command help for %s and closes it with Escape', async (text) => {

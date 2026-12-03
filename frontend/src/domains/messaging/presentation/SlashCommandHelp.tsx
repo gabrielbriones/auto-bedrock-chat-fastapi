@@ -4,7 +4,8 @@ import { Button } from '@/components/ui/button'
 import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
 import type { SlashCommandOption } from '@/domains/messaging/domain/slash-command'
-import { BUILTIN_COMMANDS } from '@/domains/messaging/presentation/builtin-commands'
+import { builtinsFor, unshadowedSkills } from '@/domains/messaging/presentation/builtin-commands'
+import type { ComposerCommands } from '@/domains/messaging/presentation/useSlashCommandMenu'
 
 const { help: COPY } = MESSAGING_COPY.composer.slashMenu
 
@@ -43,12 +44,14 @@ function CommandSection({ heading, options, empty }: {
 }
 
 export type SlashCommandHelpProps = {
-  readonly skills: readonly SlashCommandOption[]
+  readonly commands: ComposerCommands | undefined
   readonly onClose: () => void
 }
 
 // What `/help` shows above the composer: every command grouped, with its usage.
-export function SlashCommandHelp({ skills, onClose }: SlashCommandHelpProps) {
+export function SlashCommandHelp({ commands, onClose }: SlashCommandHelpProps) {
+  const builtins = builtinsFor(commands?.onClear !== undefined)
+  const skills = unshadowedSkills(commands?.options ?? [])
   return (
     <div
       role="region"
@@ -62,7 +65,7 @@ export function SlashCommandHelp({ skills, onClose }: SlashCommandHelpProps) {
         </Button>
       </div>
       <p className="px-2 pb-1 text-xs text-muted-foreground">{COPY.tip}</p>
-      <CommandSection heading={COPY.builtinsHeading} options={BUILTIN_COMMANDS} />
+      <CommandSection heading={COPY.builtinsHeading} options={builtins} />
       <CommandSection heading={COPY.skillsHeading} options={skills} empty={COPY.noSkills} />
     </div>
   )

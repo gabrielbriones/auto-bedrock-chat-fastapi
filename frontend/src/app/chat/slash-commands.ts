@@ -44,12 +44,19 @@ export const toSlashCommandOptions = (entries: readonly SkillCatalogEntry[]): re
 
 /** The enabled skills as composer commands, re-read when input opens and on composer focus once stale. */
 export const useSkillCommands = (): ComposerCommands => {
-  const { bootstrap, skillCatalog, conversations } = useContainer()
+  const { bootstrap, skillCatalog, conversations, chatSession } = useContainer()
   const { inputEnabled } = useContainerStore('identity')
   const { entries, status } = useContainerStore('skillCatalog')
+  // Anonymous or persistence-disabled chat cannot start a new server thread, so `/clear` is not offered.
+  const { visible: canClear } = useContainerStore('conversations')
   const options = useMemo(() => toSlashCommandOptions(entries), [entries])
   const onFocus = useCallback(() => void skillCatalog.refresh(), [skillCatalog])
-  const onClear = useCallback(() => conversations.startNew(), [conversations])
+  // Reset here too: the container only resets when `awaitingId` turns on, not on a repeated clear.
+  const onClear = useCallback(() => {
+    if (conversations.startNew()) {
+      chatSession.startNew()
+    }
+  }, [conversations, chatSession])
   const unavailable = status === 'failed' && entries.length === 0
 
   // Signing in can be what makes the catalog readable.
@@ -60,13 +67,12 @@ export const useSkillCommands = (): ComposerCommands => {
   }, [bootstrap.skillsEnabled, inputEnabled, onFocus])
 
   // `/clear` and `/help` are the composer's own and stay available when skills are off.
-  return useMemo(
-    () =>
-      bootstrap.skillsEnabled
-        ? { options, onFocus, unavailable, onClear }
-        : { options: NO_OPTIONS, onFocus: () => undefined, onClear },
-    [bootstrap.skillsEnabled, options, onFocus, unavailable, onClear],
-  )
+  return useMemo(() => {
+    const clear = canClear ? { onClear } : {}
+    return bootstrap.skillsEnabled
+      ? { options, onFocus, unavailable, ...clear }
+      : { options: NO_OPTIONS, onFocus: () => undefined, ...clear }
+  }, [bootstrap.skillsEnabled, options, onFocus, unavailable, canClear, onClear])
 }
 
 /**
