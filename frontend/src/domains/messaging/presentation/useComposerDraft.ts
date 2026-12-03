@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type KeyboardEvent, type RefObject } from 'react'
+import { useLayoutEffect, useRef, useState, type FormEvent, type KeyboardEvent, type RefObject } from 'react'
 
 import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
@@ -9,6 +9,7 @@ import {
   initialValues,
   missingParameters,
   parameterFields,
+  type BuiltinCommand,
   type SlashCommandOption,
   type SlashCommandValues,
 } from '@/domains/messaging/domain/slash-command'
@@ -17,6 +18,7 @@ import {
   type ComposerCommands,
   type SlashCommandMenuState,
 } from '@/domains/messaging/presentation/useSlashCommandMenu'
+import { builtinOf } from '@/domains/messaging/presentation/builtin-commands'
 
 const { slashMenu: COPY } = MESSAGING_COPY.composer
 
@@ -39,6 +41,8 @@ export type ComposerDraft = {
   readonly change: (text: string) => void
   readonly setValue: (name: string, value: string) => void
   readonly cancelSkill: () => void
+  readonly helpOpen: boolean
+  readonly closeHelp: () => void
   readonly handleKey: (event: KeyboardEvent<HTMLTextAreaElement>) => boolean
   readonly submit: (event: FormEvent) => void
 }
@@ -87,6 +91,81 @@ const useChosenSkill = (epoch: number) => {
   return [skill, setSkill] as const
 }
 
+// An externally supplied `/name ` (e.g. a preset button) opens that skill's fields, as typing it would.
+const useStartExternalSkill = ({ value, epoch, commands, start }: {
+  readonly value: string
+  readonly epoch: number
+  readonly commands: ComposerCommands | undefined
+  readonly start: (option: SlashCommandOption) => void
+}) => {
+  const handledEpoch = useRef(epoch)
+  // Layout effect: the state change lands before paint, so the raw `/name ` text never shows.
+  useLayoutEffect(() => {
+    if (handledEpoch.current === epoch) {
+      return
+    }
+    handledEpoch.current = epoch
+    const typed = activeSlashCommand(value, commands?.options ?? NO_OPTIONS)
+    if (typed !== null && value === `/${typed.name} `) {
+      start(typed)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [epoch])
+}
+
+// `/clear` and `/help` run in the browser and are never sent, so they work with or without skills.
+const useBuiltinCommands = (
+  commands: ComposerCommands | undefined,
+  onChange: (text: string) => void,
+  field: RefObject<HTMLTextAreaElement | null>,
+) => {
+  const [helpOpen, setHelpOpen] = useState(false)
+  const run = (name: BuiltinCommand) => {
+    onChange('')
+    setHelpOpen(name === 'help')
+    if (name === 'clear') {
+      commands?.onClear?.()
+    }
+    focusLater(field)
+  }
+  // True when the whole draft was a built-in, now run.
+  const runTyped = (text: string): boolean => {
+    const name = builtinOf(text)
+    if (name !== null) {
+      run(name)
+    }
+    return name !== null
+  }
+  return { helpOpen, closeHelp: () => setHelpOpen(false), run, runTyped }
+}
+
+type DraftKeyDeps = {
+  readonly menu: SlashCommandMenuState
+  readonly builtins: ReturnType<typeof useBuiltinCommands>
+  readonly hasSkill: boolean
+  readonly empty: boolean
+  readonly cancelSkill: () => void
+}
+
+// Escape closes the help, then a chosen skill; Backspace on an empty draft removes the skill.
+const handleDraftKey = (event: KeyboardEvent<HTMLTextAreaElement>, deps: DraftKeyDeps): boolean => {
+  const { menu, builtins, hasSkill, empty, cancelSkill } = deps
+  if (menu.handleKey(event)) {
+    return true
+  }
+  if (builtins.helpOpen && event.key === 'Escape') {
+    event.preventDefault()
+    builtins.closeHelp()
+    return true
+  }
+  if (!hasSkill || !(event.key === 'Escape' || (event.key === 'Backspace' && empty))) {
+    return false
+  }
+  event.preventDefault()
+  cancelSkill()
+  return true
+}
+
 /**
  * The composer's draft: plain text, or a chosen skill whose parameters are filled in fields and
  * sent as `/name key=value ...` (the textarea then holds the skill's free text, if it takes any).
@@ -102,7 +181,10 @@ export const useComposerDraft = ({ value, locked, commands, field, onChange, onS
     setSkill(null)
     focusLater(field)
   }
-  const menu = useSlashCommandMenu(skill === null ? value : '', commands, start)
+  useStartExternalSkill({ value, epoch, commands, start })
+  const builtins = useBuiltinCommands(commands, onChange, field)
+  const choose = (option: SlashCommandOption) => (option.builtin === undefined ? start(option) : builtins.run(option.builtin))
+  const menu = useSlashCommandMenu(skill === null ? value : '', commands, choose)
   const ready = skill === null ? value.trim() !== '' : missingParameters(skill.option, skill.values, value).length === 0
 
   return {
@@ -117,23 +199,17 @@ export const useComposerDraft = ({ value, locked, commands, field, onChange, onS
     },
     setValue: (name, next) => setSkill((current) => current && { ...current, values: { ...current.values, [name]: next } }),
     cancelSkill,
-    handleKey: (event) => {
-      if (menu.handleKey(event)) {
-        return true
-      }
-      if (skill === null || !(event.key === 'Escape' || (event.key === 'Backspace' && value === ''))) {
-        return false
-      }
-      event.preventDefault()
-      cancelSkill()
-      return true
-    },
+    helpOpen: builtins.helpOpen,
+    closeHelp: builtins.closeHelp,
+    handleKey: (event) =>
+      handleDraftKey(event, { menu, builtins, hasSkill: skill !== null, empty: value === '', cancelSkill }),
     submit: (event) => {
       event.preventDefault()
-      if (locked || !ready) {
+      if (locked || !ready || (skill === null && builtins.runTyped(value))) {
         return
       }
       onSend(skill === null ? value : buildSlashCommand(skill.option, skill.values, value))
+      builtins.closeHelp()
       setSkill(null)
       field.current?.focus()
     },

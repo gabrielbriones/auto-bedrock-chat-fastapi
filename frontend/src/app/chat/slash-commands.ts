@@ -13,15 +13,15 @@ const placeholderOf = (parameter: SkillParameter): string => {
   if (parameter.inputType === 'select' && parameter.options.length > 0) {
     return parameter.options.join('|')
   }
-  return `<${parameter.placeholder || parameter.label || parameter.name}>`
+  return `<${parameter.label || parameter.name}>`
 }
 
 const usageOf = (entry: SkillCatalogEntry): string =>
   [
     `/${entry.name}`,
     ...entry.parameters.map((parameter) => {
-      const pair = `${parameter.name}=${placeholderOf(parameter)}`
-      return parameter.required ? pair : `[${pair}]`
+      const value = placeholderOf(parameter)
+      return parameter.required ? value : `[${value}]`
     }),
   ].join(' ')
 
@@ -43,12 +43,13 @@ export const toSlashCommandOptions = (entries: readonly SkillCatalogEntry[]): re
   }))
 
 /** The enabled skills as composer commands, re-read when input opens and on composer focus once stale. */
-export const useSkillCommands = (): ComposerCommands | undefined => {
-  const { bootstrap, skillCatalog } = useContainer()
+export const useSkillCommands = (): ComposerCommands => {
+  const { bootstrap, skillCatalog, conversations } = useContainer()
   const { inputEnabled } = useContainerStore('identity')
   const { entries, status } = useContainerStore('skillCatalog')
   const options = useMemo(() => toSlashCommandOptions(entries), [entries])
   const onFocus = useCallback(() => void skillCatalog.refresh(), [skillCatalog])
+  const onClear = useCallback(() => conversations.startNew(), [conversations])
   const unavailable = status === 'failed' && entries.length === 0
 
   // Signing in can be what makes the catalog readable.
@@ -58,8 +59,14 @@ export const useSkillCommands = (): ComposerCommands | undefined => {
     }
   }, [bootstrap.skillsEnabled, inputEnabled, onFocus])
 
-  const commands = useMemo(() => ({ options, onFocus, unavailable }), [options, onFocus, unavailable])
-  return bootstrap.skillsEnabled ? commands : undefined
+  // `/clear` and `/help` are the composer's own and stay available when skills are off.
+  return useMemo(
+    () =>
+      bootstrap.skillsEnabled
+        ? { options, onFocus, unavailable, onClear }
+        : { options: NO_OPTIONS, onFocus: () => undefined, onClear },
+    [bootstrap.skillsEnabled, options, onFocus, unavailable, onClear],
+  )
 }
 
 /**

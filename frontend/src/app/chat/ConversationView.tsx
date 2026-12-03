@@ -1,16 +1,32 @@
-import { useCallback } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
 
 import { useContainer, useContainerStore } from '@/app/bootstrap/container-context'
 import { useConversationRoute } from '@/app/chat/useConversationRoute'
 import { PromptCatalogArea } from '@/app/chat/PromptCatalogArea'
-import { useSkillCommands, useSkillDeepLink } from '@/app/chat/slash-commands'
+import { useSkillCommands, useSkillDeepLink, type SkillDeepLinkView } from '@/app/chat/slash-commands'
 import type { ConversationId, MessageId } from '@/shared/kernel/branded'
 import { PendingTurnNotice } from '@/domains/conversation/presentation/PendingTurnNotice'
 import { UnknownConversation } from '@/domains/conversation/presentation/UnknownConversation'
+import type { ComposerCommands } from '@/domains/messaging/presentation/useSlashCommandMenu'
 import { ChatPanel } from '@/domains/messaging/presentation/ChatPanel'
 import { FeedbackControls } from '@/domains/feedback/presentation/FeedbackControls'
 import { ComposerModelPicker } from '@/domains/model-config/presentation/ComposerModelPicker'
+
+// A preset button chooses its skill in the composer: the draft becomes `/<name> `, whose fields take the ids.
+const usePresetSkillDraft = (commands: ComposerCommands | undefined, deepLink: SkillDeepLinkView) => {
+  const [presetDraft, setPresetDraft] = useState<{ readonly text: string } | null>(null)
+  const names = useMemo(() => new Set((commands?.options ?? []).map((option) => option.name)), [commands])
+  const onPick = useCallback((name: string) => setPresetDraft({ text: `/${name} ` }), [])
+  const skill = useMemo(() => ({ names, onPick }), [names, onPick])
+  const acknowledgeDeepLinkDraft = deepLink.acknowledgeDraft
+  const acknowledgeDraft = useCallback(() => {
+    setPresetDraft(null)
+    acknowledgeDeepLinkDraft()
+  }, [acknowledgeDeepLinkDraft])
+
+  return { skill, acknowledgeDraft, draftRequest: deepLink.draftRequest ?? presetDraft }
+}
 
 export type ConversationViewProps = {
   /** Null at `/chat/ui`, which is a new, unsaved conversation (FR-CONV-011). */
@@ -30,6 +46,7 @@ export function ConversationView({ conversationId }: ConversationViewProps) {
 
   useConversationRoute(conversationId)
   const deepLink = useSkillDeepLink(commands, conversationId)
+  const preset = usePresetSkillDraft(commands, deepLink)
 
   const startNew = useCallback(() => {
     conversations.dismissUnknownId()
@@ -67,10 +84,10 @@ export function ConversationView({ conversationId }: ConversationViewProps) {
       <ChatPanel
         inputEnabled={inputEnabled}
         onMessageSent={onMessageSent}
-        presetArea={deepLink.showPresets ? <PromptCatalogArea /> : undefined}
+        presetArea={deepLink.showPresets ? <PromptCatalogArea /> : <PromptCatalogArea skill={preset.skill} />}
         commands={commands}
-        draftRequest={deepLink.draftRequest}
-        onDraftRequestApplied={deepLink.acknowledgeDraft}
+        draftRequest={preset.draftRequest}
+        onDraftRequestApplied={preset.acknowledgeDraft}
         composerToolbar={bootstrap.enableConfigSidebar ? <ComposerModelPicker configuredModel={configuredModel} /> : undefined}
         {...(renderFeedback === undefined ? {} : { renderFeedback })}
       />

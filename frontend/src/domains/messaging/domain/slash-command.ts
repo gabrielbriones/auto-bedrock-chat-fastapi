@@ -14,7 +14,13 @@ export type SlashCommandParameter = {
   readonly defaultValue: string | null
 }
 
+export type BuiltinCommand = 'clear' | 'help'
+
 export type SlashCommandOption = {
+  /** Set for commands the composer runs itself rather than sending as a skill. */
+  readonly builtin?: BuiltinCommand
+  /** Other names the command is offered under, e.g. `?` for `help`. */
+  readonly aliases?: readonly string[]
   readonly name: string
   readonly title: string
   readonly description: string
@@ -40,9 +46,11 @@ export const matchSlashCommands = (
   query: string,
 ): readonly SlashCommandOption[] => {
   const byName = (left: SlashCommandOption, right: SlashCommandOption) => left.name.localeCompare(right.name)
-  const prefixed = options.filter((option) => option.name.startsWith(query)).sort(byName)
+  const startsWith = (option: SlashCommandOption) =>
+    [option.name, ...(option.aliases ?? [])].some((name) => name.startsWith(query))
+  const prefixed = options.filter(startsWith).sort(byName)
   const containing = options
-    .filter((option) => !option.name.startsWith(query))
+    .filter((option) => !startsWith(option))
     .filter((option) => option.name.includes(query) || option.title.toLowerCase().includes(query))
     .sort(byName)
   return [...prefixed, ...containing]
