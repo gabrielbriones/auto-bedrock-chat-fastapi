@@ -6,10 +6,14 @@ import {
   slashQuery,
   type SlashCommandOption,
 } from '@/domains/messaging/domain/slash-command'
+import { withBuiltins } from '@/domains/messaging/presentation/builtin-commands'
 
 /** Slash commands offered by the composer, supplied from `src/app`. */
 export type ComposerCommands = {
+  /** The skills; the built-in `/clear` and `/help` are added by the composer. */
   readonly options: readonly SlashCommandOption[]
+  /** Starts a new, empty conversation (`/clear`). */
+  readonly onClear?: () => void
   /** Called whenever the composer gains focus, e.g. to refresh `options`. */
   readonly onFocus: () => void
   /** The commands could not be read; a typed command is still sent, the server parses it. */
@@ -82,7 +86,7 @@ export const useSlashCommandMenu = (
   commands: ComposerCommands | undefined,
   onChoose: (option: SlashCommandOption) => void,
 ): SlashCommandMenuState => {
-  const options = commands?.options ?? NO_OPTIONS
+  const options = withBuiltins(commands?.options ?? NO_OPTIONS)
   const listboxId = useId()
   const query = slashQuery(value)
   // The highlight belongs to the query it was made for, so typing more starts again at the top.

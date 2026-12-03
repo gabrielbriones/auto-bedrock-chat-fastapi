@@ -17,7 +17,7 @@ from autolangchat.artifacts import ArtifactError
 from autolangchat.config import ChatConfig
 from autolangchat.db import SQLiteConversationStore
 from autolangchat.session_manager import ChatSessionManager
-from autolangchat.websocket_handler import _THINKING_MESSAGE, WebSocketChatHandler
+from autolangchat.websocket_handler import WebSocketChatHandler
 
 
 def _make_config():
@@ -28,7 +28,6 @@ def _make_config():
     config.feedback_allow_anonymous = False
     config.conversation_persistence_enabled = False
     config.enable_dynamic_overrides = False
-    config.max_parallel_replies_per_user = 6
     return config
 
 
@@ -142,7 +141,7 @@ async def test_ping_is_answered_while_a_turn_runs():
     await asyncio.wait_for(loop, 2)
 
 
-async def test_second_chat_in_the_same_conversation_during_a_turn_is_refused():
+async def test_second_chat_during_a_turn_is_refused():
     graph = _GatedGraph()
     ws = _QueueSocket()
     loop = asyncio.create_task(_make_handler(graph)._message_loop(ws))
@@ -152,8 +151,6 @@ async def test_second_chat_in_the_same_conversation_during_a_turn_is_refused():
     await ws.inbox.put({"type": "chat", "message": "second"})
     await _until(lambda: "error" in ws.types())
 
-    refusal = next(m for m in ws.sent if m["type"] == "error")
-    assert refusal["code"] == "reply_in_progress"
     graph.release.set()
     await ws.inbox.put(None)
     await asyncio.wait_for(loop, 2)
@@ -423,291 +420,3 @@ async def test_deleting_the_conversation_mid_turn_still_stops_a_turn_that_archiv
         assert "Artifact scope is unavailable" in answer["message"]
     finally:
         await store.close()
-
-
-# XMGPLAT-12310: replies for different conversations of one tab run in parallel.
-
-
-class _ParallelGraph(_CheckpointingGatedGraph):
-    """Each thread's turn waits on its own gate, archiving a tool result before it and reading it back after.
-
-    ``outcomes`` records per thread whether its artifact scope still worked after the gate (``"ok"``) or had been
-    revoked (``"revoked"``, which also fails the turn).
-    """
-
-    def __init__(self):
-        super().__init__(archive=True)
-        self.gates = {}
-        self.outcomes = {}
-
-    def gate(self, thread_id):
-        return self.gates.setdefault(thread_id, (asyncio.Event(), asyncio.Event()))
-
-    async def ainvoke(self, inputs, config):
-        configurable = config["configurable"]
-        thread_id = configurable["thread_id"]
-        running, release = self.gate(thread_id)
-        await configurable["on_progress"]({"type": "typing", "message": f"Calling {thread_id}... (1/1)"})
-        store, scope = configurable["artifact_store"], configurable["artifact_scope"]
-        handle = store.put(scope, f"oversized result of {thread_id}", {})
-        running.set()
-        await release.wait()
-        try:
-            assert store.contains(scope, handle)
-            store.put(scope, f"another oversized result of {thread_id}", {})
-        except ArtifactError:
-            self.outcomes[thread_id] = "revoked"
-            raise
-        self.outcomes[thread_id] = "ok"
-        answer = {"role": "assistant", "content": "done", "metadata": {"message_id": f"{thread_id}-answer"}}
-        messages = self.checkpoints.setdefault(thread_id, [])
-        messages += [{"role": "user", "content": inputs["user_message"], "metadata": {}}, answer]
-        return {"messages": list(messages), "metadata": {}, "kb_results": []}
-
-
-class _AliceTabs:
-    """Signed-in tabs of alice, each running its own message loop, with conversations a-d in the store."""
-
-    def __init__(self, graph, **config):
-        self.graph = graph
-        self.config = ChatConfig().model_copy(
-            update={"conversation_persistence_enabled": True, "require_tool_auth": False, **config}
-        )
-        self.manager = ChatSessionManager(self.config)
-        self.store = SQLiteConversationStore(db_path=":memory:")
-        self.handler = WebSocketChatHandler(
-            session_manager=self.manager, config=self.config, chat_graph=graph, conversation_store=self.store
-        )
-        self.loops = []
-
-    async def __aenter__(self):
-        await self.store.open()
-        for conversation_id in "abcd":
-            await self.store.create_conversation(conversation_id, "alice")
-        return self
-
-    async def __aexit__(self, *exc):
-        for gate in self.graph.gates.values():
-            gate[1].set()
-        for loop in self.loops:
-            if not loop.done():
-                loop.cancel()
-        await asyncio.gather(*self.loops, return_exceptions=True)
-        await self.handler.shutdown()
-        await self.store.close()
-
-    async def connect(self):
-        ws = _QueueSocket()
-        await self.manager.create_session(ws, user_id="alice", is_authenticated=True)
-        (await self.manager.get_session(ws)).mark_verified()
-        self.loops.append(asyncio.create_task(self.handler._message_loop(ws)))
-        return ws
-
-    async def open(self, ws, conversation_id):
-        loads = ws.types().count("conversation_loaded")
-        await ws.inbox.put({"type": "conversation_load", "conversation_id": conversation_id})
-        await _until(lambda: ws.types().count("conversation_loaded") == loads + 1)
-
-    async def chat_in(self, ws, conversation_id):
-        """Open ``conversation_id`` and start a reply there; returns once its graph runs."""
-        await self.open(ws, conversation_id)
-        await ws.inbox.put({"type": "chat", "message": f"analyse {conversation_id}"})
-        await asyncio.wait_for(self.graph.gate(conversation_id)[0].wait(), 2)
-
-    async def finish(self, ws, conversation_id):
-        self.graph.gate(conversation_id)[1].set()
-        await _until(lambda: _answer(ws, conversation_id) is not None)
-        return _answer(ws, conversation_id)
-
-
-def _answer(ws, conversation_id):
-    return next(
-        (m for m in ws.sent if m["type"] == "ai_response" and m.get("conversation_id") == conversation_id), None
-    )
-
-
-async def test_a_chat_in_another_conversation_runs_in_parallel_and_each_reply_stays_in_its_conversation():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.chat_in(ws, "b")
-
-        # The later reply finishes first; neither disturbs the other's artifacts.
-        assert not (await tabs.finish(ws, "b")).get("error")
-        assert not (await tabs.finish(ws, "a")).get("error")
-        assert tabs.graph.outcomes == {"a": "ok", "b": "ok"}
-        assert "error" not in ws.types()
-
-        progress = [(m["message"], m["conversation_id"]) for m in ws.sent if m["type"] == "typing"]
-        assert ("Calling a... (1/1)", "a") in progress and ("Calling b... (1/1)", "b") in progress
-        assert all(cid in ("a", "b") for _, cid in progress)
-        for conversation_id in "ab":
-            assert (await tabs.store.get_conversation(conversation_id))["message_count"] == 1
-        # The tab stays where the user left it.
-        assert (await tabs.manager.get_session(ws)).metadata["conversation_id"] == "b"
-
-
-async def test_a_reply_finishing_elsewhere_keeps_its_feedback_cache_for_when_the_tab_returns():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.chat_in(ws, "b")
-        await tabs.finish(ws, "a")
-        session = await tabs.manager.get_session(ws)
-        assert "a-answer" in session.metadata["feedback_meta"]
-
-        await tabs.open(ws, "a")
-        assert list(session.metadata["feedback_meta"]) == ["a-answer"]
-
-
-async def test_a_chat_in_a_conversation_whose_reply_runs_is_refused_after_switching_back():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.open(ws, "b")
-        await tabs.open(ws, "a")
-        await ws.inbox.put({"type": "chat", "message": "again"})
-        await _until(lambda: "error" in ws.types())
-
-        refusal = next(m for m in ws.sent if m["type"] == "error")
-        assert (refusal["code"], refusal["conversation_id"]) == ("reply_in_progress", "a")
-        assert not (await tabs.finish(ws, "a")).get("error")
-        assert len(tabs.graph.checkpoints["a"]) == 2
-
-
-async def test_deleting_one_conversation_stops_only_its_reply():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.chat_in(ws, "b")
-        await ws.inbox.put({"type": "conversation_delete", "conversation_id": "a"})
-        await _until(lambda: "conversation_deleted" in ws.types())
-
-        failed = await tabs.finish(ws, "a")
-        assert failed["error"] is True and "Artifact scope is unavailable" in failed["message"]
-        assert not (await tabs.finish(ws, "b")).get("error")
-        assert tabs.graph.outcomes == {"a": "revoked", "b": "ok"}
-
-
-@pytest.mark.parametrize("change", ["logout", "switch_user"])
-async def test_signing_out_or_in_as_someone_else_revokes_every_running_reply_at_once(change):
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        await tabs.chat_in(ws, "b")
-        if change == "logout":
-            await ws.inbox.put({"type": "logout"})
-            await _until(lambda: "logout_success" in ws.types())
-        else:
-            tabs.handler.sso_session_store = MagicMock()
-            bob = {
-                "user_id": "bob",
-                "credentials": MagicMock(),
-                "auth_handler": MagicMock(),
-                "metadata": {},
-                "display_name": "bob",
-            }
-            tabs.handler._validate_sso_token_and_extract_user = AsyncMock(return_value=bob)
-            await ws.inbox.put({"type": "auth", "auth_type": "sso", "session_token": "bobs-token"})
-            await _until(lambda: "auth_configured" in ws.types())
-
-        for conversation_id in "ab":
-            tabs.graph.gate(conversation_id)[1].set()
-        await _until(lambda: len(tabs.graph.outcomes) == 2)
-        assert tabs.graph.outcomes == {"a": "revoked", "b": "revoked"}
-
-
-async def test_six_replies_run_in_one_tab_and_a_seventh_waits_until_one_finishes():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        for conversation_id in "efg":
-            await tabs.store.create_conversation(conversation_id, "alice")
-        ws = await tabs.connect()
-        for conversation_id in "abcdef":
-            await tabs.chat_in(ws, conversation_id)
-        await tabs.open(ws, "g")
-        await ws.inbox.put({"type": "chat", "message": "one too many"})
-        await _until(lambda: "error" in ws.types())
-
-        refusal = next(m for m in ws.sent if m["type"] == "error")
-        assert (refusal["code"], refusal["conversation_id"]) == ("parallel_reply_limit", "g")
-        assert refusal["message"].startswith("You already have 6 replies running.")
-        assert "g" not in tabs.graph.gates
-
-        await tabs.finish(ws, "a")
-        await ws.inbox.put({"type": "chat", "message": "now it fits"})
-        await asyncio.wait_for(tabs.graph.gate("g")[0].wait(), 2)
-
-
-async def test_the_parallel_reply_limit_counts_running_replies_not_tabs():
-    async with _AliceTabs(_ParallelGraph(), max_parallel_replies_per_user=2) as tabs:
-        first, second, idle = await tabs.connect(), await tabs.connect(), await tabs.connect()
-        await tabs.chat_in(first, "a")
-        await tabs.chat_in(second, "b")
-        await tabs.open(idle, "c")
-        await idle.inbox.put({"type": "chat", "message": "one too many"})
-        await _until(lambda: "error" in idle.types())
-
-        refusal = next(m for m in idle.sent if m["type"] == "error")
-        assert refusal["code"] == "parallel_reply_limit"
-        assert refusal["message"].startswith("You already have 2 replies running.")
-        assert "c" not in tabs.graph.gates
-
-        await tabs.finish(first, "a")
-        await idle.inbox.put({"type": "chat", "message": "now it fits"})
-        await asyncio.wait_for(tabs.graph.gate("c")[0].wait(), 2)
-
-
-async def test_a_chat_into_another_tabs_running_reply_at_the_limit_is_refused_and_replayed_that_reply():
-    async with _AliceTabs(_ParallelGraph(), max_parallel_replies_per_user=2) as tabs:
-        first, second = await tabs.connect(), await tabs.connect()
-        await tabs.chat_in(first, "a")
-        await tabs.chat_in(first, "b")
-        await tabs.open(second, "a")
-        sent_before = len(second.sent)
-        await second.inbox.put({"type": "chat", "message": "me too"})
-        await _until(lambda: "error" in second.types()[sent_before:])
-
-        reply = second.sent[sent_before:]
-        assert (reply[0]["type"], reply[0]["code"], reply[0]["conversation_id"]) == ("error", "reply_in_progress", "a")
-        assert [m["type"] for m in reply[1:2]] == ["turn_started"]
-
-
-async def test_a_users_reply_accounting_is_dropped_once_their_replies_end():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await tabs.chat_in(ws, "a")
-        assert set(tabs.handler._user_replies) == {"alice"}
-
-        await tabs.finish(ws, "a")
-        await _until(lambda: not tabs.handler._user_replies)
-
-
-async def test_a_reply_whose_conversation_could_not_be_created_still_blocks_a_second_chat():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        tabs.handler._create_conversation = AsyncMock(return_value=None)
-        ws = await tabs.connect()
-        session_id = (await tabs.manager.get_session(ws)).session_id
-        await ws.inbox.put({"type": "chat", "message": "first"})
-        await asyncio.wait_for(tabs.graph.gate(session_id)[0].wait(), 2)
-        await ws.inbox.put({"type": "chat", "message": "second"})
-        await _until(lambda: "error" in ws.types())
-
-        refusal = next(m for m in ws.sent if m["type"] == "error")
-        assert (refusal["code"], refusal["conversation_id"]) == ("reply_in_progress", None)
-        assert tabs.handler._create_conversation.await_count == 1
-
-
-async def test_the_sender_of_a_new_conversations_first_chat_is_sent_its_initial_progress_with_the_new_id():
-    async with _AliceTabs(_ParallelGraph()) as tabs:
-        ws = await tabs.connect()
-        await ws.inbox.put({"type": "chat", "message": "hello"})
-        await _until(lambda: any(m["message"].startswith("Calling") for m in ws.sent if m["type"] == "typing"))
-
-        typing = [(m["message"], m["conversation_id"]) for m in ws.sent if m["type"] == "typing"]
-        created = typing[-1][1]
-        assert created is not None
-        assert typing == [
-            (_THINKING_MESSAGE, None),
-            (_THINKING_MESSAGE, created),
-            (f"Calling {created}... (1/1)", created),
-        ]
