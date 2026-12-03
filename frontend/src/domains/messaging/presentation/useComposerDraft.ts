@@ -130,7 +130,7 @@ const useBuiltinCommands = (
   }
   // True when the whole draft was a built-in, now run.
   const runTyped = (text: string): boolean => {
-    const name = builtinOf(text, commands?.onClear !== undefined)
+    const name = builtinOf(text, true)
     if (name !== null) {
       run(name)
     }
