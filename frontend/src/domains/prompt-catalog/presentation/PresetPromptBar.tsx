@@ -16,6 +16,8 @@ export type PresetPromptBarProps = {
   /** e.g. unauthenticated/offline/awaiting-a-response — applies to every preset uniformly. */
   readonly locked: boolean
   readonly lockedReason: string
+  /** Skill mode: ids are filled in the composer afterwards, so missing variables do not disable a preset. */
+  readonly skipVariableChecks?: boolean
   readonly onActivate: (presetId: string) => void
 }
 
@@ -38,9 +40,9 @@ const disabledReason = (
   return PROMPT_CATALOG_COPY.bar.disabledReason(labels)
 }
 
-function PresetButton({ preset, variables, bindings, locked, lockedReason, onActivate }: PresetButtonProps) {
+function PresetButton({ preset, variables, bindings, locked, lockedReason, skipVariableChecks = false, onActivate }: PresetButtonProps) {
   const evaluation = evaluatePreset(preset, variables, bindings)
-  const disabled = locked || !evaluation.enabled
+  const disabled = locked || (!skipVariableChecks && !evaluation.enabled)
   const descriptionId = preset.description === '' ? undefined : `preset-${preset.id}-description`
   const reasonId = disabled ? `preset-${preset.id}-reason` : undefined
   const describedBy = [descriptionId, reasonId].filter((id) => id !== undefined).join(' ') || undefined

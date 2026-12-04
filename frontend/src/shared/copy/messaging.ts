@@ -117,6 +117,19 @@ export const MESSAGING_COPY = {
       details: 'Add details',
       run: (name: string) => `Press Enter to run /${name}`,
       unavailable: 'Skills could not be loaded. You can still send a command.',
+      builtins: {
+        clear: { title: 'Clear conversation', description: 'Start a new, empty conversation. The current one stays in your history.' },
+        help: { title: 'Help', description: 'Show the available commands. /? works too.' },
+      },
+      help: {
+        label: 'Commands help',
+        heading: 'Commands',
+        close: 'Close help',
+        tip: 'Type / to browse commands, then press Tab or Enter to choose one. Esc closes the menu.',
+        builtinsHeading: 'Built-in commands',
+        skillsHeading: 'Skills',
+        noSkills: 'No skills are available.',
+      },
     },
   },
 

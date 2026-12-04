@@ -13,15 +13,15 @@ const placeholderOf = (parameter: SkillParameter): string => {
   if (parameter.inputType === 'select' && parameter.options.length > 0) {
     return parameter.options.join('|')
   }
-  return `<${parameter.placeholder || parameter.label || parameter.name}>`
+  return `<${parameter.label || parameter.name}>`
 }
 
 const usageOf = (entry: SkillCatalogEntry): string =>
   [
     `/${entry.name}`,
     ...entry.parameters.map((parameter) => {
-      const pair = `${parameter.name}=${placeholderOf(parameter)}`
-      return parameter.required ? pair : `[${pair}]`
+      const value = placeholderOf(parameter)
+      return parameter.required ? value : `[${value}]`
     }),
   ].join(' ')
 
@@ -43,12 +43,20 @@ export const toSlashCommandOptions = (entries: readonly SkillCatalogEntry[]): re
   }))
 
 /** The enabled skills as composer commands, re-read when input opens and on composer focus once stale. */
-export const useSkillCommands = (): ComposerCommands | undefined => {
-  const { bootstrap, skillCatalog } = useContainer()
+export const useSkillCommands = (): ComposerCommands => {
+  const { bootstrap, skillCatalog, conversations, chatSession } = useContainer()
   const { inputEnabled } = useContainerStore('identity')
   const { entries, status } = useContainerStore('skillCatalog')
+  // Anonymous or persistence-disabled chat cannot start a new server thread, so `/clear` is not offered.
+  const { visible: canClear } = useContainerStore('conversations')
   const options = useMemo(() => toSlashCommandOptions(entries), [entries])
   const onFocus = useCallback(() => void skillCatalog.refresh(), [skillCatalog])
+  // Reset here too: the container only resets when `awaitingId` turns on, not on a repeated clear.
+  const onClear = useCallback(() => {
+    if (conversations.startNew()) {
+      chatSession.startNew()
+    }
+  }, [conversations, chatSession])
   const unavailable = status === 'failed' && entries.length === 0
 
   // Signing in can be what makes the catalog readable.
@@ -58,8 +66,13 @@ export const useSkillCommands = (): ComposerCommands | undefined => {
     }
   }, [bootstrap.skillsEnabled, inputEnabled, onFocus])
 
-  const commands = useMemo(() => ({ options, onFocus, unavailable }), [options, onFocus, unavailable])
-  return bootstrap.skillsEnabled ? commands : undefined
+  // `/clear` and `/help` are the composer's own and stay available when skills are off.
+  return useMemo(() => {
+    const clear = canClear ? { onClear } : {}
+    return bootstrap.skillsEnabled
+      ? { options, onFocus, unavailable, ...clear }
+      : { options: NO_OPTIONS, onFocus: () => undefined, ...clear }
+  }, [bootstrap.skillsEnabled, options, onFocus, unavailable, canClear, onClear])
 }
 
 /**

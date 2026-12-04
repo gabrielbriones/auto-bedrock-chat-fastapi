@@ -135,10 +135,10 @@ export class ConversationStore {
     }
   }
 
-  // FR-CONV-002 / P3: no reply frame is expected — the id arrives later.
-  startNew(): void {
+  // FR-CONV-002 / P3: no reply frame is expected — the id arrives later. False when offline.
+  startNew(): boolean {
     if (!this.#guard(CONVERSATION_COPY.offline.create)) {
-      return
+      return false
     }
 
     this.#options.gateway.create()
@@ -149,6 +149,7 @@ export class ConversationStore {
     this.#notice = null
     this.#unknownId = null
     this.#emit()
+    return true
   }
 
   // FR-CONV-003. Opening a different conversation abandons any pending-turn watch on the old one

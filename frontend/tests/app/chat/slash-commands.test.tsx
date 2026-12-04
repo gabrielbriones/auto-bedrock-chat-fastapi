@@ -4,7 +4,7 @@ import { describe, expect, it, jest } from '@jest/globals'
 
 import type { Container } from '@/app/bootstrap/container'
 import { ContainerContext } from '@/app/bootstrap/container-context'
-import { isOnRouteConversation, useSkillsActive } from '@/app/chat/slash-commands'
+import { isOnRouteConversation, useSkillCommands, useSkillsActive } from '@/app/chat/slash-commands'
 import { conversationId } from '@/shared/kernel/branded'
 import { err, ok, type Result } from '@/shared/kernel/result'
 import { SystemClock } from '@/shared/kernel/instant'
@@ -51,6 +51,43 @@ describe('isOnRouteConversation', () => {
 
   it('does not wait without conversations', () => {
     expect(isOnRouteConversation({ ...loaded, visible: false, activeId: null }, A)).toBe(true)
+  })
+})
+
+describe('useSkillCommands /clear', () => {
+  const renderCommands = ({ visible, started }: { visible: boolean; started: boolean }) => {
+    const container = fakeContainer()
+    const snapshot = { ...container.conversations.getSnapshot(), visible }
+    jest.spyOn(container.conversations, 'getSnapshot').mockReturnValue(snapshot)
+    const startNew = jest.spyOn(container.conversations, 'startNew').mockReturnValue(started)
+    const resetTranscript = jest.spyOn(container.chatSession, 'startNew')
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <ContainerContext.Provider value={container}>{children}</ContainerContext.Provider>
+    )
+    const { result } = renderHook(() => useSkillCommands(), { wrapper })
+    return { commands: result.current, startNew, resetTranscript }
+  }
+
+  it('is not offered when conversations cannot start a new thread', () => {
+    expect(renderCommands({ visible: false, started: true }).commands.onClear).toBeUndefined()
+  })
+
+  it('resets the transcript on every clear, not only the first', () => {
+    const { commands, resetTranscript } = renderCommands({ visible: true, started: true })
+
+    commands.onClear?.()
+    commands.onClear?.()
+
+    expect(resetTranscript).toHaveBeenCalledTimes(2)
+  })
+
+  it('keeps the transcript when the new conversation could not be started', () => {
+    const { commands, startNew, resetTranscript } = renderCommands({ visible: true, started: false })
+
+    commands.onClear?.()
+
+    expect(startNew).toHaveBeenCalledTimes(1)
+    expect(resetTranscript).not.toHaveBeenCalled()
   })
 })
 

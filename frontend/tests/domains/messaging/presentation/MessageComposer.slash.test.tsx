@@ -47,11 +47,15 @@ const Harness = ({
   onFocus = jest.fn(),
   options = OPTIONS,
   unavailable = false,
+  onClear = jest.fn(),
+  canClear = true,
 }: {
   onSend?: (text: string) => void
   onFocus?: () => void
   options?: readonly SlashCommandOption[]
   unavailable?: boolean
+  onClear?: () => void
+  canClear?: boolean
 }) => {
   const [draft, setDraft] = useState('')
 
@@ -65,7 +69,7 @@ const Harness = ({
         setDraft('')
         onSend(text)
       }}
-      commands={{ options, onFocus, unavailable }}
+      commands={{ options, onFocus, unavailable, ...(canClear ? { onClear } : {}) }}
     />
   )
 }
@@ -85,12 +89,89 @@ describe('MessageComposer slash commands', () => {
     const user = setup()
 
     await user.type(field(), '/')
-    expect(screen.getAllByRole('option')).toHaveLength(3)
+    expect(screen.getAllByRole('option')).toHaveLength(5)
     expect(field()).toHaveAttribute('aria-controls', screen.getByRole('listbox').id)
 
     await user.type(field(), 'tri')
     expect(screen.getAllByRole('option')).toHaveLength(1)
     expect(screen.getByText(COPY.slashMenu.results(1))).toBeInTheDocument()
+  })
+
+  it('runs /clear without sending it, even with no skills', async () => {
+    const onSend = jest.fn()
+    const onClear = jest.fn()
+    const user = setup({ onSend, onClear, options: [] })
+
+    await user.type(field(), '/clear')
+    await user.keyboard('{Escape}{Enter}')
+
+    expect(onClear).toHaveBeenCalledTimes(1)
+    expect(onSend).not.toHaveBeenCalled()
+    expect(field()).toHaveValue('')
+  })
+
+  it('chooses /clear from the menu', async () => {
+    const onClear = jest.fn()
+    const user = setup({ onClear })
+
+    await user.type(field(), '/cl')
+    await user.keyboard('{Enter}')
+
+    expect(onClear).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not offer /clear when the conversation cannot be cleared', async () => {
+    const onSend = jest.fn()
+    const user = setup({ onSend, canClear: false })
+
+    await user.type(field(), '/cl')
+    expect(screen.queryByRole('option', { name: /clear/i })).not.toBeInTheDocument()
+
+    await user.clear(field())
+    await user.type(field(), '/help')
+    await user.keyboard('{Escape}{Enter}')
+    expect(screen.getByRole('region', { name: COPY.slashMenu.help.label })).not.toHaveTextContent('/clear')
+  })
+
+  it('keeps a skill named like a built-in from opening as a skill', async () => {
+    const onSend = jest.fn()
+    const onClear = jest.fn()
+    const user = setup({ onSend, onClear, options: [{ name: 'clear', title: 'Skill', description: '', usage: '/clear', parameters: [] }] })
+
+    await user.type(field(), '/clear ')
+    expect(field()).toHaveValue('/clear ')
+    await user.keyboard('{Enter}')
+
+    expect(onClear).toHaveBeenCalledTimes(1)
+    expect(onSend).not.toHaveBeenCalled()
+  })
+
+  it('hides the help while the command menu is open', async () => {
+    const user = setup()
+
+    await user.type(field(), '/help')
+    await user.keyboard('{Escape}{Enter}')
+    expect(screen.getByRole('region', { name: COPY.slashMenu.help.label })).toBeInTheDocument()
+
+    await user.type(field(), '/')
+    expect(screen.getByRole('listbox')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: COPY.slashMenu.help.label })).not.toBeInTheDocument()
+  })
+
+  it.each(['/help', '/?'])('shows the command help for %s and closes it with Escape', async (text) => {
+    const onSend = jest.fn()
+    const user = setup({ onSend })
+
+    await user.type(field(), text)
+    await user.keyboard('{Escape}{Enter}')
+
+    const help = screen.getByRole('region', { name: COPY.slashMenu.help.label })
+    expect(help).toHaveTextContent('/clear')
+    expect(help).toHaveTextContent('/triage job_id=<Job ID> [format=md|txt]')
+    expect(onSend).not.toHaveBeenCalled()
+
+    await user.keyboard('{Escape}')
+    expect(screen.queryByRole('region', { name: COPY.slashMenu.help.label })).not.toBeInTheDocument()
   })
 
   it('turns a chosen skill into fields and sends the command built from them', async () => {
