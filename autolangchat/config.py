@@ -2223,6 +2223,12 @@ def load_config(
             overrides["system_prompt"] = system_prompt
 
         # Add any additional kwargs
+        if kwargs.get("providers") is not None:
+            # ``providers`` was renamed; extra keys would otherwise be dropped silently below.
+            raise ConfigurationError(
+                "The 'providers' override has been removed; use 'model_family' instead "
+                "(same allowlist of model families, e.g. model_family=['Anthropic', 'Meta'])"
+            )
         overrides.update({k: v for k, v in kwargs.items() if v is not None})
 
         if overrides:

@@ -99,6 +99,17 @@ class TestDynamicOverrideConfigFields:
         with pytest.raises(ValidationError, match="AUTOCHAT_MODEL_FAMILY"):
             _load_config(AUTOCHAT_PROVIDERS=value)
 
+    def test_removed_providers_override_in_load_config_is_rejected_not_dropped(self):
+        from autolangchat.exceptions import ConfigurationError
+
+        with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5"}, clear=True):
+            import autolangchat.config as cfg_mod
+
+            with pytest.raises(ConfigurationError, match="model_family"):
+                cfg_mod.load_config(providers=["Anthropic"])
+            assert cfg_mod.load_config(providers=None).model_family is None
+            assert cfg_mod.load_config(model_family=["Meta"]).model_family == ["Meta"]
+
     def test_removed_autochat_providers_in_env_file_fails_startup(self, tmp_path):
         env_file = tmp_path / ".env"
         env_file.write_text("AUTOCHAT_PROVIDERS=Anthropic\n", encoding="utf-8")

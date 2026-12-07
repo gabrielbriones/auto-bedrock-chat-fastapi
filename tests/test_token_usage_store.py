@@ -1030,6 +1030,7 @@ async def test_postgres_apply_schema_migrates_cache_token_columns():
     )
     # The rename is guarded so re-applying the DDL (every startup) is a no-op.
     assert "column_name = 'provider'" in normalized and "column_name = 'model_family'" in normalized
+    assert "WHEN undefined_column THEN NULL" in normalized
     assert "ALTER TABLE token_usage_events RENAME COLUMN provider TO model_family" in normalized
     assert normalized.index("RENAME COLUMN provider TO model_family") > normalized.index(
         "CREATE TABLE IF NOT EXISTS token_usage_events"

@@ -170,7 +170,7 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 >
 > **Migrating from `AUTOCHAT_PROVIDERS`.** "Provider" is reserved for the LLM backend a request is sent to, so the model-vendor concept was renamed to **model family**. This is a breaking change:
 >
-> - `AUTOCHAT_PROVIDERS` is removed. Setting it (in the environment or `.env`, even with an empty value) fails startup with an error pointing to `AUTOCHAT_MODEL_FAMILY`, which takes the same comma-separated values.
+> - `AUTOCHAT_PROVIDERS` is removed. Setting it (in the environment or `.env`, even with an empty value) fails startup with an error pointing to `AUTOCHAT_MODEL_FAMILY`, which takes the same comma-separated values. The `providers=` override of `load_config()` is likewise rejected with a `ConfigurationError` pointing to `model_family=`.
 > - The `token_usage_events.provider` column is now `model_family`. SQLite and Postgres databases are migrated automatically on startup (an idempotent `RENAME COLUMN`; re-running is a no-op and existing rows are kept, so usage and cost reports are unchanged). Stop old instances before upgrading: an old instance still writes `provider` and fails against the renamed column. If you provision Postgres separately (`init_schema=False`), re-apply `autolangchat/db/sql/token_usage_schema.sql`.
 > - Custom pricing tables are unaffected: keys stay `family:model_id` (e.g. `anthropic:anthropic.claude-sonnet-5`), the same lowercase value as before.
 > - The bootstrap config served to the SPA (`available_models[]` and `available_model_groups[]`) now uses `model_family` instead of `provider`. Custom frontends reading those keys must be updated; the bundled SPA already is.

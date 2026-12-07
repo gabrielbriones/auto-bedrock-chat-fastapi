@@ -111,6 +111,9 @@ BEGIN
     ) THEN
         ALTER TABLE token_usage_events RENAME COLUMN provider TO model_family;
     END IF;
+EXCEPTION
+    -- Another instance starting at the same time renamed it between the check and the ALTER.
+    WHEN undefined_column THEN NULL;
 END $$;
 
 -- Migration: tables created before the one-hour cache-write column existed.
