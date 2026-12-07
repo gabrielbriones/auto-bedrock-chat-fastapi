@@ -178,15 +178,15 @@ class TestChatConfigCatalogFiltering:
         config.set_invocable_model_ids(None)
         assert config.get_available_models() == catalog
 
-    def test_composes_with_provider_allowlist(self):
-        config = ChatConfig(AUTOCHAT_PROVIDERS=["Anthropic"])
+    def test_composes_with_model_family_allowlist(self):
+        config = ChatConfig(AUTOCHAT_MODEL_FAMILY=["Anthropic"])
         anthropic_models = config.get_available_models()
         assert anthropic_models
 
         keep = {anthropic_models[0], "meta.llama3-3-70b-instruct-v1:0"}
         config.set_invocable_model_ids(keep)
 
-        # The Meta model survives discovery but is still excluded by provider.
+        # The Meta model survives discovery but is still excluded by model family.
         assert config.get_available_models() == [anthropic_models[0]]
 
 

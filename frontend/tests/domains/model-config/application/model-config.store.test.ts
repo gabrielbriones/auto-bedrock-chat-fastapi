@@ -128,8 +128,8 @@ describe('ModelConfigStore', () => {
       { model_id: 'large', max_tokens: 8192 },
       null,
       buildModelCatalog([
-        { id: 'large', name: 'Large', provider: 'test', supportsTemperature: true, maxOutputTokens: 8192 },
-        { id: 'small', name: 'Small', provider: 'test', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'large', name: 'Large', modelFamily: 'test', supportsTemperature: true, maxOutputTokens: 8192 },
+        { id: 'small', name: 'Small', modelFamily: 'test', supportsTemperature: true, maxOutputTokens: 4096 },
       ], []),
     )
     const cappedStore = new ModelConfigStore({

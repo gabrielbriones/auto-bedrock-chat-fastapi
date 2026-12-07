@@ -38,7 +38,7 @@ from langchain_core.runnables import RunnableConfig
 
 from ...artifacts import ArtifactError
 from ...config import MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
-from ...context_budget import estimate_message_tokens, provider_for_model
+from ...context_budget import estimate_message_tokens, family_for_model
 from ...exceptions import ContextWindowExceededError, ModelInvocationError
 from ...message_preprocessor import MessagePreprocessor
 from ...model_capabilities import DEFAULT_READ_TIMEOUT, build_bedrock_kwargs, supports_tool_calling
@@ -74,7 +74,7 @@ _CONTEXT_WINDOW_PHRASES = (
 # "Invocation of model ID meta.llama3-3-70b-instruct-v1:0 with on-demand
 # throughput isn't supported. Retry your request with the ID or ARN of an
 # inference profile that contains this model." This isn't specific to any
-# one model/provider -- which ids are affected changes as Bedrock rolls out
+# one model/family -- which ids are affected changes as Bedrock rolls out
 # new models, and _PROFILES has no flag for it -- so rather than maintaining
 # a denylist, `llm_call_node` retries once with a region-prefixed id whenever
 # Bedrock itself reports this (see `_retry_model_id_with_inference_profile`).
@@ -158,7 +158,7 @@ def _retry_model_id_with_inference_profile(model_id: str, chat_config: Any) -> O
     or ``None`` if ``model_id`` already carries a recognized region prefix
     (nothing left to retry with). Prefers the configured ``default_region``
     when that profile exists, else infers one from ``aws_region``."""
-    region_prefix, _provider_key = split_model_id(model_id)
+    region_prefix, _family_key = split_model_id(model_id)
     if region_prefix in MODEL_ID_REGION_PREFIXES:
         return None
     resolved = resolve_model_region(model_id, getattr(chat_config, "default_region", None))
@@ -219,7 +219,7 @@ def _recover_tool_calls_from_text(content: Any, tool_names: set) -> List[Dict[st
     is shown to the user as if it were the final answer (XMGPLAT-11193).
 
     This is the same recovery the pre-LangGraph ``LlamaParser`` performed with
-    a regex over the raw completion; it is reinstated here as a provider-
+    a regex over the raw completion; it is reinstated here as a model-family-
     agnostic fallback on top of the Converse API. Only called when
     ``tool_calls`` is already empty and tools were bound for this turn.
 
@@ -519,7 +519,7 @@ def _generate_message_preview(content: Any, max_preview_len: int = 100) -> tuple
     return content_len, preview
 
 
-def _log_conversation(messages: List[Dict], label: str, provider: Optional[str] = None) -> None:
+def _log_conversation(messages: List[Dict], label: str, family: Optional[str] = None) -> None:
     """Log roles, sizes, token counts/estimates, and role-specific tool details."""
     if not logger.isEnabledFor(logging.DEBUG):
         return
@@ -552,7 +552,7 @@ def _log_conversation(messages: List[Dict], label: str, provider: Optional[str] 
                 i,
                 role,
                 f"{content_len:,}",
-                estimate_message_tokens(msg, provider=provider),
+                estimate_message_tokens(msg, family=family),
                 len(tool_results),
                 preview,
             )
@@ -571,7 +571,7 @@ def _log_conversation(messages: List[Dict], label: str, provider: Optional[str] 
                 i,
                 role,
                 f"{content_len:,}",
-                estimate_message_tokens(msg, provider=provider),
+                estimate_message_tokens(msg, family=family),
                 preview,
             )
         else:
@@ -660,7 +660,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
     lc_messages = _prepare_lc_messages(messages, chat_config, primary_model)
     fallback_model = getattr(chat_config, "fallback_model", None)
 
-    _log_conversation(messages, "LLM call — conversation state", provider=provider_for_model(primary_model))
+    _log_conversation(messages, "LLM call — conversation state", family=family_for_model(primary_model))
 
     # --- Primary call ---
     invocation_model_id = primary_model

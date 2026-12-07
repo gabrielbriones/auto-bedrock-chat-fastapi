@@ -54,7 +54,7 @@ def _estimate_pending_message_budgets(messages: List[Dict], chat_config: Any) ->
     )
     estimates = []
     for index in range(start, len(messages)):
-        parts = estimate_message_parts(messages[index], provider=budget.provider)
+        parts = estimate_message_parts(messages[index], family=budget.model_family)
         estimated_tokens = sum(part.tokens for part in parts)
         exceeds_threshold = estimated_tokens > threshold
         estimates.append(

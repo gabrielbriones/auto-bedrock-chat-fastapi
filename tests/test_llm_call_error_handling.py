@@ -111,7 +111,7 @@ class TestMessageContextBudgets:
 
         assert [entry["message_index"] for entry in result["messages"]] == expected_indices
         assert [entry["estimated_tokens"] for entry in result["messages"]] == [
-            estimate_message_tokens(messages[index], provider=budget.provider) for index in expected_indices
+            estimate_message_tokens(messages[index], family=budget.model_family) for index in expected_indices
         ]
 
     @pytest.mark.parametrize("offset,exceeds", [(-1, False), (0, False), (1, True)])
@@ -119,7 +119,7 @@ class TestMessageContextBudgets:
         message = {"role": "user", "content": "message"}
         chat_config = _config()
         budget = ContextBudget.for_turn(chat_config)
-        estimated_tokens = estimate_message_tokens(message, provider=budget.provider)
+        estimated_tokens = estimate_message_tokens(message, family=budget.model_family)
         threshold = estimated_tokens - offset
         chat_config = chat_config.model_copy(
             update={"context_budget_safety_fraction": threshold / budget.max_input_tokens}
@@ -346,7 +346,7 @@ class TestLLMCallNodeErrorPaths:
             await llm_call_node(_state(), config)
 
         (event,) = ledger.events
-        assert (event.purpose, event.model_id, event.provider) == ("retry", chat_config.fallback_model, "anthropic")
+        assert (event.purpose, event.model_id, event.model_family) == ("retry", chat_config.fallback_model, "anthropic")
         assert (event.input_tokens, event.output_tokens) == (70, 9)
 
     @pytest.mark.asyncio

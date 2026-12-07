@@ -184,7 +184,7 @@ def _failing_graph_handler(store):
 
     async def _fail(state, config):
         config["configurable"]["usage_ledger"].record(
-            purpose="chat", provider="anthropic", model_id="anthropic.unpriced", input_tokens=100, output_tokens=10
+            purpose="chat", model_family="anthropic", model_id="anthropic.unpriced", input_tokens=100, output_tokens=10
         )
         raise RuntimeError("bedrock down")
 
@@ -238,7 +238,7 @@ def _ledger_with_chat_and_summaries():
     ledger = UsageLedger("msg-abc")
     for purpose in ("summarization", "summarization", "summarization", "chat", "chat"):
         ledger.record(
-            purpose=purpose, provider="anthropic", model_id="anthropic.unpriced", input_tokens=100, output_tokens=10
+            purpose=purpose, model_family="anthropic", model_id="anthropic.unpriced", input_tokens=100, output_tokens=10
         )
     return ledger
 

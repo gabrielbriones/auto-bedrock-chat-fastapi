@@ -43,7 +43,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from langchain_core.runnables import RunnableConfig
 
-from ...context_budget import provider_for_model
+from ...context_budget import family_for_model
 from ...usage.ledger import UsageLedger
 from ...usage.persistence import persist_turn_usage
 from ...usage.pricing import summarize_usage
@@ -61,7 +61,7 @@ def _ledger_from_metadata(metadata: Mapping[str, Any], turn_id: str, model_id: s
     ledger = UsageLedger(turn_id)
     ledger.record(
         purpose="chat",
-        provider=provider_for_model(model_id),
+        model_family=family_for_model(model_id),
         model_id=model_id,
         input_tokens=input_tokens,
         output_tokens=output_tokens,

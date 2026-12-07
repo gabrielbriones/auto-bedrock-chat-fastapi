@@ -8,7 +8,7 @@ import type { ModelDescriptor } from '@/domains/model-config/domain/model-descri
 const claude: ModelDescriptor = {
   id: 'claude',
   name: 'Claude',
-  provider: 'anthropic',
+  modelFamily: 'anthropic',
   supportsTemperature: true,
   maxOutputTokens: 4096,
 }

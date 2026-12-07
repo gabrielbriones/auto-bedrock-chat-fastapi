@@ -15,7 +15,7 @@ import type { ModelDescriptor } from '@/domains/model-config/domain/model-descri
 const model = (overrides: Partial<ModelDescriptor> = {}): ModelDescriptor => ({
   id: 'claude',
   name: 'Claude',
-  provider: 'anthropic',
+  modelFamily: 'anthropic',
   supportsTemperature: true,
   maxOutputTokens: 4096,
   ...overrides,
@@ -23,32 +23,32 @@ const model = (overrides: Partial<ModelDescriptor> = {}): ModelDescriptor => ({
 
 describe('buildModelCatalog', () => {
   it('uses availableModelGroups when present', () => {
-    const groups = [{ provider: 'anthropic', models: [model()] }]
+    const groups = [{ modelFamily: 'anthropic', models: [model()] }]
     const catalog = buildModelCatalog([], groups)
     expect(catalog.families).toBe(groups)
   })
 
-  it('falls back to grouping availableModels by provider when groups are empty (FR-CFG-003)', () => {
-    const models = [model({ id: 'a', provider: 'anthropic' }), model({ id: 'b', provider: 'openai' })]
+  it('falls back to grouping availableModels by model family when groups are empty (FR-CFG-003)', () => {
+    const models = [model({ id: 'a', modelFamily: 'anthropic' }), model({ id: 'b', modelFamily: 'openai' })]
     const catalog = buildModelCatalog(models, [])
 
     expect(catalog.families).toEqual([
-      { provider: 'anthropic', models: [models[0]] },
-      { provider: 'openai', models: [models[1]] },
+      { modelFamily: 'anthropic', models: [models[0]] },
+      { modelFamily: 'openai', models: [models[1]] },
     ])
   })
 
-  it('defaults a blank provider to "Models"', () => {
-    const models = [model({ id: 'a', provider: '' })]
+  it('defaults a blank model family to "Models"', () => {
+    const models = [model({ id: 'a', modelFamily: '' })]
     const catalog = buildModelCatalog(models, [])
 
-    expect(catalog.families).toEqual([{ provider: 'Models', models: [models[0]] }])
+    expect(catalog.families).toEqual([{ modelFamily: 'Models', models: [models[0]] }])
   })
 })
 
 describe('findModel', () => {
   it('finds a model across every family', () => {
-    const target = model({ id: 'b', provider: 'openai' })
+    const target = model({ id: 'b', modelFamily: 'openai' })
     const catalog = buildModelCatalog([model({ id: 'a' }), target], [])
 
     expect(findModel(catalog, 'b')).toEqual(target)
@@ -62,8 +62,8 @@ describe('findModel', () => {
 
 describe('familyOf', () => {
   it('returns the family containing the given model id', () => {
-    const catalog = buildModelCatalog([model({ id: 'a', provider: 'anthropic' })], [])
-    expect(familyOf(catalog, 'a')?.provider).toBe('anthropic')
+    const catalog = buildModelCatalog([model({ id: 'a', modelFamily: 'anthropic' })], [])
+    expect(familyOf(catalog, 'a')?.modelFamily).toBe('anthropic')
   })
 
   it('returns null when no family contains the model', () => {
@@ -77,7 +77,7 @@ describe('modelDisplayName', () => {
     [
       model({ id: 'anthropic.claude-opus-5', name: 'Claude Opus 5' }),
       model({ id: 'us.anthropic.claude-sonnet-5', name: 'Claude Sonnet 5' }),
-      model({ id: 'meta.llama3-1-70b-instruct-v1:0', name: 'Llama 3.1 70B Instruct', provider: 'meta' }),
+      model({ id: 'meta.llama3-1-70b-instruct-v1:0', name: 'Llama 3.1 70B Instruct', modelFamily: 'meta' }),
     ],
     [],
   )
@@ -112,7 +112,7 @@ describe('default region', () => {
     model({ id: 'global.anthropic.claude-sonnet-5', name: 'Claude Sonnet 5 (Global)' }),
     model({ id: 'us.anthropic.claude-sonnet-5', name: 'Claude Sonnet 5 (US)' }),
   ]
-  const llama = model({ id: 'meta.llama3-3-70b-instruct-v1:0', name: 'Llama 3.3', provider: 'meta' })
+  const llama = model({ id: 'meta.llama3-3-70b-instruct-v1:0', name: 'Llama 3.3', modelFamily: 'meta' })
   const ids = (models: readonly { id: string }[]) => models.map((entry) => entry.id)
 
   describe('withDefaultRegion', () => {
@@ -166,12 +166,12 @@ describe('default region', () => {
     it('still represents the model by its region-less entry', () => {
       const catalog = buildModelCatalog(sonnet, [], 'global')
       expect(representativeModel(catalog, 'eu.anthropic.claude-sonnet-5')?.name).toBe('Claude Sonnet 5')
-      expect(ids(baseModels({ provider: 'anthropic', models: sonnet }, 'global'))).toEqual(['anthropic.claude-sonnet-5'])
+      expect(ids(baseModels({ modelFamily: 'anthropic', models: sonnet }, 'global'))).toEqual(['anthropic.claude-sonnet-5'])
     })
 
     it('prefers the default-region variant when there is no region-less entry', () => {
       const prefixed = sonnet.slice(1)
-      expect(ids(baseModels({ provider: 'anthropic', models: prefixed }, 'us'))).toEqual(['us.anthropic.claude-sonnet-5'])
+      expect(ids(baseModels({ modelFamily: 'anthropic', models: prefixed }, 'us'))).toEqual(['us.anthropic.claude-sonnet-5'])
       expect(representativeModel(buildModelCatalog(prefixed, [], 'us'), 'eu.anthropic.claude-sonnet-5')?.id).toBe(
         'us.anthropic.claude-sonnet-5',
       )

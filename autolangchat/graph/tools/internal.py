@@ -100,7 +100,7 @@ class ToolContext:
         return CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS + name_and_id
 
     def _chars_per_token(self) -> float:
-        return min(chars_per_token(kind, self.context_budget.provider) for kind in CONTEXT_BUDGET_KINDS)
+        return min(chars_per_token(kind, self.context_budget.model_family) for kind in CONTEXT_BUDGET_KINDS)
 
 
 @dataclass(frozen=True)

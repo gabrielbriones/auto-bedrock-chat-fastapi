@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pytest
 
 from autolangchat.artifacts import ArtifactError, ArtifactStore
-from autolangchat.context_budget import ContextBudget, estimate_message_parts, provider_for_model
+from autolangchat.context_budget import ContextBudget, estimate_message_parts, family_for_model
 from autolangchat.defaults import ARTIFACT_MARKER_ENTRY_KEY, ARTIFACT_MARKER_ORIGINAL_KEY
 from autolangchat.graph.tools import artifact_tools
 from autolangchat.graph.tools.spill import READ_HINT, replace_oversized_message
@@ -63,8 +63,8 @@ def _tool_message(entries):
 
 def _costs(entries, config=None):
     """The per-result estimates the preprocessing node makes for a tool message."""
-    provider = ContextBudget.for_turn(config or _config()).provider
-    return [part.tokens for part in estimate_message_parts(_tool_message(entries), provider)]
+    family = ContextBudget.for_turn(config or _config()).model_family
+    return [part.tokens for part in estimate_message_parts(_tool_message(entries), family)]
 
 
 def _spill(entries, config=None, configurable=None, exempt_tools=(), threshold=None):
@@ -147,11 +147,11 @@ class TestSpillDecision:
         store, scope = _store_and_scope()
         entries = ["stray text", _entry("2", "big", _big_json())]
         message = {"role": "tool", "content": "[]", "tool_results": entries}
-        provider = ContextBudget.for_turn(_config()).provider
+        family = ContextBudget.for_turn(_config()).model_family
 
         outcome = replace_oversized_message(
             message,
-            [part.tokens for part in estimate_message_parts(message, provider)],
+            [part.tokens for part in estimate_message_parts(message, family)],
             3276.8,
             message_index=2,
             model_id=QWEN,
@@ -541,8 +541,8 @@ def _user_message(text, **extra):
 def _replace_user(message, store, scope, config=None, threshold=100.0, tokens=None):
     """What the preprocessing node does for an oversized user message: its estimates, then the replacement."""
     config = config or _config()
-    provider = provider_for_model(config.model_id)
-    part_tokens = [part.tokens for part in estimate_message_parts(message, provider)] if tokens is None else [tokens]
+    family = family_for_model(config.model_id)
+    part_tokens = [part.tokens for part in estimate_message_parts(message, family)] if tokens is None else [tokens]
     return replace_oversized_message(
         message,
         part_tokens,

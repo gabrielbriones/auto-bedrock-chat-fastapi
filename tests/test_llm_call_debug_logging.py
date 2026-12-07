@@ -45,8 +45,8 @@ def test_logs_tool_calls_and_results_only_for_their_message_roles(caplog):
     assert "ignored-user-result" not in caplog.text
 
 
-@pytest.mark.parametrize("provider", [None, "anthropic", "meta"])
-def test_logs_estimates_for_full_user_and_tool_payloads(caplog, provider):
+@pytest.mark.parametrize("family", [None, "anthropic", "meta"])
+def test_logs_estimates_for_full_user_and_tool_payloads(caplog, family):
     messages = [
         {"role": "user", "content": "Explain this result. " * 100},
         {
@@ -60,14 +60,14 @@ def test_logs_estimates_for_full_user_and_tool_payloads(caplog, provider):
     ]
 
     with caplog.at_level(logging.DEBUG, logger="autolangchat.graph.nodes.llm_call"):
-        _log_conversation(messages, "test", provider=provider)
+        _log_conversation(messages, "test", family=family)
 
     assert (
         f"user ({len(messages[0]['content']):,} chars, "
-        f"estimated_tokens={estimate_message_tokens(messages[0], provider=provider)})"
+        f"estimated_tokens={estimate_message_tokens(messages[0], family=family)})"
     ) in caplog.text
     assert (
-        f"tool (0 chars, estimated_tokens={estimate_message_tokens(messages[1], provider=provider)}, " "tool_results=2)"
+        f"tool (0 chars, estimated_tokens={estimate_message_tokens(messages[1], family=family)}, " "tool_results=2)"
     ) in caplog.text
 
 

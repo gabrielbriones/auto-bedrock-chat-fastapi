@@ -9,9 +9,9 @@ This module provides that estimate as pure functions (no I/O, no network):
   (``CONTEXT_BUDGET_CLASSIFIER_PREFIX_CHARS``), so it stays cheap on
   multi-MB payloads and never raises on empty or binary-like input.
 * :func:`estimate_tokens` converts characters to tokens with a
-  per-provider, per-kind chars/token ratio
-  (``CONTEXT_BUDGET_CHARS_PER_TOKEN``). Providers without calibrated ratios
-  use the most conservative ratio across calibrated providers
+  per-model-family, per-kind chars/token ratio
+  (``CONTEXT_BUDGET_CHARS_PER_TOKEN``). Families without calibrated ratios
+  use the most conservative ratio across calibrated families
   (``CONTEXT_BUDGET_FALLBACK_CHARS_PER_TOKEN``). Estimates are rounded up.
 * :class:`ContextBudget` computes how many input tokens are still free for
   a turn::
@@ -87,22 +87,22 @@ _SYMBOLS = frozenset(string.digits + string.punctuation)
 _warned_unknown_models: Set[str] = set()
 
 
-def provider_for_model(model_id: str) -> str:
-    """Raw provider key used to look up ratios, e.g. ``"anthropic"``.
+def family_for_model(model_id: str) -> str:
+    """Raw model-family key used to look up ratios, e.g. ``"anthropic"``.
 
-    Uses :func:`split_model_id` rather than ``get_model_provider`` because
+    Uses :func:`split_model_id` rather than ``get_model_family`` because
     the latter returns UI display labels (``"Anthropic"``).
     """
     return split_model_id(model_id or "")[1].lower()
 
 
-def chars_per_token(kind: str, provider: Optional[str] = None) -> float:
-    """Chars/token ratio for ``kind`` and ``provider`` (raw provider key).
+def chars_per_token(kind: str, family: Optional[str] = None) -> float:
+    """Chars/token ratio for ``kind`` and ``family`` (raw model-family key).
 
-    Unknown providers (or ``None``) use the conservative fallback ratios;
+    Unknown families (or ``None``) use the conservative fallback ratios;
     unknown kinds are treated as the densest kind.
     """
-    table = CONTEXT_BUDGET_CHARS_PER_TOKEN.get((provider or "").lower(), CONTEXT_BUDGET_FALLBACK_CHARS_PER_TOKEN)
+    table = CONTEXT_BUDGET_CHARS_PER_TOKEN.get((family or "").lower(), CONTEXT_BUDGET_FALLBACK_CHARS_PER_TOKEN)
     ratio = table.get(kind)
     if ratio is None:
         ratio = min(table.values())
@@ -190,26 +190,26 @@ class TextEstimate:
     label: str = ""
 
 
-def estimate_text(text: Any, kind: Optional[str] = None, provider: Optional[str] = None) -> TextEstimate:
+def estimate_text(text: Any, kind: Optional[str] = None, family: Optional[str] = None) -> TextEstimate:
     """Like :func:`estimate_tokens`, but also reports the characters, content kind and ratio it used."""
     text = _as_text(text)
     if not text:
         kind = kind or CONTEXT_BUDGET_KIND_PROSE
-        return TextEstimate(0, 0, kind, chars_per_token(kind, provider))
+        return TextEstimate(0, 0, kind, chars_per_token(kind, family))
     if kind is None:
         kind = classify_content(text)
-    ratio = chars_per_token(kind, provider)
+    ratio = chars_per_token(kind, family)
     return TextEstimate(math.ceil(len(text) / ratio), len(text), kind, ratio)
 
 
-def estimate_tokens(text: Any, kind: Optional[str] = None, provider: Optional[str] = None) -> int:
+def estimate_tokens(text: Any, kind: Optional[str] = None, family: Optional[str] = None) -> int:
     """Estimated input tokens for ``text`` (rounded up).
 
-    ``kind`` defaults to :func:`classify_content`; ``provider`` is a raw
-    provider key (see :func:`provider_for_model`), ``None`` for the
+    ``kind`` defaults to :func:`classify_content`; ``family`` is a raw
+    model-family key (see :func:`family_for_model`), ``None`` for the
     conservative fallback ratios. Non-string payloads are JSON-serialized.
     """
-    return estimate_text(text, kind, provider).tokens
+    return estimate_text(text, kind, family).tokens
 
 
 def _tool_call_ids(tool_calls: Any) -> Set[str]:
@@ -223,12 +223,12 @@ def _labelled(estimate: TextEstimate, label: str, extra_tokens: int = 0) -> Text
 
 
 def _content_parts(
-    content: Any, provider: Optional[str], skip_tool_use_ids: Optional[Set[str]] = None
+    content: Any, family: Optional[str], skip_tool_use_ids: Optional[Set[str]] = None
 ) -> List[TextEstimate]:
     if content is None or content == "":
         return []
     if not isinstance(content, list):
-        return [_labelled(estimate_text(content, provider=provider), "content")]
+        return [_labelled(estimate_text(content, family=family), "content")]
     parts: List[TextEstimate] = []
     for index, block in enumerate(content):
         if (
@@ -241,32 +241,32 @@ def _content_parts(
             # call is sent once and is already charged via tool_calls.
             continue
         if isinstance(block, str):
-            text = estimate_text(block, provider=provider)
+            text = estimate_text(block, family=family)
         elif isinstance(block, dict) and isinstance(block.get("text"), str) and len(block) <= 3:
             # Plain text blocks: {"type": "text", "text": ..., ["index": n]}
-            text = estimate_text(block["text"], provider=provider)
+            text = estimate_text(block["text"], family=family)
         else:
-            text = estimate_text(block, kind=CONTEXT_BUDGET_KIND_JSON, provider=provider)
+            text = estimate_text(block, kind=CONTEXT_BUDGET_KIND_JSON, family=family)
         parts.append(_labelled(text, f"content[{index}]"))
     return parts
 
 
-def _tool_result_parts(message: Dict[str, Any], provider: Optional[str]) -> List[TextEstimate]:
+def _tool_result_parts(message: Dict[str, Any], family: Optional[str]) -> List[TextEstimate]:
     overhead = CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS
     parts: List[TextEstimate] = []
     for tr in message.get("tool_results") or []:
         if not isinstance(tr, dict):
-            parts.append(_labelled(estimate_text(tr, provider=provider), "result", overhead))
+            parts.append(_labelled(estimate_text(tr, family=family), "result", overhead))
             continue
-        text = estimate_text(str(tr.get("result") or tr.get("error", "")), provider=provider)
+        text = estimate_text(str(tr.get("result") or tr.get("error", "")), family=family)
         name_and_id = estimate_tokens(
-            f"{tr.get('name', '')}{tr.get('tool_call_id', '')}", kind=CONTEXT_BUDGET_KIND_JSON, provider=provider
+            f"{tr.get('name', '')}{tr.get('tool_call_id', '')}", kind=CONTEXT_BUDGET_KIND_JSON, family=family
         )
         parts.append(_labelled(text, str(tr.get("name") or "result"), overhead + name_and_id))
     return parts
 
 
-def estimate_message_parts(message: Any, provider: Optional[str] = None) -> List[TextEstimate]:
+def estimate_message_parts(message: Any, family: Optional[str] = None) -> List[TextEstimate]:
     """Estimates for each part of one message, in order. Their tokens add up to :func:`estimate_message_tokens`.
 
     A part is a piece of text the model receives. For an internal ``tool`` message, each result is a part: it is sent
@@ -282,36 +282,34 @@ def estimate_message_parts(message: Any, provider: Optional[str] = None) -> List
     """
     if isinstance(message, dict):
         if message.get("role") == "tool":
-            return _tool_result_parts(message, provider)
+            return _tool_result_parts(message, family)
         content = message.get("content")
         tool_calls = message.get("tool_calls")
     else:
         content = getattr(message, "content", message)
         tool_calls = getattr(message, "tool_calls", None)
 
-    parts = _content_parts(content, provider, _tool_call_ids(tool_calls))
+    parts = _content_parts(content, family, _tool_call_ids(tool_calls))
     if tool_calls:
-        parts.append(
-            _labelled(estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, provider=provider), "tool_calls")
-        )
+        parts.append(_labelled(estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, family=family), "tool_calls"))
     if not parts:
-        parts.append(_labelled(estimate_text("", provider=provider), "content"))
+        parts.append(_labelled(estimate_text("", family=family), "content"))
     parts[0] = _labelled(parts[0], parts[0].label, CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS)
     return parts
 
 
-def estimate_message_tokens(message: Any, provider: Optional[str] = None) -> int:
+def estimate_message_tokens(message: Any, family: Optional[str] = None) -> int:
     """Estimated input tokens for one message, including per-message overhead.
 
     The sum of :func:`estimate_message_parts`: an internal ``tool`` message expands into one ``ToolMessage`` per
     result, so each result is charged its own overhead.
     """
-    return sum(part.tokens for part in estimate_message_parts(message, provider))
+    return sum(part.tokens for part in estimate_message_parts(message, family))
 
 
-def estimate_messages_tokens(messages: Optional[Iterable[Any]], provider: Optional[str] = None) -> int:
+def estimate_messages_tokens(messages: Optional[Iterable[Any]], family: Optional[str] = None) -> int:
     """Sum of :func:`estimate_message_tokens` over ``messages``."""
-    return sum(estimate_message_tokens(m, provider) for m in (messages or []))
+    return sum(estimate_message_tokens(m, family) for m in (messages or []))
 
 
 def _serialize_tool(tool: Any) -> str:
@@ -328,16 +326,14 @@ def _serialize_tool(tool: Any) -> str:
         return f"{name}{description}{_as_text(args)}"
 
 
-def estimate_tool_schema_tokens(tools: Optional[Iterable[Any]], provider: Optional[str] = None) -> int:
+def estimate_tool_schema_tokens(tools: Optional[Iterable[Any]], family: Optional[str] = None) -> int:
     """Estimated input tokens for the JSON schemas of ``tools``.
 
     ``tools`` is what gets passed to ``bind_tools`` (LangChain tools or
     schema dicts). Schemas are serialized via ``convert_to_openai_tool``
     and estimated as JSON.
     """
-    return sum(
-        estimate_tokens(_serialize_tool(t), kind=CONTEXT_BUDGET_KIND_JSON, provider=provider) for t in (tools or [])
-    )
+    return sum(estimate_tokens(_serialize_tool(t), kind=CONTEXT_BUDGET_KIND_JSON, family=family) for t in (tools or []))
 
 
 def _max_input_tokens(model_id: str) -> "tuple[int, bool]":
@@ -367,11 +363,11 @@ class ContextBudget:
     """Input-token budget for one model invocation.
 
     Build with :meth:`for_turn` or :meth:`for_model`; all fields are token
-    estimates except ``model_id``/``provider``/``max_input_tokens_known``.
+    estimates except ``model_id``/``model_family``/``max_input_tokens_known``.
     """
 
     model_id: str
-    provider: str
+    model_family: str
     max_input_tokens: int
     max_input_tokens_known: bool
     reserved_output_tokens: int
@@ -396,18 +392,18 @@ class ContextBudget:
         otherwise). Use this to re-check against ``chat_config.fallback_model``.
         """
         model_id = model_id or ""
-        provider = provider_for_model(model_id)
+        family = family_for_model(model_id)
         max_input, known = _max_input_tokens(model_id)
-        tool_tokens = estimate_tool_schema_tokens(tools, provider) if tools and supports_tool_calling(model_id) else 0
+        tool_tokens = estimate_tool_schema_tokens(tools, family) if tools and supports_tool_calling(model_id) else 0
         fraction = min(max(float(safety_fraction), 0.0), 1.0)
         return cls(
             model_id=model_id,
-            provider=provider,
+            model_family=family,
             max_input_tokens=max_input,
             max_input_tokens_known=known,
             reserved_output_tokens=_reserved_output_tokens(model_id, max_tokens),
             tool_schema_tokens=tool_tokens,
-            message_tokens=estimate_messages_tokens(messages, provider),
+            message_tokens=estimate_messages_tokens(messages, family),
             safety_margin_tokens=math.ceil(max_input * fraction),
         )
 
@@ -437,8 +433,8 @@ class ContextBudget:
         return max(0, self.max_input_tokens - used)
 
     def estimate(self, payload: Any, kind: Optional[str] = None) -> int:
-        """Estimated tokens for ``payload`` using this budget's provider ratios."""
-        return estimate_tokens(payload, kind=kind, provider=self.provider)
+        """Estimated tokens for ``payload`` using this budget's model-family ratios."""
+        return estimate_tokens(payload, kind=kind, family=self.model_family)
 
     def fits(self, payload: Any, kind: Optional[str] = None) -> bool:
         """Whether ``payload`` fits in :attr:`remaining_tokens` as a new message.
@@ -459,13 +455,13 @@ class ContextBudget:
         tokens = self.remaining_tokens - CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS
         if tokens <= 0:
             return 0
-        return math.floor(tokens * chars_per_token(kind, self.provider))
+        return math.floor(tokens * chars_per_token(kind, self.model_family))
 
     def as_dict(self) -> Dict[str, Any]:
         """Plain-dict view (for logging/metadata)."""
         return {
             "model_id": self.model_id,
-            "provider": self.provider,
+            "model_family": self.model_family,
             "max_input_tokens": self.max_input_tokens,
             "max_input_tokens_known": self.max_input_tokens_known,
             "reserved_output_tokens": self.reserved_output_tokens,
@@ -487,5 +483,5 @@ __all__: List[str] = [
     "estimate_text",
     "estimate_tokens",
     "estimate_tool_schema_tokens",
-    "provider_for_model",
+    "family_for_model",
 ]

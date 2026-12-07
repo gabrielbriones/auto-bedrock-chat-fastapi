@@ -370,7 +370,7 @@ class TestTokenUsageNodeWithLedger:
         for purpose in ("summarization", "chat", "chat"):
             ledger.record(
                 purpose=purpose,
-                provider="anthropic",
+                model_family="anthropic",
                 model_id="anthropic.claude-sonnet-4-5-20250929-v1:0",
                 input_tokens=1_000,
                 output_tokens=100,

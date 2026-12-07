@@ -6,7 +6,7 @@ def _event(**overrides):
     values = {
         "turn_id": "turn-1",
         "purpose": "chat",
-        "provider": "anthropic",
+        "model_family": "anthropic",
         "model_id": "model-a",
         "input_tokens": 1_000_000,
         "output_tokens": 100_000,
@@ -117,14 +117,14 @@ def test_cached_tokens_count_towards_the_long_context_threshold():
 
 
 def test_packaged_table_prices_current_anthropic_and_openai_models():
-    for provider, model_id in (
+    for family, model_id in (
         ("anthropic", "us.anthropic.claude-sonnet-5"),
         ("anthropic", "global.anthropic.claude-opus-5-5"),
         ("anthropic", "us.anthropic.claude-haiku-5-5"),
         ("openai", "us.openai.gpt-6.1-sol"),
         ("openai", "openai.gpt-6-luna"),
     ):
-        event = _event(provider=provider, model_id=model_id, cache_read_tokens=0, cache_write_tokens=0)
+        event = _event(model_family=family, model_id=model_id, cache_read_tokens=0, cache_write_tokens=0)
         assert estimate_cost([event]) is not None, model_id
 
 
@@ -204,7 +204,7 @@ def test_packaged_table_prices_a_known_bedrock_model():
 
 def test_summarize_usage_reports_null_cost_for_unknown_models():
     ledger = UsageLedger("turn-1")
-    ledger.record(purpose="chat", provider="anthropic", model_id="mystery", input_tokens=10, output_tokens=5)
+    ledger.record(purpose="chat", model_family="anthropic", model_id="mystery", input_tokens=10, output_tokens=5)
 
     summary, estimate = summarize_usage(ledger, final=False, pricing_table=_TABLE)
 
@@ -223,7 +223,7 @@ def test_summarize_usage_reports_null_cost_for_unknown_models():
 
 def test_summarize_usage_reports_cost_in_currency_units():
     ledger = UsageLedger("turn-1")
-    ledger.record(purpose="chat", provider="anthropic", model_id="primary", input_tokens=1_000, output_tokens=100)
+    ledger.record(purpose="chat", model_family="anthropic", model_id="primary", input_tokens=1_000, output_tokens=100)
 
     summary, estimate = summarize_usage(ledger, final=True, pricing_table=_TABLE)
 

@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
     id                  TEXT PRIMARY KEY,
     turn_id             TEXT NOT NULL,
     purpose             TEXT NOT NULL,
-    provider            TEXT NOT NULL,
+    model_family        TEXT NOT NULL,
     model_id            TEXT NOT NULL,
     input_tokens        INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens       INTEGER NOT NULL CHECK (output_tokens >= 0),

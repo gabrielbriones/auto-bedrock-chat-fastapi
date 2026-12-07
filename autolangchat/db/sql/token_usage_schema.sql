@@ -82,7 +82,7 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
     id                  TEXT PRIMARY KEY,
     turn_id             TEXT        NOT NULL,
     purpose             TEXT        NOT NULL,
-    provider            TEXT        NOT NULL,
+    model_family        TEXT        NOT NULL,
     model_id            TEXT        NOT NULL,
     input_tokens        INTEGER     NOT NULL CHECK (input_tokens >= 0),
     output_tokens       INTEGER     NOT NULL CHECK (output_tokens >= 0),
@@ -92,6 +92,26 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
     cache_write_1h_tokens INTEGER   NOT NULL DEFAULT 0 CHECK (cache_write_1h_tokens >= 0),
     event_ts            TIMESTAMPTZ NOT NULL
 );
+
+-- Migration: tables created before `provider` was renamed to `model_family`
+-- (the model vendor; "provider" now means the LLM backend). RENAME COLUMN has
+-- no IF EXISTS form, so guard on information_schema to stay idempotent.
+DO $$
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'token_usage_events'
+          AND column_name = 'provider'
+    ) AND NOT EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'token_usage_events'
+          AND column_name = 'model_family'
+    ) THEN
+        ALTER TABLE token_usage_events RENAME COLUMN provider TO model_family;
+    END IF;
+END $$;
 
 -- Migration: tables created before the one-hour cache-write column existed.
 ALTER TABLE token_usage_events

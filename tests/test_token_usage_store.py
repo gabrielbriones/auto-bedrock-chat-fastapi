@@ -388,7 +388,7 @@ def _event(event_id, turn_id="t1", purpose="chat"):
         event_id=event_id,
         turn_id=turn_id,
         purpose=purpose,
-        provider="anthropic",
+        model_family="anthropic",
         model_id="model-a",
         input_tokens=10,
         output_tokens=2,
@@ -413,6 +413,74 @@ async def test_record_events_is_idempotent_on_event_id():
             ("e1", "t1", "chat", 10, 3, 1, "2026-07-01T00:00:00+00:00"),
             ("e2", "t1", "title", 10, 3, 1, "2026-07-01T00:00:00+00:00"),
         ]
+    finally:
+        await store.close()
+
+
+_LEGACY_EVENTS_DDL = """
+    CREATE TABLE token_usage_events (
+        id                    TEXT PRIMARY KEY,
+        turn_id               TEXT NOT NULL,
+        purpose               TEXT NOT NULL,
+        provider              TEXT NOT NULL,
+        model_id              TEXT NOT NULL,
+        input_tokens          INTEGER NOT NULL CHECK (input_tokens >= 0),
+        output_tokens         INTEGER NOT NULL CHECK (output_tokens >= 0),
+        cache_read_tokens     INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
+        cache_write_tokens    INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
+        cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_1h_tokens >= 0),
+        event_ts              TEXT NOT NULL
+    );
+    INSERT INTO token_usage_events VALUES
+        ('legacy-e1', 't0', 'chat', 'anthropic', 'model-a', 5, 1, 0, 0, 0, '2026-06-30T08:00:00+00:00');
+"""
+
+
+def _event_columns(conn):
+    return [row[1] for row in conn.execute("PRAGMA table_info(token_usage_events)")]
+
+
+@pytest.mark.parametrize("init_schema", [True, False])
+async def test_open_renames_legacy_events_provider_column_keeping_rows(monkeypatch, init_schema):
+    legacy_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    legacy_conn.executescript(_LEGACY_EVENTS_DDL)
+    legacy_conn.commit()
+    monkeypatch.setattr(token_usage_sqlite_mod.sqlite3, "connect", lambda *args, **kwargs: legacy_conn)
+    store = SQLiteTokenUsageStore(":memory:", init_schema=init_schema)
+    await store.open()
+    try:
+        columns = _event_columns(store._conn)
+        assert "model_family" in columns and "provider" not in columns
+        assert store._conn.execute("SELECT id, model_family FROM token_usage_events").fetchall() == [
+            ("legacy-e1", "anthropic")
+        ]
+
+        await store.record_events([_event("e1")])
+        assert store._conn.execute("SELECT model_family FROM token_usage_events WHERE id = 'e1'").fetchall() == [
+            ("anthropic",)
+        ]
+    finally:
+        await store.close()
+
+
+async def test_events_column_rename_is_idempotent_and_fresh_db_uses_new_name():
+    store = await _open_sqlite_store()
+    try:
+        before = _event_columns(store._conn)
+        assert "model_family" in before and "provider" not in before
+
+        SQLiteTokenUsageStore._rename_events_provider_column_locked(store._conn)
+
+        assert _event_columns(store._conn) == before
+    finally:
+        await store.close()
+
+
+async def test_events_column_rename_skips_missing_table():
+    store = SQLiteTokenUsageStore(":memory:", init_schema=False)
+    await store.open()
+    try:
+        assert _event_columns(store._conn) == []
     finally:
         await store.close()
 
@@ -960,6 +1028,13 @@ async def test_postgres_apply_schema_migrates_cache_token_columns():
         "ALTER TABLE token_usage_events ADD COLUMN IF NOT EXISTS cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0"
         in normalized
     )
+    # The rename is guarded so re-applying the DDL (every startup) is a no-op.
+    assert "column_name = 'provider'" in normalized and "column_name = 'model_family'" in normalized
+    assert "ALTER TABLE token_usage_events RENAME COLUMN provider TO model_family" in normalized
+    assert normalized.index("RENAME COLUMN provider TO model_family") > normalized.index(
+        "CREATE TABLE IF NOT EXISTS token_usage_events"
+    )
+    assert "model_family TEXT NOT NULL" in normalized
     assert store._pool.last_connection.commits == 1
 
 
