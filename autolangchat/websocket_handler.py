@@ -43,8 +43,8 @@ from .graph.nodes.llm_call import _generate_message_preview
 from .graph.tools.manager import AuthInfo, ToolManager
 from .history import ends_mid_tool_loop, format_history_messages, has_recent_tool_loop, with_final_usage
 from .message_preprocessor import is_artifact_marker_entry
-from .model_capabilities import build_bedrock_kwargs, supports_tool_calling
 from .models import FeedbackEntry, Rating
+from .providers import ChatModelParams, capabilities_for, get_provider_registry
 from .session_manager import ChatSession, ChatSessionManager
 from .skills.service import SKILLS_UNAVAILABLE, SkillLoadError
 from .skills.slash import (
@@ -2518,27 +2518,15 @@ class WebSocketChatHandler:
         to the main chat ``model_id``. Returns ``None`` (triggering the
         truncated-first-message fallback in
         :func:`~autolangchat.conversation_titler.generate_conversation_title`)
-        when ``langchain-aws`` isn't installed or client construction fails.
+        when the provider's SDK isn't installed or client construction fails.
         """
+        # Titles are short (5-8 words); sampling parameters are omitted, since
+        # they don't help titles and some models reject temperature/top_p.
+        params = ChatModelParams(max_tokens=60)
         try:
-            from langchain_aws import ChatBedrockConverse
+            return get_provider_registry(self.config).build_chat_model(self._title_model_id(), params)
         except ImportError:
             return None
-
-        model_id = self._title_model_id()
-        kwargs = build_bedrock_kwargs(
-            model_id,
-            self.config,
-            # Titles are short (5-8 words); keep the cap small.
-            max_tokens=60,
-            # Titles don't benefit from sampling tweaks, and passing them
-            # would break models that reject temperature/top_p.
-            temperature=None,
-            top_p=None,
-        )
-
-        try:
-            return ChatBedrockConverse(**kwargs)
         except Exception:
             logger.warning("Failed to build title-generation LLM client", exc_info=True)
             return None
@@ -3670,7 +3658,7 @@ class WebSocketChatHandler:
 
         A model without tool calling is refused: the load is replayed to it as a tool call and its result.
         """
-        if not supports_tool_calling(chat_config.model_id):
+        if not capabilities_for(chat_config.model_id, chat_config).tool_calling:
             await self._send_skill_error(
                 websocket,
                 TOOLS_UNSUPPORTED,

@@ -6,6 +6,7 @@ import json
 import logging
 import math
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -498,7 +499,7 @@ class TestContextBudget:
     def test_tool_schemas_reserved_only_when_tool_calling(self):
         tools = [{"name": "t", "description": "d" * 400, "parameters": {"type": "object", "properties": {}}}]
         assert ContextBudget.for_model(CLAUDE, tools=tools).tool_schema_tokens > 0
-        with patch.object(cb, "supports_tool_calling", return_value=False):
+        with patch.object(cb, "capabilities_for", return_value=SimpleNamespace(tool_calling=False)):
             assert ContextBudget.for_model(CLAUDE, tools=tools).tool_schema_tokens == 0
 
     def test_unknown_model_uses_conservative_cap_and_warns_once(self, caplog):

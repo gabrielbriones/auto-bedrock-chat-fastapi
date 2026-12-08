@@ -1,4 +1,4 @@
-"""LLM call node — uses ChatBedrockConverse from langchain-aws.
+"""LLM call node — builds the chat model through the provider registry.
 
 Replaces the old BedrockClient + parser pipeline.
 Token usage (input_tokens, output_tokens) is available on the returned
@@ -11,14 +11,10 @@ receives typing indicators while the LLM is generating.
 Fallback model: if the primary model raises a context-window error,
 the node retries once with config.fallback_model (if configured).
 
-Inference-profile retry: some models can only be invoked through a
-cross-region inference profile id (e.g. a "us."-prefixed id), not the bare
-foundation-model id. Bedrock's own ValidationException says so explicitly
-("... retry your request with the ID or ARN of an inference profile that
-contains this model"), so rather than hardcoding which model ids are
-affected (Bedrock's supported set changes over time), the node detects that
-specific error and retries once with a region-prefixed id derived from
-config.aws_region.
+Provider retry: when the provider maps an error to another model to try
+(``ModelProvider.retry_ref_for_error``; Bedrock's inference-profile retry,
+where a bare foundation-model id must be re-sent as a region-prefixed id),
+the node retries once with that model.
 """
 
 from __future__ import annotations
@@ -29,56 +25,28 @@ import uuid
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-try:
-    from langchain_aws import ChatBedrockConverse
-except ImportError:  # pragma: no cover
-    ChatBedrockConverse = None  # type: ignore[assignment,misc]
-
 from langchain_core.runnables import RunnableConfig
 
 from ...artifacts import ArtifactError
-from ...config import MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
 from ...context_budget import estimate_message_tokens, family_for_model
 from ...exceptions import ContextWindowExceededError, ModelInvocationError
 from ...message_preprocessor import MessagePreprocessor
-from ...model_capabilities import DEFAULT_READ_TIMEOUT, build_bedrock_kwargs, supports_tool_calling
+from ...model_capabilities import DEFAULT_READ_TIMEOUT
 from ...prompt_caching import apply_cache_points, prompt_caching_active, system_prefix_chars
-from ...usage.ledger import cache_token_counts
+from ...providers import ChatModelParams, ModelProvider, get_provider_registry
+from ...providers.base import normalize_usage
+from ...providers.bedrock import INFERENCE_PROFILE_REQUIRED_PHRASE, normalize_apostrophes
 from ..state import ChatState
 from ..tools.artifact_tools import GREP_CONTENT, READ_CONTENT_RANGE, artifact_tools_bound
 from .preprocess import prepare_message_artifacts
 
 logger = logging.getLogger(__name__)
 
-# Bedrock error codes that indicate a context-window overflow
-_CONTEXT_WINDOW_ERROR_CODES = {
-    "ValidationException",
-    "ServiceUnavailableException",
-}
 # Multiplier applied to all truncation thresholds when retrying after a
 # context-window error (see MessagePreprocessor.preprocess_messages'
 # threshold_factor). 0.5 halves every threshold/target for one aggressive
 # re-truncation pass before falling back to a different model.
 _EMERGENCY_TRUNCATION_THRESHOLD_FACTOR = 0.5
-
-_CONTEXT_WINDOW_PHRASES = (
-    "too many tokens",
-    "input is too long",
-    "context length exceeded",
-    "maximum context",
-)
-
-# Substring seen in Bedrock's ValidationException message when a model can
-# only be invoked through a cross-region inference profile ID (e.g. a
-# "us."-prefixed id) rather than the bare foundation-model id -- e.g.
-# "Invocation of model ID meta.llama3-3-70b-instruct-v1:0 with on-demand
-# throughput isn't supported. Retry your request with the ID or ARN of an
-# inference profile that contains this model." This isn't specific to any
-# one model/family -- which ids are affected changes as Bedrock rolls out
-# new models, and _PROFILES has no flag for it -- so rather than maintaining
-# a denylist, `llm_call_node` retries once with a region-prefixed id whenever
-# Bedrock itself reports this (see `_retry_model_id_with_inference_profile`).
-_INFERENCE_PROFILE_REQUIRED_PHRASE = "on-demand throughput isn't supported"
 
 # Bedrock Converse stopReason values that represent a normal, expected end of
 # generation -- the model finished its answer ("end_turn") or is pausing to
@@ -98,74 +66,6 @@ _TRUNCATED_EMPTY_RESPONSE_MESSAGE = (
     "I wasn't able to generate a response before running out of output tokens. "
     "Please try increasing the max tokens setting and asking again."
 )
-
-# AWS region prefix (e.g. "us-east-1") -> Bedrock cross-region
-# inference-profile prefix. Falls back to "us" (the broadest-coverage,
-# most commonly available profile) for regions not covered here -- see
-# `_infer_profile_prefix_for_region`.
-_REGION_TO_PROFILE_PREFIX = {
-    "us": "us",
-    "eu": "eu",
-    "ap-northeast": "jp",
-    "ap-southeast-2": "au",
-}
-
-# Bedrock's real error text uses a typographic right single quotation mark
-# (U+2019, "isn\u2019t") rather than a plain ASCII apostrophe (U+0027,
-# "isn't") -- unlike our hardcoded constant above, which was written with a
-# plain apostrophe. Without normalizing, the substring check below silently
-# never matches against a real Bedrock exception, so the inference-profile
-# retry never fires (it only "worked" against test fixtures that happened to
-# use the same plain apostrophe). Normalize both sides to ASCII before
-# comparing so either quote style matches.
-_APOSTROPHE_VARIANTS = ("\u2019", "\u2018", "`")
-
-
-def _normalize_apostrophes(text: str) -> str:
-    """Replace typographic apostrophe variants with a plain ASCII ``'``."""
-    for variant in _APOSTROPHE_VARIANTS:
-        text = text.replace(variant, "'")
-    return text
-
-
-def _is_context_window_error(exc: Exception) -> bool:
-    """Return True when the exception looks like a context-window overflow."""
-    msg = str(exc).lower()
-    return any(phrase in msg for phrase in _CONTEXT_WINDOW_PHRASES)
-
-
-def _requires_inference_profile(exc: Exception) -> bool:
-    """Return True when Bedrock rejected the request because this model can
-    only be invoked through a cross-region inference profile id."""
-    return _INFERENCE_PROFILE_REQUIRED_PHRASE in _normalize_apostrophes(str(exc).lower())
-
-
-def _infer_profile_prefix_for_region(aws_region: Optional[str]) -> str:
-    """Best-guess Bedrock inference-profile prefix ("us", "eu", "jp", "au")
-    for a given AWS region string, e.g. "us-east-1" -> "us". Defaults to
-    "us" -- the broadest-coverage profile -- when the region is unset or
-    isn't one of the handful of prefixes we know about."""
-    region = (aws_region or "").lower()
-    for region_prefix, profile_prefix in _REGION_TO_PROFILE_PREFIX.items():
-        if region.startswith(region_prefix):
-            return profile_prefix
-    return "us"
-
-
-def _retry_model_id_with_inference_profile(model_id: str, chat_config: Any) -> Optional[str]:
-    """Return a region-prefixed retry id for ``model_id`` (e.g.
-    "meta.llama3-3-70b-instruct-v1:0" -> "us.meta.llama3-3-70b-instruct-v1:0"),
-    or ``None`` if ``model_id`` already carries a recognized region prefix
-    (nothing left to retry with). Prefers the configured ``default_region``
-    when that profile exists, else infers one from ``aws_region``."""
-    region_prefix, _family_key = split_model_id(model_id)
-    if region_prefix in MODEL_ID_REGION_PREFIXES:
-        return None
-    resolved = resolve_model_region(model_id, getattr(chat_config, "default_region", None))
-    if resolved != model_id:
-        return resolved
-    prefix = _infer_profile_prefix_for_region(getattr(chat_config, "aws_region", None))
-    return f"{prefix}.{model_id}"
 
 
 def _extract_json_object(text: str) -> Any:
@@ -269,7 +169,7 @@ def _wrap_model_invocation_error(model_id: str, exc: Exception, chat_config: Any
     )
     reason = str(exc)
     hint = ""
-    if _INFERENCE_PROFILE_REQUIRED_PHRASE in _normalize_apostrophes(reason.lower()):
+    if INFERENCE_PROFILE_REQUIRED_PHRASE in normalize_apostrophes(reason.lower()):
         hint = (
             " This model can only be invoked through a cross-region inference "
             "profile ID (e.g. a 'us.' prefix), not the bare model ID -- it "
@@ -345,18 +245,12 @@ def _prepare_lc_messages(message_dicts: List[Dict], chat_config: Any, model_id: 
     return lc_messages
 
 
-def _cache_usage(usage_metadata: Any) -> Dict[str, int]:
-    """Prompt-cache token counts; see :func:`autolangchat.usage.ledger.cache_token_counts`."""
-    counts = cache_token_counts(usage_metadata)
-    return {key: counts[key] for key in ("cache_read_tokens", "cache_write_tokens") if key in counts}
-
-
-def _from_langchain_message(ai_msg: Any) -> Dict:
+def _from_langchain_message(ai_msg: Any, provider: Optional[ModelProvider] = None) -> Dict:
     """Convert an AIMessage back to internal dict format.
 
     Claude Bedrock Converse can return structured content (a list of
     content blocks like ``[{"type": "text", "text": "...", "index": 0}]``).
-    We normalise that to a plain string.
+    We normalise that to a plain string. Usage is normalized by ``provider``.
     """
     raw_content = ai_msg.content
     if isinstance(raw_content, str):
@@ -374,13 +268,8 @@ def _from_langchain_message(ai_msg: Any) -> Dict:
         content = str(raw_content)
     tool_calls = getattr(ai_msg, "tool_calls", []) or []
 
-    usage = {}
-    if hasattr(ai_msg, "usage_metadata") and ai_msg.usage_metadata:
-        usage = {
-            "input_tokens": ai_msg.usage_metadata.get("input_tokens"),
-            "output_tokens": ai_msg.usage_metadata.get("output_tokens"),
-        }
-        usage.update(_cache_usage(ai_msg.usage_metadata))
+    usage_metadata = getattr(ai_msg, "usage_metadata", None)
+    usage = provider.normalize_usage(usage_metadata) if provider is not None else normalize_usage(usage_metadata)
 
     response_metadata = getattr(ai_msg, "response_metadata", {}) or {}
 
@@ -399,58 +288,20 @@ def _from_langchain_message(ai_msg: Any) -> Dict:
 
 
 def _build_llm(model_id: str, chat_config: Any):
-    """Construct a ChatBedrockConverse instance for the given model_id.
+    """Chat model for ``model_id`` (bare id or ``provider_id:model_id``), built by its provider.
 
-    Parameter selection is delegated to
-    :func:`~autolangchat.model_capabilities.build_bedrock_kwargs`, which drops
-    parameters the model doesn't support (e.g. ``temperature``/``top_p`` for
-    reasoning models) and clamps ``max_tokens`` to the model's output cap, so
-    every model in the catalog is usable and not just Claude Sonnet 5.
-
-    When ``chat_config.langchain_tools`` is populated and the model supports
-    tool calling, the LLM is bound with those tools so the model can request
-    tool calls.
+    Sampling parameters come from ``chat_config``; the provider drops the ones
+    the model doesn't support and binds ``chat_config.langchain_tools`` when
+    the model supports tool calling.
     """
-    if ChatBedrockConverse is None:
-        raise ImportError("langchain-aws is required. Install with: pip install langchain-aws")
-
-    # Set a generous read timeout on the underlying boto3 client so that
-    # large-output requests (e.g. max_tokens=8192) don't hit the default 60s
-    # botocore limit.  chat_config.timeout (default 30s) is intentionally
-    # only a floor input here because it governs tool-call HTTP timeouts, not
-    # Bedrock generation time.
-    kwargs = build_bedrock_kwargs(
-        model_id,
-        chat_config,
-        read_timeout=getattr(chat_config, "timeout", None) or DEFAULT_READ_TIMEOUT,
+    # chat_config.timeout governs tool-call HTTP timeouts; for generation it
+    # is only a floor so large outputs don't hit botocore's 60s default.
+    params = ChatModelParams.from_config(
+        chat_config, read_timeout=getattr(chat_config, "timeout", None) or DEFAULT_READ_TIMEOUT
     )
-
-    # Never log the full kwargs: explicit AWS credentials may be present here.
-    logger.debug(
-        "Building ChatBedrockConverse: model=%s region=%s max_tokens=%s",
-        kwargs.get("model"),
-        kwargs.get("region_name"),
-        kwargs.get("max_tokens"),
+    return get_provider_registry(chat_config).build_chat_model(
+        model_id, params, getattr(chat_config, "langchain_tools", None)
     )
-
-    llm = ChatBedrockConverse(**kwargs)
-
-    # Bind tools from config if available (enables tool-call requests)
-    lc_tools = getattr(chat_config, "langchain_tools", None)
-    if lc_tools and not supports_tool_calling(model_id):
-        logger.warning(
-            "Model '%s' does not support tool calling; skipping bind_tools for %d tool(s)",
-            model_id,
-            len(lc_tools),
-        )
-    elif lc_tools:
-        try:
-            llm = llm.bind_tools(lc_tools)
-            logger.debug("LLM bound with %d tool(s)", len(lc_tools))
-        except Exception as exc:
-            logger.warning("Could not bind tools to LLM: %s", exc)
-
-    return llm
 
 
 async def _invoke_with_streaming(
@@ -581,7 +432,7 @@ def _log_conversation(messages: List[Dict], label: str, family: Optional[str] = 
 async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, Any]:
     """Call the LLM and append the assistant response to state messages.
 
-    Uses ``ChatBedrockConverse`` from langchain-aws.  Model ID, temperature,
+    The model is built by its provider (see :mod:`autolangchat.providers`).  Model ID, temperature,
     max_tokens, and top_p come from the ``ChatConfig`` stored in
     ``config["configurable"]["chat_config"]``.
 
@@ -657,6 +508,8 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
         raise RuntimeError("llm_call_node: chat_config not found in configurable")
 
     primary_model = chat_config.model_id
+    registry = get_provider_registry(chat_config)
+    provider, primary_ref = registry.provider_for(primary_model)
     lc_messages = _prepare_lc_messages(messages, chat_config, primary_model)
     fallback_model = getattr(chat_config, "fallback_model", None)
 
@@ -672,7 +525,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
     except ArtifactError:
         raise
     except Exception as exc:
-        if _is_context_window_error(exc):
+        if provider.is_context_overflow(exc):
             # --- Safety net 1: emergency re-truncation, same model ---
             # Re-run preprocessing with all thresholds halved (threshold_factor)
             # and retry the primary model once before switching models.
@@ -710,7 +563,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
             except ArtifactError:
                 raise
             except Exception as retry_exc:
-                if not (fallback_model and _is_context_window_error(retry_exc)):
+                if not (fallback_model and provider.is_context_overflow(retry_exc)):
                     raise ContextWindowExceededError(
                         f"Primary model ({primary_model}) failed even after emergency re-truncation"
                     ) from retry_exc
@@ -742,17 +595,15 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
                         f"Primary ({primary_model}), emergency re-truncation, and fallback "
                         f"({fallback_model}) models all failed"
                     ) from fb_exc
-        elif _requires_inference_profile(exc) and (
-            profile_model_id := _retry_model_id_with_inference_profile(primary_model, chat_config)
-        ):
-            # Bedrock rejected the bare model id and told us to use a
-            # cross-region inference profile id instead -- retry once with
-            # one derived from chat_config.aws_region, rather than failing
-            # outright or requiring every such model to be manually
-            # allow/deny-listed ahead of time.
+        elif (retry_ref := provider.retry_ref_for_error(primary_ref, exc)) is not None:
+            # The provider maps this error to another id for the same model
+            # (Bedrock: a cross-region inference profile instead of the bare
+            # id). The metadata key keeps its Bedrock-era name for callers.
+            profile_model_id = registry.key(retry_ref)
             logger.warning(
-                "%s requires a cross-region inference profile; retrying as %s",
+                "%s was rejected by provider '%s'; retrying as %s",
                 primary_model,
+                provider.id,
                 profile_model_id,
             )
             try:
@@ -779,7 +630,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
             logger.error("LLM call failed for model %s: %s", primary_model, exc)
             raise _wrap_model_invocation_error(primary_model, exc, chat_config) from exc
 
-    response_dict = _from_langchain_message(ai_msg)
+    response_dict = _from_langchain_message(ai_msg, registry.provider_for(invocation_model_id)[0])
     if usage_ledger is not None:
         usage_ledger.record_usage_metadata(
             purpose=invocation_purpose,

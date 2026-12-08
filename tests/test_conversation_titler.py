@@ -11,10 +11,17 @@ Covers ``generate_conversation_title``:
   (d) falls back to the truncated first message when the LLM call raises;
   (e) falls back to a generic default when there are no user messages at all;
   (f) caps overlong LLM output at the safety-net length.
+
+Also covers ``WebSocketChatHandler._build_title_llm_client``, which builds the
+client through the provider registry (XMGPLAT-11854).
 """
+
+from unittest.mock import patch
 
 from autolangchat.conversation_titler import _TITLE_SYSTEM_PROMPT, generate_conversation_title
 from autolangchat.usage.ledger import UsageLedger
+
+from ._autolangchat_imports import clear_stale_stub_modules
 
 
 class _FakeAIMessage:
@@ -112,3 +119,34 @@ async def test_failed_title_call_records_nothing():
     await generate_conversation_title(_FailingLLM(), _messages(), usage_ledger=ledger, model_id="anthropic.m")
 
     assert ledger.events == []
+
+
+def _title_client_handler(**config_overrides):
+    clear_stale_stub_modules()
+    from autolangchat.config import ChatConfig
+    from autolangchat.websocket_handler import WebSocketChatHandler
+
+    handler = object.__new__(WebSocketChatHandler)
+    handler.config = ChatConfig().model_copy(update=config_overrides)
+    return handler
+
+
+def test_title_client_is_built_by_the_model_provider_with_legacy_kwargs():
+    from autolangchat.model_capabilities import build_bedrock_kwargs
+
+    handler = _title_client_handler(conversation_title_model_id="meta.llama3-3-70b-instruct-v1:0", temperature=0.4)
+
+    with patch("langchain_aws.ChatBedrockConverse") as mock_cls:
+        client = handler._build_title_llm_client()
+
+    assert client is mock_cls.return_value
+    assert mock_cls.call_args.kwargs == build_bedrock_kwargs(
+        "meta.llama3-3-70b-instruct-v1:0", handler.config, max_tokens=60, temperature=None, top_p=None
+    )
+
+
+def test_title_client_falls_back_to_none_when_construction_fails():
+    handler = _title_client_handler()
+
+    with patch("langchain_aws.ChatBedrockConverse", side_effect=RuntimeError("no credentials")):
+        assert handler._build_title_llm_client() is None

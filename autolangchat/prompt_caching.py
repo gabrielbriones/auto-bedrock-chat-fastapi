@@ -43,9 +43,8 @@ from .model_capabilities import (
     get_prompt_cache_max_tokens,
     get_prompt_cache_min_tokens,
     supports_prompt_cache_ttl,
-    supports_prompt_caching,
-    supports_tool_calling,
 )
+from .providers import capabilities_for
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +58,9 @@ DEFAULT_PROMPT_CACHE_TTL = "5m"
 def prompt_caching_active(chat_config: Any, model_id: Optional[str]) -> bool:
     """Whether cachePoint blocks may be sent to ``model_id`` under ``chat_config``."""
     return bool(
-        model_id and getattr(chat_config, "prompt_caching_enabled", False) is True and supports_prompt_caching(model_id)
+        model_id
+        and getattr(chat_config, "prompt_caching_enabled", False) is True
+        and capabilities_for(model_id, chat_config).prompt_caching
     )
 
 
@@ -156,7 +157,7 @@ def apply_cache_points(
     family = family_for_model(model_id)
     cache_point = cache_point_block(model_id, ttl)
     tool_results_cacheable = bool(get_model_profile(model_id).get("prompt_cache_tool_results", True))
-    bound_tools = tools if tools and supports_tool_calling(model_id) else None
+    bound_tools = tools if tools and capabilities_for(model_id).tool_calling else None
     prefix_tokens = estimate_tool_schema_tokens(bound_tools, family=family) if bound_tools else 0
     placed = 0
 

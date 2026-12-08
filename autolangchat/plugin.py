@@ -23,8 +23,7 @@ from .graph.tools.artifact_tools import build_artifact_tools
 from .graph.tools.generator import ToolsGenerator
 from .graph.tools.manager import ToolManager
 from .graph.tools.skill_tools import build_skill_tools
-from .model_capabilities import build_bedrock_kwargs
-from .rag.bedrock_embeddings import BedrockEmbeddingClient
+from .providers import get_provider_registry
 from .session_manager import ChatSessionManager
 from .skills.service import SkillService
 from .spa import dashboard_path, mount_spa
@@ -289,7 +288,7 @@ class AutoLangChatPlugin:
 
         # Initialize components
         self.session_manager = ChatSessionManager(self.config)
-        self.embedding_client = BedrockEmbeddingClient(self.config)
+        self.embedding_client = get_provider_registry(self.config).build_embeddings(self.config.kb_embedding_model)
 
         # Admin-managed skill store. Like the user-settings store, the backend
         # is inferred from the app's existing database; ``None`` when skills
@@ -726,20 +725,7 @@ class AutoLangChatPlugin:
         async def chat_health():
             """Health check for autolangchat service"""
             try:
-                from langchain_aws import ChatBedrockConverse
-                from langchain_core.messages import HumanMessage
-
-                _llm = ChatBedrockConverse(
-                    **build_bedrock_kwargs(
-                        self.config.model_id,
-                        self.config,
-                        # The probe only needs to prove the model answers.
-                        max_tokens=10,
-                        temperature=None,
-                        top_p=None,
-                    )
-                )
-                await _llm.ainvoke([HumanMessage(content="Hello")])
+                await get_provider_registry(self.config).health(self.config.model_id)
                 llm_status = {
                     "status": "healthy",
                     "model": self.config.model_id,
@@ -2400,7 +2386,7 @@ class AutoLangChatPlugin:
         selecting one fails with "The provided model identifier is invalid"
         (XMGPLAT-11193). Ask the Bedrock control plane once and intersect.
 
-        Never raises: ``discover_invocable_model_ids()`` returns ``None`` on
+        Never raises: the provider's ``discover_models()`` returns ``None`` on
         any failure, which leaves the catalog unfiltered exactly as it behaved
         before discovery existed.
         """
@@ -2408,10 +2394,8 @@ class AutoLangChatPlugin:
             logger.debug("Bedrock model discovery disabled; using the static model catalog.")
             return
 
-        from .model_capabilities import discover_invocable_model_ids
-
         before = len(self.config.get_available_models())
-        invocable = await discover_invocable_model_ids(self.config)
+        invocable = await get_provider_registry(self.config).default.discover_models()
         if invocable is None:
             return
 

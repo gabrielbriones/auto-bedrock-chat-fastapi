@@ -81,7 +81,7 @@ def _llm_factory(response_content: str = "hello"):
 
     inst = mock_llm
     patcher = patch(
-        "autolangchat.graph.nodes.llm_call.ChatBedrockConverse",
+        "langchain_aws.ChatBedrockConverse",
         return_value=inst,
     )
     return patcher, inst

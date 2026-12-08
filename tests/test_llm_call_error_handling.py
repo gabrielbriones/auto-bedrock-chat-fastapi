@@ -24,10 +24,8 @@ from autolangchat.config import ChatConfig
 from autolangchat.context_budget import ContextBudget, estimate_message_tokens
 from autolangchat.exceptions import ContextWindowExceededError, ModelInvocationError
 from autolangchat.graph.nodes.llm_call import (
+    _build_llm,
     _from_langchain_message,
-    _infer_profile_prefix_for_region,
-    _requires_inference_profile,
-    _retry_model_id_with_inference_profile,
     _wrap_model_invocation_error,
     llm_call_node,
 )
@@ -35,6 +33,19 @@ from autolangchat.graph.nodes.preprocess import (
     _estimate_pending_message_budgets,
     prepare_message_artifacts,
     preprocess_node,
+)
+from autolangchat.providers import (
+    BaseModelProvider,
+    ModelCapabilities,
+    ModelRef,
+    ProviderConfig,
+    ProviderRegistry,
+    get_provider_registry,
+)
+from autolangchat.providers.bedrock import infer_profile_prefix_for_region as _infer_profile_prefix_for_region
+from autolangchat.providers.bedrock import requires_inference_profile as _requires_inference_profile
+from autolangchat.providers.bedrock import (
+    retry_model_id_with_inference_profile as _retry_model_id_with_inference_profile,
 )
 from autolangchat.usage.ledger import UsageLedger
 
@@ -405,6 +416,88 @@ class TestLLMCallNodeErrorPaths:
         with patch("autolangchat.graph.nodes.llm_call._build_llm", return_value=failing_llm):
             with pytest.raises(ContextWindowExceededError):
                 await llm_call_node(_state(), _runnable_config(chat_config))
+
+
+class _HookProvider(BaseModelProvider):
+    """Non-Bedrock provider whose hooks drive the node's retry, overflow and usage handling."""
+
+    type = "fake"
+
+    def __init__(self, llms):
+        super().__init__(ProviderConfig("local", "fake"))
+        self.llms = list(llms)
+        self.refs = []
+
+    def build_chat_model(self, ref, params, tools=None):
+        self.refs.append(ref)
+        return self.llms.pop(0)
+
+    def build_embeddings(self, ref):
+        raise NotImplementedError
+
+    def list_models(self):
+        return []
+
+    def capabilities(self, ref):
+        return ModelCapabilities()
+
+    async def health(self, ref):
+        return None
+
+    def is_context_overflow(self, exc):
+        return "window full" in str(exc)
+
+    def retry_ref_for_error(self, ref, exc):
+        return ModelRef("local", f"{ref.model_id}-retry") if "retry elsewhere" in str(exc) else None
+
+    def normalize_usage(self, usage_metadata):
+        return {"input_tokens": 1, "output_tokens": 2}
+
+
+def _llm(side_effect):
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(side_effect=side_effect)
+    return llm
+
+
+class TestProviderHooks:
+    """XMGPLAT-11854: the node relies only on ModelProvider hooks, so new adapters need no graph changes."""
+
+    @pytest.mark.asyncio
+    async def test_retry_ref_and_usage_come_from_the_provider(self):
+        provider = _HookProvider([_llm([Exception("retry elsewhere")]), _llm([_ai_message()])])
+
+        with patch(
+            "autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=ProviderRegistry([provider])
+        ):
+            result = await llm_call_node(_state(), _runnable_config(_config(model_id="m1", fallback_model=None)))
+
+        assert provider.refs == [ModelRef("local", "m1"), ModelRef("local", "m1-retry")]
+        assert result["metadata"]["inference_profile_model_id"] == "m1-retry"
+        assert result["messages"][-1]["metadata"]["usage"] == {"input_tokens": 1, "output_tokens": 2}
+
+    @pytest.mark.asyncio
+    async def test_context_overflow_is_classified_by_the_provider(self):
+        provider = _HookProvider([_llm([Exception("window full")]), _llm([_ai_message()])])
+        # Truncation thresholds still come from the Bedrock profile table (XMGPLAT-12420), so use a profiled id.
+        chat_config = _config(model_id=LLAMA_3_3, fallback_model=None)
+
+        with patch(
+            "autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=ProviderRegistry([provider])
+        ):
+            result = await llm_call_node(_state(), _runnable_config(chat_config))
+
+        assert result["metadata"]["emergency_retruncation_applied"] is True
+        assert provider.refs == [ModelRef("local", LLAMA_3_3), ModelRef("local", LLAMA_3_3)]
+
+    def test_build_llm_accepts_a_provider_prefixed_id(self):
+        provider = _HookProvider([MagicMock()])
+        registry = ProviderRegistry([get_provider_registry().default, provider], "bedrock")
+
+        with patch("autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=registry):
+            _build_llm("local:m1", _config())
+
+        assert provider.refs == [ModelRef("local", "m1")]
 
 
 class TestStopReasonMetadata:
