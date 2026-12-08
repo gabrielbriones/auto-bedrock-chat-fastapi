@@ -630,7 +630,13 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
             logger.error("LLM call failed for model %s: %s", primary_model, exc)
             raise _wrap_model_invocation_error(primary_model, exc, chat_config) from exc
 
-    response_dict = _from_langchain_message(ai_msg, registry.provider_for(invocation_model_id)[0])
+    invocation_provider, invocation_ref = registry.provider_for(invocation_model_id)
+    response_dict = _from_langchain_message(ai_msg, invocation_provider)
+    response_model_id = response_dict["metadata"].get("model_id") or invocation_ref.model_id
+    provider_prefix = f"{invocation_ref.provider_id}:"
+    if not response_model_id.startswith(provider_prefix):
+        response_model_id = f"{provider_prefix}{response_model_id}"
+    response_dict["metadata"]["model_id"] = registry.key(response_model_id)
     if usage_ledger is not None:
         usage_ledger.record_usage_metadata(
             purpose=invocation_purpose,
