@@ -10,7 +10,7 @@ import { effectiveModelId, resolveEffectiveModel } from '@/domains/model-config/
 import { representativeModel } from '@/domains/model-config/domain/model-catalog'
 import { visibleFields } from '@/domains/model-config/domain/visible-fields'
 import { ModelPicker } from '@/domains/model-config/presentation/ModelPicker'
-import { ProviderLogo } from '@/domains/model-config/presentation/ProviderLogo'
+import { ModelFamilyLogo } from '@/domains/model-config/presentation/ModelFamilyLogo'
 import { SettingsDialog } from '@/domains/model-config/presentation/SettingsDialog'
 
 export type ComposerModelPickerProps = {
@@ -26,7 +26,7 @@ const TRIGGER = (
   />
 )
 
-function TriggerContent({ name, provider, pending }: { readonly name: string; readonly provider: string | null; readonly pending: boolean }) {
+function TriggerContent({ name, modelFamily, pending }: { readonly name: string; readonly modelFamily: string | null; readonly pending: boolean }) {
   return (
     <>
       {pending ? (
@@ -34,7 +34,7 @@ function TriggerContent({ name, provider, pending }: { readonly name: string; re
           <Loader2Icon aria-hidden className="animate-spin" />
           <span className="sr-only">{MODEL_CONFIG_COPY.pending}</span>
         </>
-      ) : <ProviderLogo provider={provider} />}
+      ) : <ModelFamilyLogo modelFamily={modelFamily} />}
       <span className="truncate">{name}</span>
     </>
   )
@@ -66,7 +66,7 @@ export function ComposerModelPicker({ configuredModel }: ComposerModelPickerProp
         selectable={selectable}
         onSelect={(id) => modelConfig.commit('model_id', id)}
         triggerRender={TRIGGER}
-        triggerContent={<TriggerContent name={modelName} provider={effectiveModel?.provider ?? null} pending={pending} />}
+        triggerContent={<TriggerContent name={modelName} modelFamily={effectiveModel?.modelFamily ?? null} pending={pending} />}
         footer={
           <>
             {selectable ? <DropdownMenuSeparator /> : null}

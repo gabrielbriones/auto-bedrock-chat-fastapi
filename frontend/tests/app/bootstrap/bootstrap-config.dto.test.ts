@@ -51,14 +51,15 @@ describe('toChatBootstrap', () => {
       expect(result.value.availableModels[0]).toEqual({
         id: 'us.anthropic.claude-sonnet-5',
         name: 'Claude Sonnet 5 (US)',
-        provider: 'Anthropic',
+        modelFamily: 'Anthropic',
         supportsTemperature: false,
         maxOutputTokens: 128000,
       });
+      expect(result.value.availableModelGroups[0]?.modelFamily).toBe('Anthropic');
       expect(result.value.availableModelGroups[0]?.models[0]).toEqual({
         id: 'us.anthropic.claude-sonnet-5',
         name: 'Claude Sonnet 5 (US)',
-        provider: 'Anthropic',
+        modelFamily: 'Anthropic',
         supportsTemperature: false,
         maxOutputTokens: 128000,
       });

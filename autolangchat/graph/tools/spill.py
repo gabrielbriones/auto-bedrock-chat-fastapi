@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Any, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
 from ...artifacts import ArtifactError, ArtifactScope, ArtifactStore
-from ...context_budget import estimate_message_parts, provider_for_model
+from ...context_budget import estimate_message_parts, family_for_model
 from ...defaults import ARTIFACT_MARKER_ENTRY_KEY, ARTIFACT_MARKER_ORIGINAL_KEY, ARTIFACT_MARKER_PREVIEW_MAX_CHARS
 from .artifact_tools import artifact_tools_bound
 
@@ -108,13 +108,13 @@ def _is_spillable(entry: Any, exempt_tools: Collection[str]) -> bool:
     return entry.get("result") not in (None, "")
 
 
-def _entry_tokens(role: str, entry: Dict[str, Any], provider: str) -> int:
+def _entry_tokens(role: str, entry: Dict[str, Any], family: str) -> int:
     """Tokens of ``entry`` as the model receives it in a message of ``role``; only ever measured on replacements."""
     if role == "tool":
         message = {"role": "tool", "tool_results": [entry]}
     else:
         message = {"role": role, "content": str(entry["result"])}
-    return sum(part.tokens for part in estimate_message_parts(message, provider))
+    return sum(part.tokens for part in estimate_message_parts(message, family))
 
 
 def _is_short_scalar(value: Any) -> bool:
@@ -215,7 +215,7 @@ def _replacement(
     role: str,
     entry: Dict[str, Any],
     cost: int,
-    provider: str,
+    family: str,
     store: Optional[ArtifactStore],
     scope: Optional[ArtifactScope],
     read_hint: bool,
@@ -236,7 +236,7 @@ def _replacement(
     if store is not None and scope is not None:
         # Size the marker with an approximate size first, so nothing is stored when it would not shrink the result.
         draft = _artifact_marker(payload, len(text), _PLACEHOLDER_HANDLE, store, read_hint, **origin)
-        marker_cost = _entry_tokens(role, {**entry, "result": draft, ARTIFACT_MARKER_ENTRY_KEY: True}, provider)
+        marker_cost = _entry_tokens(role, {**entry, "result": draft, ARTIFACT_MARKER_ENTRY_KEY: True}, family)
         if marker_cost >= cost:
             return None, False, cost
         try:
@@ -258,7 +258,7 @@ def _replacement(
         return None, False, cost
     size_bytes = len(text) if text.isascii() else len(text.encode("utf-8", errors="replace"))
     truncated = {**entry, "result": _truncated_preview(entry, payload, size_bytes)}
-    truncated_cost = _entry_tokens(role, truncated, provider)
+    truncated_cost = _entry_tokens(role, truncated, family)
     if truncated_cost >= cost:
         return None, False, cost
     return truncated, False, truncated_cost
@@ -313,7 +313,7 @@ def replace_oversized_message(
     if not candidates or len(part_tokens) != len(entries) or (role != "tool" and store is None):
         return outcome
 
-    provider = provider_for_model(model_id)
+    family = family_for_model(model_id)
     read_hint = store is not None and artifact_tools_bound(chat_config, model_id)
     costs = list(part_tokens)
     attempted: Set[int] = set()
@@ -323,7 +323,7 @@ def replace_oversized_message(
         entry, tokens = entries[index], costs[index]
         subject = f"tool result {entry.get('name')}" if role == "tool" else f"user message {message_index}"
         sentence_subject = subject[:1].upper() + subject[1:]
-        new_entry, archived, new_tokens = _replacement(role, entry, tokens, provider, store, scope, read_hint)
+        new_entry, archived, new_tokens = _replacement(role, entry, tokens, family, store, scope, read_hint)
         if new_entry is None:
             logger.debug("%s (~%d tokens) was kept: a replacement would not be smaller", sentence_subject, tokens)
             return

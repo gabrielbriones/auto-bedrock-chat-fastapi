@@ -9,7 +9,7 @@ import { buildChromeDriver } from './helpers/webdriver.js'
 const LARGE_MODEL = {
   id: 'large-model',
   name: 'Large Model',
-  provider: 'Provider A',
+  model_family: 'Family A',
   supports_temperature: true,
   max_output_tokens: 8192,
 }
@@ -17,7 +17,7 @@ const LARGE_MODEL = {
 const SMALL_MODEL = {
   id: 'small-model',
   name: 'Small Model',
-  provider: 'Provider B',
+  model_family: 'Family B',
   supports_temperature: true,
   max_output_tokens: 4096,
 }
@@ -28,8 +28,8 @@ const MODEL_CONFIG = {
   overrideDefaults: { model_id: LARGE_MODEL.id, temperature: 0.7, max_tokens: 8192 },
   availableModels: [LARGE_MODEL, SMALL_MODEL],
   availableModelGroups: [
-    { provider: LARGE_MODEL.provider, models: [LARGE_MODEL] },
-    { provider: SMALL_MODEL.provider, models: [SMALL_MODEL] },
+    { model_family: LARGE_MODEL.model_family, models: [LARGE_MODEL] },
+    { model_family: SMALL_MODEL.model_family, models: [SMALL_MODEL] },
   ],
 }
 
@@ -141,8 +141,8 @@ describe('E4, E7 and E8 - prompt and model configuration', function () {
     expect(await settings.getText()).toContain(LARGE_MODEL.name)
     await settings.click()
 
-    const provider = await visibleElement(driver, By.xpath("//*[@role='menuitem'][normalize-space()='Provider B']"))
-    await provider.click()
+    const family = await visibleElement(driver, By.xpath("//*[@role='menuitem'][normalize-space()='Family B']"))
+    await family.click()
     const model = await visibleElement(driver, By.xpath("//*[@role='menuitemradio'][contains(normalize-space(), 'Small Model')]"))
     await model.click()
 

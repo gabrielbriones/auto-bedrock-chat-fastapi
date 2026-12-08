@@ -151,7 +151,7 @@ def _alternate_model_ids(model_id: str) -> list:
     cross-region inference-profile id; ``_PROFILES`` doesn't always carry
     both, so try the other form before giving up.
     """
-    region_prefix, _provider_key = split_model_id(model_id)
+    region_prefix, _family_key = split_model_id(model_id)
     if region_prefix:
         return [model_id[len(region_prefix) + 1 :]]
     # "us" first: it has the broadest model coverage, and capabilities are the

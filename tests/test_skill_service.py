@@ -384,7 +384,7 @@ def _budget(chars):
     """A ContextBudget with room for one result of ``chars`` characters of any content kind."""
     return ContextBudget(
         model_id="",
-        provider="",
+        model_family="",
         max_input_tokens=chars + CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS,
         max_input_tokens_known=True,
         reserved_output_tokens=0,

@@ -24,7 +24,7 @@ from autolangchat.context_budget import (
     estimate_text,
     estimate_tokens,
     estimate_tool_schema_tokens,
-    provider_for_model,
+    family_for_model,
 )
 from autolangchat.defaults import (
     CONTEXT_BUDGET_CHARS_PER_TOKEN,
@@ -49,7 +49,7 @@ FIXTURE_KINDS = {name: meta["kind"] for name, meta in CALIBRATION["fixtures"].it
 # Allowed estimate error vs. real Bedrock input tokens. Underestimating is
 # the dangerous direction (payload sent, model rejects it), so it is held to
 # 5% for every measured model. Overestimating only wastes budget; it is
-# checked against each provider's densest model (the one the ratio is set
+# checked against each model family's densest model (the one the ratio is set
 # from), since lighter tokenizers in the same family are over-estimated by
 # design. log_tabular spans mixed logs and digit-heavy CSV, which differ by
 # ~40% in density, so one ratio cannot fit both within 25%.
@@ -62,10 +62,10 @@ MAX_OVERESTIMATE = {
 
 
 def _calibration_cases():
-    for provider, entry in sorted(CALIBRATION["providers"].items()):
+    for family, entry in sorted(CALIBRATION["model_families"].items()):
         for run in entry["models"]:
             for fixture in run["fixtures"]:
-                yield pytest.param(provider, run, fixture, id=f"{run['model_id']}-{fixture}")
+                yield pytest.param(family, run, fixture, id=f"{run['model_id']}-{fixture}")
 
 
 @pytest.fixture
@@ -190,7 +190,7 @@ class TestClassifyContent:
 
 class TestRatios:
     @pytest.mark.parametrize(
-        "model_id, provider",
+        "model_id, family",
         [
             (CLAUDE, "anthropic"),
             ("global.anthropic.claude-opus-4-8", "anthropic"),
@@ -200,60 +200,60 @@ class TestRatios:
             ("", ""),
         ],
     )
-    def test_provider_for_model(self, model_id, provider):
-        assert provider_for_model(model_id) == provider
+    def test_family_for_model(self, model_id, family):
+        assert family_for_model(model_id) == family
 
-    def test_every_provider_has_every_kind(self):
-        for provider, ratios in CONTEXT_BUDGET_CHARS_PER_TOKEN.items():
-            assert set(ratios) == set(CONTEXT_BUDGET_KINDS), provider
-            assert all(r > 0 for r in ratios.values()), provider
+    def test_every_family_has_every_kind(self):
+        for family, ratios in CONTEXT_BUDGET_CHARS_PER_TOKEN.items():
+            assert set(ratios) == set(CONTEXT_BUDGET_KINDS), family
+            assert all(r > 0 for r in ratios.values()), family
 
-    def test_ratios_differ_by_provider_and_kind(self):
+    def test_ratios_differ_by_family_and_kind(self):
         assert chars_per_token(CONTEXT_BUDGET_KIND_PROSE, "anthropic") < chars_per_token(
             CONTEXT_BUDGET_KIND_PROSE, "openai"
         )
-        for provider in CONTEXT_BUDGET_CHARS_PER_TOKEN:
-            assert chars_per_token(CONTEXT_BUDGET_KIND_JSON, provider) < chars_per_token(
-                CONTEXT_BUDGET_KIND_PROSE, provider
+        for family in CONTEXT_BUDGET_CHARS_PER_TOKEN:
+            assert chars_per_token(CONTEXT_BUDGET_KIND_JSON, family) < chars_per_token(
+                CONTEXT_BUDGET_KIND_PROSE, family
             )
 
     def test_fallback_is_minimum_per_kind(self):
         for kind in CONTEXT_BUDGET_KINDS:
             expected = min(r[kind] for r in CONTEXT_BUDGET_CHARS_PER_TOKEN.values())
             assert CONTEXT_BUDGET_FALLBACK_CHARS_PER_TOKEN[kind] == expected
-            assert chars_per_token(kind, "not-a-provider") == expected
+            assert chars_per_token(kind, "not-a-family") == expected
             assert chars_per_token(kind, None) == expected
 
     def test_unknown_kind_uses_densest_ratio(self):
         assert chars_per_token("weird", "anthropic") == min(CONTEXT_BUDGET_CHARS_PER_TOKEN["anthropic"].values())
 
-    def test_every_calibrated_provider_has_ratios(self):
-        assert set(CALIBRATION["providers"]) <= set(CONTEXT_BUDGET_CHARS_PER_TOKEN)
+    def test_every_calibrated_family_has_ratios(self):
+        assert set(CALIBRATION["model_families"]) <= set(CONTEXT_BUDGET_CHARS_PER_TOKEN)
 
 
 # ── Calibration tolerance ───────────────────────────────
 
 
 class TestCalibrationTolerance:
-    @pytest.mark.parametrize("provider, run, fixture", list(_calibration_cases()))
-    def test_no_underestimate(self, provider, run, fixture):
+    @pytest.mark.parametrize("family, run, fixture", list(_calibration_cases()))
+    def test_no_underestimate(self, family, run, fixture):
         measured = run["fixtures"][fixture]
         text = (FIXTURES_DIR / fixture).read_text(encoding="utf-8")
         assert len(text) == measured["chars"], "fixture changed since calibration; re-calibrate"
-        estimate = estimate_tokens(text, kind=FIXTURE_KINDS[fixture], provider=provider)
+        estimate = estimate_tokens(text, kind=FIXTURE_KINDS[fixture], family=family)
         assert estimate >= measured["fixture_tokens"] * (
             1 - MAX_UNDERESTIMATE
         ), f"{run['model_id']} {fixture}: estimate {estimate} vs real {measured['fixture_tokens']}"
 
-    @pytest.mark.parametrize("provider", sorted(CALIBRATION["providers"]))
+    @pytest.mark.parametrize("family", sorted(CALIBRATION["model_families"]))
     @pytest.mark.parametrize("fixture", sorted(FIXTURE_KINDS))
-    def test_overestimate_bounded_for_densest_model(self, provider, fixture):
+    def test_overestimate_bounded_for_densest_model(self, family, fixture):
         kind = FIXTURE_KINDS[fixture]
-        runs = CALIBRATION["providers"][provider]["models"]
+        runs = CALIBRATION["model_families"][family]["models"]
         text = (FIXTURES_DIR / fixture).read_text(encoding="utf-8")
         real = max(r["fixtures"][fixture]["fixture_tokens"] for r in runs)
-        estimate = estimate_tokens(text, kind=kind, provider=provider)
-        assert estimate <= real * (1 + MAX_OVERESTIMATE[kind]), f"{provider} {fixture}: {estimate} vs {real}"
+        estimate = estimate_tokens(text, kind=kind, family=family)
+        assert estimate <= real * (1 + MAX_OVERESTIMATE[kind]), f"{family} {fixture}: {estimate} vs {real}"
 
 
 # ── Token estimation ────────────────────────────────────
@@ -267,14 +267,12 @@ class TestEstimateTokens:
     def test_rounds_up(self):
         ratio = chars_per_token(CONTEXT_BUDGET_KIND_PROSE, "anthropic")
         text = "a" * (int(ratio * 10) + 1)
-        assert estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_PROSE, provider="anthropic") == math.ceil(
-            len(text) / ratio
-        )
+        assert estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_PROSE, family="anthropic") == math.ceil(len(text) / ratio)
 
     def test_dense_content_costs_more_than_prose(self):
         text = "x" * 10_000
-        prose = estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_PROSE, provider="openai")
-        dense = estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_LOG_TABULAR, provider="openai")
+        prose = estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_PROSE, family="openai")
+        dense = estimate_tokens(text, kind=CONTEXT_BUDGET_KIND_LOG_TABULAR, family="openai")
         assert dense > prose
 
     def test_message_overhead_and_content(self):
@@ -285,7 +283,7 @@ class TestEstimateTokens:
         calls = [{"id": "t1", "name": "get_job", "args": {"job_id": "abc"}}]
         plain = estimate_message_tokens({"role": "assistant", "content": "ok"}, "anthropic")
         with_calls = estimate_message_tokens({"role": "assistant", "content": "ok", "tool_calls": calls}, "anthropic")
-        assert with_calls == plain + estimate_tokens(calls, kind=CONTEXT_BUDGET_KIND_JSON, provider="anthropic")
+        assert with_calls == plain + estimate_tokens(calls, kind=CONTEXT_BUDGET_KIND_JSON, family="anthropic")
 
     def test_tool_use_block_mirrored_in_tool_calls_counted_once(self):
         args = {"query": "x" * 5000}
@@ -303,7 +301,7 @@ class TestEstimateTokens:
         without = AIMessage(content=[], tool_calls=calls)
         assert estimate_message_tokens(with_orphan, "anthropic") == estimate_message_tokens(
             without, "anthropic"
-        ) + estimate_tokens(orphan, kind=CONTEXT_BUDGET_KIND_JSON, provider="anthropic")
+        ) + estimate_tokens(orphan, kind=CONTEXT_BUDGET_KIND_JSON, family="anthropic")
 
     def test_tool_message_expands_per_result(self):
         results = [
@@ -340,15 +338,15 @@ class TestEstimateTokens:
 class TestEstimateDetails:
     @pytest.mark.parametrize("text", ["", "plain prose " * 50, '{"a": [1, 2, 3]}' * 40, "2026-10-29 INFO 12 34\n" * 80])
     def test_estimate_text_matches_estimate_tokens_and_reports_its_inputs(self, text):
-        estimate = estimate_text(text, provider="anthropic")
+        estimate = estimate_text(text, family="anthropic")
 
-        assert estimate.tokens == estimate_tokens(text, provider="anthropic")
+        assert estimate.tokens == estimate_tokens(text, family="anthropic")
         assert estimate.chars == len(text)
         assert estimate.kind == (classify_content(text) if text else CONTEXT_BUDGET_KIND_PROSE)
         assert estimate.chars_per_token == chars_per_token(estimate.kind, "anthropic")
 
     def test_estimate_text_honours_an_explicit_kind(self):
-        estimate = estimate_text("word " * 100, kind=CONTEXT_BUDGET_KIND_JSON, provider="qwen")
+        estimate = estimate_text("word " * 100, kind=CONTEXT_BUDGET_KIND_JSON, family="qwen")
 
         assert estimate.kind == CONTEXT_BUDGET_KIND_JSON
         assert estimate.chars_per_token == chars_per_token(CONTEXT_BUDGET_KIND_JSON, "qwen")
@@ -385,7 +383,7 @@ class TestEstimateDetails:
     )
     def test_user_message_is_one_content_part_describing_its_text(self, text):
         parts = estimate_message_parts({"role": "user", "content": text}, "anthropic")
-        text_estimate = estimate_text(text, provider="anthropic")
+        text_estimate = estimate_text(text, family="anthropic")
 
         assert len(parts) == 1
         [part] = parts
@@ -405,9 +403,9 @@ class TestEstimateDetails:
 
         content, calls = estimate_message_parts(message, "anthropic")
 
-        calls_estimate = estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, provider="anthropic")
+        calls_estimate = estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, family="anthropic")
         assert (content.label, calls.label) == ("content", "tool_calls")
-        assert content.tokens == OVERHEAD + estimate_text(message["content"], provider="anthropic").tokens
+        assert content.tokens == OVERHEAD + estimate_text(message["content"], family="anthropic").tokens
         assert (calls.chars, calls.kind, calls.tokens) == (
             calls_estimate.chars,
             CONTEXT_BUDGET_KIND_JSON,
@@ -423,7 +421,7 @@ class TestEstimateDetails:
         assert calls.label == "tool_calls"
         assert (
             calls.tokens
-            == OVERHEAD + estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, provider="anthropic").tokens
+            == OVERHEAD + estimate_text(tool_calls, kind=CONTEXT_BUDGET_KIND_JSON, family="anthropic").tokens
         )
 
     def test_block_content_has_a_part_per_block_and_skips_tool_use_blocks_of_the_tool_calls(self):
@@ -509,7 +507,7 @@ class TestContextBudget:
             ContextBudget.for_model("acme.mystery-model-v1", max_tokens=100)
         assert first.max_input_tokens == DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
         assert first.max_input_tokens_known is False
-        assert first.provider == "acme"
+        assert first.model_family == "acme"
         warnings = [r for r in caplog.records if "mystery-model" in r.getMessage()]
         assert len(warnings) == 1
 
@@ -526,7 +524,7 @@ class TestContextBudget:
         turn = config.model_copy(update={"model_id": QWEN, "max_tokens": 2000})
         budget = ContextBudget.for_turn(turn, messages=[{"role": "user", "content": "hi"}])
         assert budget.model_id == QWEN
-        assert budget.provider == "qwen"
+        assert budget.model_family == "qwen"
         assert budget.max_input_tokens == 32_768
         assert budget.reserved_output_tokens == 2000
         assert budget.safety_margin_tokens == math.ceil(32_768 * config.context_budget_safety_fraction)

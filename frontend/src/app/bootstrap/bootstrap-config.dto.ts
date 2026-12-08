@@ -16,25 +16,28 @@ const presetPromptSchema = z.object({
 });
 
 // The backend only camelCases top-level `ChatConfig` keys; nested model objects come through
-// as the raw provider-catalog shape (snake_case), so this one is translated explicitly.
+// as the raw backend catalog shape (snake_case), so this one is translated explicitly.
 const availableModelSchema = z
   .object({
     id: z.string(),
     name: z.string(),
-    provider: z.string(),
+    model_family: z.string(),
     supports_temperature: z.boolean(),
     max_output_tokens: z.number(),
   })
-  .transform(({ supports_temperature, max_output_tokens, ...rest }) => ({
+  .transform(({ model_family, supports_temperature, max_output_tokens, ...rest }) => ({
     ...rest,
+    modelFamily: model_family,
     supportsTemperature: supports_temperature,
     maxOutputTokens: max_output_tokens,
   }));
 
-const availableModelGroupSchema = z.object({
-  provider: z.string(),
-  models: z.array(availableModelSchema),
-});
+const availableModelGroupSchema = z
+  .object({
+    model_family: z.string(),
+    models: z.array(availableModelSchema),
+  })
+  .transform(({ model_family, models }) => ({ modelFamily: model_family, models }));
 
 const bootstrapConfigSchema = z.object({
   websocketUrl: z.string(),

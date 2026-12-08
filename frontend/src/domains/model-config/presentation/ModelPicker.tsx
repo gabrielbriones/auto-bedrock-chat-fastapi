@@ -83,7 +83,7 @@ export function ModelPicker({
       }}
       onOpenChangeComplete={(open) => {
         if (open) {
-          setOpenFamily((prev) => prev ?? currentFamily?.provider ?? null)
+          setOpenFamily((prev) => prev ?? currentFamily?.modelFamily ?? null)
         }
       }}
     >
@@ -93,13 +93,11 @@ export function ModelPicker({
       <DropdownMenuContent className="w-auto min-w-48">
         {(selectable ? catalog.families : []).map((family) => (
           <DropdownMenuSub
-            key={family.provider}
-            open={openFamily === family.provider}
-            onOpenChange={(open) => {
-              setOpenFamily((prev) => (open ? family.provider : prev === family.provider ? null : prev))
-            }}
+            key={family.modelFamily}
+            open={openFamily === family.modelFamily}
+            onOpenChange={(open) => setOpenFamily((prev) => (open ? family.modelFamily : prev === family.modelFamily ? null : prev))}
           >
-            <DropdownMenuSubTrigger>{family.provider}</DropdownMenuSubTrigger>
+            <DropdownMenuSubTrigger>{family.modelFamily}</DropdownMenuSubTrigger>
             <DropdownMenuSubContent
               sideOffset={10}
               // Grow upward from the family row: the picker lives at the bottom of the viewport.

@@ -8,9 +8,9 @@ import { ModelPicker } from '@/domains/model-config/presentation/ModelPicker'
 
 const catalog = buildModelCatalog(
   [
-    { id: 'claude', name: 'Claude', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-    { id: 'no-temp', name: 'No Temp Model', provider: 'anthropic', supportsTemperature: false, maxOutputTokens: 1000 },
-    { id: 'gpt', name: 'GPT', provider: 'openai', supportsTemperature: true, maxOutputTokens: 8192 },
+    { id: 'claude', name: 'Claude', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+    { id: 'no-temp', name: 'No Temp Model', modelFamily: 'anthropic', supportsTemperature: false, maxOutputTokens: 1000 },
+    { id: 'gpt', name: 'GPT', modelFamily: 'openai', supportsTemperature: true, maxOutputTokens: 8192 },
   ],
   [],
 )
@@ -30,10 +30,10 @@ describe('ModelPicker', () => {
     const onSelect = jest.fn<(modelId: string) => void>()
     const regional = buildModelCatalog(
       [
-        { id: 'us.anthropic.opus', name: 'Opus (US)', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'anthropic.opus', name: 'Opus', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'global.anthropic.opus', name: 'Opus (Global)', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'anthropic.haiku', name: 'Haiku', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'us.anthropic.opus', name: 'Opus (US)', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'anthropic.opus', name: 'Opus', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'global.anthropic.opus', name: 'Opus (Global)', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'anthropic.haiku', name: 'Haiku', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
       ],
       [],
     )
@@ -54,10 +54,10 @@ describe('ModelPicker', () => {
     const onSelect = jest.fn<(modelId: string) => void>()
     const regional = buildModelCatalog(
       [
-        { id: 'anthropic.opus', name: 'Opus', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'us.anthropic.opus', name: 'Opus (US)', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'global.anthropic.opus', name: 'Opus (Global)', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
-        { id: 'anthropic.haiku', name: 'Haiku', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'anthropic.opus', name: 'Opus', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'us.anthropic.opus', name: 'Opus (US)', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'global.anthropic.opus', name: 'Opus (Global)', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
+        { id: 'anthropic.haiku', name: 'Haiku', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 },
       ],
       [],
       'global',

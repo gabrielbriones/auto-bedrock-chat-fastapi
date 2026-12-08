@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from autolangchat.artifacts import ArtifactError, ArtifactStore
-from autolangchat.context_budget import estimate_message_parts, provider_for_model
+from autolangchat.context_budget import estimate_message_parts, family_for_model
 from autolangchat.graph.graph import build_chat_graph
 from autolangchat.graph.nodes.preprocess import prepare_message_artifacts, preprocess_node
 from autolangchat.message_preprocessor import (
@@ -560,9 +560,9 @@ class TestArchivePassToolMessages:
         sizes: Dict[str, List[int]] = {"preprocess": [], "spill": []}
 
         def spy(where):
-            def estimate(message, provider=None):
+            def estimate(message, family=None):
                 sizes[where].append(len(str(message)))
-                return estimate_message_parts(message, provider)
+                return estimate_message_parts(message, family)
 
             return estimate
 
@@ -693,7 +693,7 @@ class TestOversizedUserMessage:
             await preprocess_node({"messages": _user_history(text), "metadata": {}}, _artifact_config(store, scope))
 
         [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Message context estimate")]
-        [part] = estimate_message_parts(_user_history(text)[0], provider_for_model(_QwenConfig.model_id))
+        [part] = estimate_message_parts(_user_history(text)[0], family_for_model(_QwenConfig.model_id))
         assert f"message_index=0 estimated_tokens={part.tokens} " in line
         # How the number arises: the message text's tokens, characters, content kind and chars/token ratio.
         assert line.endswith(

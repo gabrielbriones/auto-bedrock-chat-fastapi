@@ -75,7 +75,7 @@ graph as `config["configurable"]["usage_ledger"]`:
 | `summarization` | `MessagePreprocessor`, once per AI summarization chunk                                                                             |
 | `title`         | The WebSocket handler's conversation auto-titling                                                                                  |
 
-Each event carries `turn_id`, `provider`, `model_id`, `input_tokens`,
+Each event carries `turn_id`, `model_family`, `model_id`, `input_tokens`,
 `output_tokens`, `cache_read_tokens`, `cache_write_tokens` and a timestamp.
 Measurement happens regardless of `token_usage_enabled`; that setting only
 controls persistence. Callers that invoke the graph without a ledger get a
@@ -156,7 +156,8 @@ the packaged, versioned `autolangchat/usage/pricing.json`, or from
 }
 ```
 
-Keys are `provider:model_id`; a region-prefixed inference-profile id
+Keys are `family:model_id`, where `family` is the lowercase model family from
+the Bedrock model id (`anthropic`, `openai`, …); a region-prefixed inference-profile id
 (`us.anthropic.…`) falls back to the bare model's entry when it has no entry of
 its own. If **any** event in a turn uses a model missing from the table, the
 estimate is unknown: `estimated_cost` is `null` (never `0`) and
@@ -192,7 +193,7 @@ call is tiered on its own, and its prompt size is its whole `input_tokens`
 }
 ```
 
-Packaged rates are the providers' published list prices (Anthropic and OpenAI
+Packaged rates are the model vendors' published list prices (Anthropic and OpenAI
 API). Amazon Bedrock bills OpenAI and Anthropic models itself, and its
 regional endpoints can carry a premium, so treat the estimate as indicative.
 
@@ -212,8 +213,10 @@ For each chat turn, one `token_usage` row is written with:
 - `turn_ts` — when the turn's first AI call happened
 
 and one `token_usage_events` row per usage event (`id` is the event id,
-plus `turn_id`, `purpose`, `provider`, `model_id`, the four token counts and
-`event_ts`).
+plus `turn_id`, `purpose`, `model_family`, `model_id`, the four token counts and
+`event_ts`). Databases created by earlier releases had this column named
+`provider`; it is renamed on startup (see the migration note in
+[Configuration](configuration.md#dynamic-parameter-overrides)).
 
 `record_turn` is an upsert keyed on `id`: a pending row is replaced by the
 final one, while a final row is never overwritten, so retried writes are

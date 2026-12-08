@@ -74,7 +74,7 @@ OVERRIDABLE_PARAMS = OVERRIDABLE_LLM_PARAMS | OVERRIDABLE_FEATURE_TOGGLES
 # Bedrock cross-region inference-profile prefixes. A model id may be either a
 # bare foundation-model id ("anthropic.claude-opus-4-8") or one of these
 # prefixed inference-profile ids ("us.anthropic.claude-opus-4-8"). The prefix
-# is stripped when deriving the provider so both forms group together; the
+# is stripped when deriving the model family so both forms group together; the
 # profile's display name already disambiguates the region ("Claude Opus 4.8
 # (US)" vs "Claude Opus 4.8").
 MODEL_ID_REGION_PREFIXES = frozenset({"us", "eu", "au", "jp", "global"})
@@ -84,11 +84,12 @@ MODEL_ID_REGION_PREFIXES = frozenset({"us", "eu", "au", "jp", "global"})
 # ``ChatConfig.default_region`` and :func:`resolve_model_region`.
 DEFAULT_MODEL_REGION = "global"
 
-# Human-readable labels for the provider segment of a Bedrock model id, used as
-# the first level of the grouped model dropdown. Unknown providers fall back to
-# a title-cased version of the raw segment, so a newly-added vendor still shows
-# up (just without a curated label).
-PROVIDER_DISPLAY_NAMES = {
+# Human-readable labels for the model-family segment of a Bedrock model id
+# (the model vendor, e.g. "anthropic"), used as the first level of the grouped
+# model dropdown. Unknown families fall back to a title-cased version of the
+# raw segment, so a newly-added vendor still shows up (just without a curated
+# label).
+MODEL_FAMILY_DISPLAY_NAMES = {
     "ai21": "AI21 Labs",
     "amazon": "Amazon",
     "anthropic": "Anthropic",
@@ -111,7 +112,7 @@ PROVIDER_DISPLAY_NAMES = {
 
 
 def split_model_id(model_id: str) -> "tuple[Optional[str], str]":
-    """Split a Bedrock model id into ``(region_prefix, provider_key)``.
+    """Split a Bedrock model id into ``(region_prefix, family_key)``.
 
     ``region_prefix`` is ``None`` for bare foundation-model ids::
 
@@ -139,17 +140,17 @@ def resolve_model_region(model_id: str, default_region: Optional[str]) -> str:
     """
     if not model_id or not default_region:
         return model_id
-    region_prefix, _provider_key = split_model_id(model_id)
+    region_prefix, _family_key = split_model_id(model_id)
     if region_prefix is not None:
         return model_id
     candidate = f"{default_region}.{model_id}"
     return candidate if candidate in _PROFILES else model_id
 
 
-def get_model_provider(model_id: str) -> str:
-    """Human-readable provider label for ``model_id`` (e.g. ``"Anthropic"``)."""
-    _region, provider_key = split_model_id(model_id)
-    return PROVIDER_DISPLAY_NAMES.get(provider_key, provider_key.replace("-", " ").title())
+def get_model_family(model_id: str) -> str:
+    """Human-readable model-family label for ``model_id`` (e.g. ``"Anthropic"``)."""
+    _region, family_key = split_model_id(model_id)
+    return MODEL_FAMILY_DISPLAY_NAMES.get(family_key, family_key.replace("-", " ").title())
 
 
 def _build_default_available_models() -> List[str]:
@@ -287,20 +288,30 @@ class ChatConfig(BaseSettings):
         ),
     )
 
-    providers: Optional[List[str]] = Field(
+    model_family: Optional[List[str]] = Field(
+        default=None,
+        alias="AUTOCHAT_MODEL_FAMILY",
+        description=(
+            "Comma-separated allowlist of model families (the model vendor, e.g. "
+            "AUTOCHAT_MODEL_FAMILY=Anthropic,Meta,OpenAI) to offer in the settings sidebar's "
+            "model_id dropdown. When set, ChatConfig.get_available_models() is filtered to "
+            "only include models whose family (see get_model_family()) matches one of "
+            "these names -- matched case-insensitively against the family labels derived "
+            "from langchain_aws.data._profiles._PROFILES. Combines with "
+            "AUTOCHAT_AVAILABLE_MODELS: the family filter is applied on top of whichever "
+            "model list is in effect (the available_models override, or the full "
+            "DEFAULT_AVAILABLE_MODELS catalog). When unset, models from all families are "
+            "offered."
+        ),
+    )
+
+    removed_providers: Optional[str] = Field(
         default=None,
         alias="AUTOCHAT_PROVIDERS",
+        exclude=True,
         description=(
-            "Comma-separated allowlist of model providers (e.g. "
-            "AUTOCHAT_PROVIDERS=Anthropic,Meta,OpenAI) to offer in the settings sidebar's "
-            "model_id dropdown. When set, ChatConfig.get_available_models() is filtered to "
-            "only include models whose provider (see get_model_provider()) matches one of "
-            "these names -- matched case-insensitively against the provider labels derived "
-            "from langchain_aws.data._profiles._PROFILES. Combines with "
-            "AUTOCHAT_AVAILABLE_MODELS: the provider filter is applied on top of whichever "
-            "model list is in effect (the available_models override, or the full "
-            "DEFAULT_AVAILABLE_MODELS catalog). When unset, models from all providers are "
-            "offered."
+            "Removed: AUTOCHAT_PROVIDERS was renamed to AUTOCHAT_MODEL_FAMILY. Setting it "
+            "fails startup (see validate_providers_removed()) instead of being silently ignored."
         ),
     )
 
@@ -1144,7 +1155,8 @@ class ChatConfig(BaseSettings):
         description=(
             "Optional JSON pricing table replacing the packaged "
             "``autolangchat/usage/pricing.json``: ``pricing_revision``, "
-            "``currency`` and ``models`` keyed by ``provider:model_id`` with "
+            "``currency`` and ``models`` keyed by ``family:model_id`` (the lowercase "
+            "model family from the Bedrock model id, e.g. ``anthropic:anthropic.claude-sonnet-5``) with "
             "``input/output/cache_read/cache_write_per_million`` rates. Turns "
             "using a model missing from the table report ``estimated_cost: null``."
         ),
@@ -1605,7 +1617,7 @@ class ChatConfig(BaseSettings):
         "sso_allowed_return_prefixes",
         "allowed_dynamic_overrides",
         "available_models",
-        "providers",
+        "model_family",
         mode="before",
     )
     @classmethod
@@ -1681,20 +1693,20 @@ class ChatConfig(BaseSettings):
             )
         return v
 
-    @field_validator("providers")
+    @field_validator("model_family")
     @classmethod
-    def validate_providers_are_known(cls, v):
-        """Validate and normalize provider names against the known catalog.
+    def validate_model_family_is_known(cls, v):
+        """Validate and normalize model family names against the known catalog.
 
-        Matches each entry case-insensitively against the provider labels
-        derived from ``_PROFILES`` (via ``get_model_provider()``) and
+        Matches each entry case-insensitively against the family labels
+        derived from ``_PROFILES`` (via ``get_model_family()``) and
         normalizes it to that label's canonical casing, so
-        ``AUTOCHAT_PROVIDERS=anthropic,META`` behaves the same as
-        ``AUTOCHAT_PROVIDERS=Anthropic,Meta``.
+        ``AUTOCHAT_MODEL_FAMILY=anthropic,META`` behaves the same as
+        ``AUTOCHAT_MODEL_FAMILY=Anthropic,Meta``.
         """
         if v is None or not _PROFILES:
             return v
-        known = {get_model_provider(model_id) for model_id in _PROFILES}
+        known = {get_model_family(model_id) for model_id in _PROFILES}
         known_lookup = {name.lower(): name for name in known}
         normalized: List[str] = []
         unknown: List[str] = []
@@ -1706,9 +1718,21 @@ class ChatConfig(BaseSettings):
                 normalized.append(canonical)
         if unknown:
             raise ValueError(
-                f"providers contains unrecognized provider name(s): {unknown} " f"(known providers: {sorted(known)})"
+                f"model_family contains unrecognized model family name(s): {unknown} "
+                f"(known model families: {sorted(known)})"
             )
         return normalized
+
+    @field_validator("removed_providers")
+    @classmethod
+    def validate_providers_removed(cls, v):
+        """Fail startup when the removed ``AUTOCHAT_PROVIDERS`` variable is set."""
+        if v is not None:
+            raise ValueError(
+                "AUTOCHAT_PROVIDERS has been removed; use AUTOCHAT_MODEL_FAMILY instead "
+                "(same comma-separated allowlist of model families, e.g. AUTOCHAT_MODEL_FAMILY=Anthropic,Meta)"
+            )
+        return v
 
     @field_validator("sso_provider")
     @classmethod
@@ -1894,9 +1918,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         ``DEFAULT_AVAILABLE_MODELS`` -- the full tool-calling-capable
         langchain-aws catalog (see ``_build_default_available_models()``).
 
-        When ``providers`` is configured (via ``AUTOCHAT_PROVIDERS``), the
+        When ``model_family`` is configured (via ``AUTOCHAT_MODEL_FAMILY``), the
         resulting list is further filtered down to only models whose
-        provider (``get_model_provider()``) is in that allowlist.
+        family (``get_model_family()``) is in that allowlist.
 
         Finally, when startup model discovery ran successfully (see
         ``model_discovery_enabled`` and ``set_invocable_model_ids()``), the
@@ -1908,9 +1932,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         returned something unexpected rather than that no model works.
         """
         models = self.available_models or DEFAULT_AVAILABLE_MODELS
-        if self.providers:
-            allowed_providers = set(self.providers)
-            models = [m for m in models if get_model_provider(m) in allowed_providers]
+        if self.model_family:
+            allowed_families = set(self.model_family)
+            models = [m for m in models if get_model_family(m) in allowed_families]
 
         if self._invocable_model_ids is not None:
             invocable = [m for m in models if m in self._invocable_model_ids]
@@ -1926,7 +1950,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
 
     def get_available_models_for_ui(self) -> List[Dict[str, Any]]:
         """``get_available_models()``, paired with each model's human-readable
-        display name, provider label and ``temperature``-support flag from
+        display name, model family label and ``temperature``-support flag from
         ``_PROFILES``, for rendering in the settings sidebar.
 
         The UI only ever sees ``name`` for display; the backend keeps using
@@ -1956,7 +1980,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             {
                 "id": model_id,
                 "name": _PROFILES.get(model_id, {}).get("name", model_id),
-                "provider": get_model_provider(model_id),
+                "model_family": get_model_family(model_id),
                 "supports_temperature": _PROFILES.get(model_id, {}).get("temperature", True),
                 "max_output_tokens": _PROFILES.get(model_id, {}).get("max_output_tokens"),
             }
@@ -1964,27 +1988,27 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         ]
 
     def get_available_models_grouped_for_ui(self) -> List[Dict[str, Any]]:
-        """``get_available_models_for_ui()``, grouped by provider for the
-        two-level model dropdown (provider ``<optgroup>`` -> model ``<option>``).
+        """``get_available_models_for_ui()``, grouped by model family for the
+        two-level model dropdown (family ``<optgroup>`` -> model ``<option>``).
 
-        Returns ``[{"provider": "Anthropic", "models": [<ui entries>]}, ...]``,
-        providers sorted alphabetically and models sorted by display name
-        within each provider. The provider holding the currently configured
+        Returns ``[{"model_family": "Anthropic", "models": [<ui entries>]}, ...]``,
+        families sorted alphabetically and models sorted by display name
+        within each family. The family holding the currently configured
         ``model_id`` is listed first so the active model is easy to find.
         """
         groups: Dict[str, List[Dict[str, Any]]] = {}
         for model in self.get_available_models_for_ui():
-            groups.setdefault(model["provider"], []).append(model)
+            groups.setdefault(model["model_family"], []).append(model)
 
-        current_provider = get_model_provider(self.model_id)
-        ordered_providers = sorted(groups, key=lambda p: (p != current_provider, p.lower()))
+        current_family = get_model_family(self.model_id)
+        ordered_families = sorted(groups, key=lambda f: (f != current_family, f.lower()))
 
         return [
             {
-                "provider": provider,
-                "models": sorted(groups[provider], key=lambda m: m["name"]),
+                "model_family": family,
+                "models": sorted(groups[family], key=lambda m: m["name"]),
             }
-            for provider in ordered_providers
+            for family in ordered_families
         ]
 
     def get_model_display_name(self, model_id: Optional[str] = None) -> str:
@@ -2199,6 +2223,12 @@ def load_config(
             overrides["system_prompt"] = system_prompt
 
         # Add any additional kwargs
+        if kwargs.get("providers") is not None:
+            # ``providers`` was renamed; extra keys would otherwise be dropped silently below.
+            raise ConfigurationError(
+                "The 'providers' override has been removed; use 'model_family' instead "
+                "(same allowlist of model families, e.g. model_family=['Anthropic', 'Meta'])"
+            )
         overrides.update({k: v for k, v in kwargs.items() if v is not None})
 
         if overrides:

@@ -687,7 +687,7 @@ class AutoLangChatPlugin:
             # catalog). Each entry is {"id": model_id, "name": display_name,
             # ...} -- the UI only ever renders "name"; the backend keeps using
             # "id" (model_id). The grouped variant drives the two-level
-            # provider -> model dropdown; the flat list is still used for
+            # model_family -> model dropdown; the flat list is still used for
             # per-model capability lookups by id.
             "available_models": self.config.get_available_models_for_ui(),
             "available_model_groups": self.config.get_available_models_grouped_for_ui(),

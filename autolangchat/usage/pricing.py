@@ -54,7 +54,7 @@ def estimate_cost(
     events: Iterable[UsageEvent],
     pricing_table: Optional[Mapping[str, Any]] = None,
 ) -> Optional[CostEstimate]:
-    """Estimate event cost; return ``None`` if any provider/model is unpriced.
+    """Estimate event cost; return ``None`` if any model family/model is unpriced.
 
     Cached token counts are subsets of input tokens, so they are priced at
     their cache rates and removed from the uncached input quantity. One-hour
@@ -68,7 +68,7 @@ def estimate_cost(
     currencies = set()
 
     for event in events:
-        model = _lookup_model(models, event.provider, event.model_id)
+        model = _lookup_model(models, event.model_family, event.model_id)
         if model is None:
             return None
         model = _tier_for(model, event.input_tokens)
@@ -125,13 +125,13 @@ def summarize_usage(
     return summary, estimate
 
 
-def _lookup_model(models: Mapping[str, Any], provider: str, model_id: str) -> Optional[Mapping[str, Any]]:
-    """Exact ``provider:model_id`` entry, else the entry for the id without its region prefix."""
-    model = models.get(f"{provider}:{model_id}")
+def _lookup_model(models: Mapping[str, Any], model_family: str, model_id: str) -> Optional[Mapping[str, Any]]:
+    """Exact ``family:model_id`` entry, else the entry for the id without its region prefix."""
+    model = models.get(f"{model_family}:{model_id}")
     if model is None:
         region_prefix, _ = split_model_id(model_id)
         if region_prefix is not None:
-            model = models.get(f"{provider}:{model_id[len(region_prefix) + 1:]}")
+            model = models.get(f"{model_family}:{model_id[len(region_prefix) + 1:]}")
     return model if isinstance(model, Mapping) else None
 
 

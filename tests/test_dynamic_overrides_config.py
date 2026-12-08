@@ -67,32 +67,57 @@ class TestDynamicOverrideConfigFields:
         assert config.available_models == ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"]
         assert config.get_available_models() == ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"]
 
-    def test_providers_defaults_to_none(self):
+    def test_model_family_defaults_to_none(self):
         config = _load_config()
-        assert config.providers is None
+        assert config.model_family is None
 
-    def test_providers_from_env_var_comma_separated_and_normalized(self):
-        config = _load_config(AUTOCHAT_PROVIDERS="anthropic,OpenAI")
-        assert config.providers == ["Anthropic", "OpenAI"]
+    def test_model_family_from_env_var_comma_separated_and_normalized(self):
+        config = _load_config(AUTOCHAT_MODEL_FAMILY="anthropic,OpenAI")
+        assert config.model_family == ["Anthropic", "OpenAI"]
 
-    def test_providers_filters_get_available_models(self):
+    def test_model_family_filters_get_available_models(self):
         import autolangchat.config as config_module
 
-        config = _load_config(AUTOCHAT_PROVIDERS="Anthropic")
+        config = _load_config(AUTOCHAT_MODEL_FAMILY="Anthropic")
         models = config.get_available_models()
         assert len(models) > 0
-        assert all(config_module.get_model_provider(m) == "Anthropic" for m in models)
+        assert all(config_module.get_model_family(m) == "Anthropic" for m in models)
 
-    def test_providers_filters_available_models_override(self):
+    def test_model_family_filters_available_models_override(self):
         config = _load_config(
-            AUTOCHAT_PROVIDERS="Anthropic",
+            AUTOCHAT_MODEL_FAMILY="Anthropic",
             AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,openai.gpt-oss-120b-1:0",
         )
         assert config.get_available_models() == ["us.anthropic.claude-sonnet-5"]
 
-    def test_unknown_provider_rejected_at_construction(self):
-        with pytest.raises(ValidationError, match="unrecognized provider name"):
-            _load_config(AUTOCHAT_PROVIDERS="Anthropic,NotARealProvider")
+    def test_unknown_model_family_rejected_at_construction(self):
+        with pytest.raises(ValidationError, match="unrecognized model family name"):
+            _load_config(AUTOCHAT_MODEL_FAMILY="Anthropic,NotARealFamily")
+
+    @pytest.mark.parametrize("value", ["Anthropic,Meta", ""])
+    def test_removed_autochat_providers_fails_startup_naming_replacement(self, value):
+        with pytest.raises(ValidationError, match="AUTOCHAT_MODEL_FAMILY"):
+            _load_config(AUTOCHAT_PROVIDERS=value)
+
+    def test_removed_providers_override_in_load_config_is_rejected_not_dropped(self):
+        from autolangchat.exceptions import ConfigurationError
+
+        with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5"}, clear=True):
+            import autolangchat.config as cfg_mod
+
+            with pytest.raises(ConfigurationError, match="model_family"):
+                cfg_mod.load_config(providers=["Anthropic"])
+            assert cfg_mod.load_config(providers=None).model_family is None
+            assert cfg_mod.load_config(model_family=["Meta"]).model_family == ["Meta"]
+
+    def test_removed_autochat_providers_in_env_file_fails_startup(self, tmp_path):
+        env_file = tmp_path / ".env"
+        env_file.write_text("AUTOCHAT_PROVIDERS=Anthropic\n", encoding="utf-8")
+        with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5"}, clear=True):
+            import autolangchat.config as cfg_mod
+
+            with pytest.raises(ValidationError, match="AUTOCHAT_MODEL_FAMILY"):
+                cfg_mod.ChatConfig(_env_file=str(env_file))
 
 
 class TestModelCatalog:
@@ -117,10 +142,10 @@ class TestModelCatalog:
             ("acme-labs.example-model", "Acme Labs"),
         ],
     )
-    def test_get_model_provider(self, model_id, expected):
+    def test_get_model_family(self, model_id, expected):
         import autolangchat.config as config_module
 
-        assert config_module.get_model_provider(model_id) == expected
+        assert config_module.get_model_family(model_id) == expected
 
     def test_build_default_available_models_filters_and_sorts_tool_calling_profiles(self, monkeypatch):
         import autolangchat.config as config_module
@@ -146,7 +171,7 @@ class TestModelCatalog:
 
         groups = config.get_available_models_grouped_for_ui()
 
-        assert [group["provider"] for group in groups] == ["OpenAI", "Anthropic"]
+        assert [group["model_family"] for group in groups] == ["OpenAI", "Anthropic"]
         assert [model["name"] for model in groups[1]["models"]] == [
             "Claude Opus 4.8 (US)",
             "Claude Sonnet 5 (US)",
@@ -181,14 +206,14 @@ class TestModelProfileRestriction:
         assert {
             "id": "us.anthropic.claude-sonnet-5",
             "name": "Claude Sonnet 5 (US)",
-            "provider": "Anthropic",
+            "model_family": "Anthropic",
             "supports_temperature": False,
             "max_output_tokens": 128000,
         } in ui_models
         assert {
             "id": "us.anthropic.claude-opus-4-8",
             "name": "Claude Opus 4.8 (US)",
-            "provider": "Anthropic",
+            "model_family": "Anthropic",
             "supports_temperature": False,
             "max_output_tokens": 128000,
         } in ui_models
@@ -203,7 +228,7 @@ class TestModelProfileRestriction:
         assert {
             "id": "openai.gpt-oss-120b-1:0",
             "name": "gpt-oss-120b",
-            "provider": "OpenAI",
+            "model_family": "OpenAI",
             "supports_temperature": True,
             "max_output_tokens": 128000,
         } in ui_models

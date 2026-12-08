@@ -97,7 +97,7 @@ CHARS_PER_TOKEN_ESTIMATE = 4.0
 # ── Context Budget ──────────────────────────────────────
 # Chars/token ratios used by autolangchat.context_budget to estimate input
 # tokens *before* invocation (Bedrock Converse has no count-tokens call in
-# this pipeline). Keyed by the raw Bedrock provider key from
+# this pipeline). Keyed by the raw Bedrock model-family key from
 # config.split_model_id() (e.g. "anthropic" for "us.anthropic.claude-...")
 # because model families use different tokenizers, then by content kind:
 # dense JSON tokenizes at roughly 1.7-2.5 chars/token, log/tabular output
@@ -105,9 +105,9 @@ CHARS_PER_TOKEN_ESTIMATE = 4.0
 # digit), prose at about 3.4-5.3.
 #
 # Calibrated 2026-10-15 (langchain-aws 1.8.1, us-east-1) against real
-# Bedrock usage_metadata.input_tokens for 1-4 models per provider; raw
+# Bedrock usage_metadata.input_tokens for 1-4 models per family; raw
 # numbers are in tests/fixtures/context_budget/calibration.json. Each value
-# is the lowest measured chars/token across that provider's models and the
+# is the lowest measured chars/token across that family's models and the
 # kind's fixtures, / 1.05, rounded down to 0.05, so the densest tokenizer in
 # a family is estimated a few percent high and lighter ones (e.g. Claude
 # Haiku 4.5 vs Sonnet/Opus, Nova 2 Lite vs Nova Micro/Pro) further over.
@@ -148,8 +148,8 @@ CONTEXT_BUDGET_CHARS_PER_TOKEN = {
     "zai": _ratios(5.05, 2.30, 1.40),  # 3
 }
 
-# Providers with no calibrated entry use the most conservative (lowest)
-# chars/token ratio seen across all calibrated providers for each kind, so
+# Families with no calibrated entry use the most conservative (lowest)
+# chars/token ratio seen across all calibrated families for each kind, so
 # an uncalibrated tokenizer is over- rather than under-estimated.
 CONTEXT_BUDGET_FALLBACK_CHARS_PER_TOKEN = {
     kind: min(ratios[kind] for ratios in CONTEXT_BUDGET_CHARS_PER_TOKEN.values()) for kind in CONTEXT_BUDGET_KINDS

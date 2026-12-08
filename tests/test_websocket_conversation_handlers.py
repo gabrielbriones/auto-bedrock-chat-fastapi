@@ -903,7 +903,9 @@ async def test_final_usage_reaches_every_tab_of_the_sender_but_no_stranger():
         stranger = await harness.connect("bob")
         harness.handler._build_title_llm_client = lambda: None
         ledger = UsageLedger("turn-1")
-        ledger.record(purpose="chat", provider="anthropic", model_id="anthropic.m", input_tokens=10, output_tokens=2)
+        ledger.record(
+            purpose="chat", model_family="anthropic", model_id="anthropic.m", input_tokens=10, output_tokens=2
+        )
         turn_usage = websocket_handler._PendingTurnUsage(
             ledger=ledger,
             session_id="s",

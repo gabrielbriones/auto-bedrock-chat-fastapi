@@ -63,8 +63,9 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
         against the database on :meth:`open`. Set ``False`` if a separate
         provisioning task owns the DDL lifecycle. The DDL also carries the
         idempotent ``ALTER TABLE ... ADD COLUMN IF NOT EXISTS`` migrations
-        (e.g. ``cache_read_tokens``/``cache_write_tokens``) for tables created
-        by earlier releases, so provisioning must re-apply it on upgrade.
+        (e.g. ``cache_read_tokens``/``cache_write_tokens``) and the guarded
+        ``token_usage_events.provider`` -> ``model_family`` rename for tables
+        created by earlier releases, so provisioning must re-apply it on upgrade.
     """
 
     SCHEMA_RESOURCE = ("autolangchat.db.sql", "token_usage_schema.sql")
@@ -172,7 +173,7 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
             return
         sql = """
             INSERT INTO token_usage_events
-                (id, turn_id, purpose, provider, model_id, input_tokens, output_tokens,
+                (id, turn_id, purpose, model_family, model_id, input_tokens, output_tokens,
                  cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, event_ts)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
@@ -182,7 +183,7 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
                 e.event_id,
                 e.turn_id,
                 e.purpose,
-                e.provider,
+                e.model_family,
                 e.model_id,
                 e.input_tokens,
                 e.output_tokens,

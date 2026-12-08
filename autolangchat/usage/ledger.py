@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from ..context_budget import provider_for_model
+from ..context_budget import family_for_model
 from ..model_capabilities import get_model_profile
 
 UsagePurpose = Literal["chat", "summarization", "retry", "title", "embedding"]
@@ -48,7 +48,7 @@ class UsageEvent:
 
     turn_id: str
     purpose: UsagePurpose
-    provider: str
+    model_family: str
     model_id: str
     input_tokens: int = 0
     output_tokens: int = 0
@@ -95,7 +95,7 @@ class UsageLedger:
         self,
         *,
         purpose: UsagePurpose,
-        provider: str,
+        model_family: str,
         model_id: str,
         input_tokens: int = 0,
         output_tokens: int = 0,
@@ -106,7 +106,7 @@ class UsageLedger:
         event = UsageEvent(
             turn_id=self.turn_id,
             purpose=purpose,
-            provider=provider,
+            model_family=model_family,
             model_id=model_id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
@@ -131,7 +131,7 @@ class UsageLedger:
         cache = cache_token_counts(usage_metadata)
         return self.record(
             purpose=purpose,
-            provider=provider_for_model(model_id),
+            model_family=family_for_model(model_id),
             model_id=model_id,
             input_tokens=_token_count(usage_metadata.get("input_tokens")),
             output_tokens=_token_count(usage_metadata.get("output_tokens")),

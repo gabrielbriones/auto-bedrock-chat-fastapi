@@ -182,7 +182,7 @@ model overrides, and reserves the tools actually bound to the model
 ### Content kind and chars/token ratios
 
 Tokens per character depend on the content and on the model's tokenizer, so
-the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
+the estimate is `ceil(chars / ratio)` with a ratio per **model family** and
 **content kind**:
 
 | Kind          | Detected when                                                                          | Typical chars/token |
@@ -194,10 +194,10 @@ the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
 - Only the first 64 KB is inspected, so classifying multi-MB payloads stays
   cheap.
 - Ratios are in `CONTEXT_BUDGET_CHARS_PER_TOKEN` in `autolangchat/defaults.py`,
-  keyed by the Bedrock provider in the model id (`anthropic`, `amazon`,
+  keyed by the Bedrock model family in the model id (`anthropic`, `amazon`,
   `openai`, `qwen`, ...). Anthropic prose is notably denser (3.40) than most
-  other providers (~5.0).
-- A provider without calibrated ratios uses the lowest ratio of any provider
+  other families (~5.0).
+- A model family without calibrated ratios uses the lowest ratio of any family
   for each kind, so it is over- rather than under-estimated.
 - Digit-heavy CSV is the densest content: some tokenizers split every digit
   (about 1 char/token). `log_tabular` ratios are set to cover it, so
@@ -206,8 +206,8 @@ the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
 ### Calibration
 
 The ratios were measured against real Bedrock `input_tokens` for 40 models
-across 15 providers (2026-10-15, `langchain-aws` 1.8.1). Each ratio is the
-densest model of that provider, minus 5% headroom, so estimates run high
+across 15 model families (2026-10-15, `langchain-aws` 1.8.1). Each ratio is the
+densest model of that family, minus 5% headroom, so estimates run high
 rather than low. Raw measurements and fixtures are in
 `tests/fixtures/context_budget/`, and `tests/test_context_budget.py` checks
 that no measured model is underestimated by more than 5%.

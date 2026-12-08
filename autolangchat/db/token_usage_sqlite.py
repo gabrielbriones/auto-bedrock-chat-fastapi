@@ -155,7 +155,22 @@ class SQLiteTokenUsageStore(BaseTokenUsageStore):
             conn.executescript(ddl)
             conn.commit()
         self._migrate_columns_locked(conn)
+        self._rename_events_provider_column_locked(conn)
         self._conn = conn
+
+    @staticmethod
+    def _rename_events_provider_column_locked(conn: sqlite3.Connection) -> None:
+        """Idempotently rename ``token_usage_events.provider`` to ``model_family``.
+
+        SQLite has no ``RENAME COLUMN IF EXISTS``, so the column list is checked
+        under a write lock; ``CREATE TABLE IF NOT EXISTS`` alone never renames it.
+        """
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(token_usage_events)")}
+            if "provider" in existing and "model_family" not in existing:
+                conn.execute("ALTER TABLE token_usage_events RENAME COLUMN provider TO model_family")
+                logger.info("Migrated token_usage_events table: renamed column provider to model_family")
 
     @staticmethod
     def _migrate_columns_locked(conn: sqlite3.Connection) -> None:
@@ -241,7 +256,7 @@ class SQLiteTokenUsageStore(BaseTokenUsageStore):
             return
         sql = """
             INSERT OR IGNORE INTO token_usage_events
-                (id, turn_id, purpose, provider, model_id, input_tokens, output_tokens,
+                (id, turn_id, purpose, model_family, model_id, input_tokens, output_tokens,
                  cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, event_ts)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
@@ -250,7 +265,7 @@ class SQLiteTokenUsageStore(BaseTokenUsageStore):
                 e.event_id,
                 e.turn_id,
                 e.purpose,
-                e.provider,
+                e.model_family,
                 e.model_id,
                 e.input_tokens,
                 e.output_tokens,

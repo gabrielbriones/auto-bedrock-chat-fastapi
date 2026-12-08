@@ -14,13 +14,13 @@ export type PresetPromptConfig = {
 export type AvailableModel = {
   readonly id: string;
   readonly name: string;
-  readonly provider: string;
+  readonly modelFamily: string;
   readonly supportsTemperature: boolean;
   readonly maxOutputTokens: number;
 };
 
 export type AvailableModelGroup = {
-  readonly provider: string;
+  readonly modelFamily: string;
   readonly models: readonly AvailableModel[];
 };
 

@@ -36,7 +36,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Iterable, List, Optional
 
-from .context_budget import estimate_tokens, estimate_tool_schema_tokens, provider_for_model
+from .context_budget import estimate_tokens, estimate_tool_schema_tokens, family_for_model
 from .model_capabilities import (
     get_model_profile,
     get_prompt_cache_max_checkpoints,
@@ -110,10 +110,10 @@ def _content_text(content: Any) -> str:
     return str(content or "")
 
 
-def _message_tokens(message: Any, provider: str) -> int:
-    tokens = estimate_tokens(_content_text(getattr(message, "content", "")), provider=provider)
+def _message_tokens(message: Any, family: str) -> int:
+    tokens = estimate_tokens(_content_text(getattr(message, "content", "")), family=family)
     for tool_call in getattr(message, "tool_calls", None) or []:
-        tokens += estimate_tokens(str(tool_call.get("args") or ""), provider=provider)
+        tokens += estimate_tokens(str(tool_call.get("args") or ""), family=family)
     return tokens
 
 
@@ -153,11 +153,11 @@ def apply_cache_points(
     if budget <= 0:
         return 0
 
-    provider = provider_for_model(model_id)
+    family = family_for_model(model_id)
     cache_point = cache_point_block(model_id, ttl)
     tool_results_cacheable = bool(get_model_profile(model_id).get("prompt_cache_tool_results", True))
     bound_tools = tools if tools and supports_tool_calling(model_id) else None
-    prefix_tokens = estimate_tool_schema_tokens(bound_tools, provider=provider) if bound_tools else 0
+    prefix_tokens = estimate_tool_schema_tokens(bound_tools, family=family) if bound_tools else 0
     placed = 0
 
     # Bedrock sends one merged system block list; the stable prefix is the
@@ -169,7 +169,7 @@ def apply_cache_points(
         if text:
             split = len(text) if system_prefix is None else min(system_prefix, len(text))
             stable, variable = text[:split], text[split:]
-            stable_tokens = prefix_tokens + estimate_tokens(stable, provider=provider)
+            stable_tokens = prefix_tokens + estimate_tokens(stable, family=family)
             if stable.strip() and _cacheable_size(stable_tokens, min_tokens, max_tokens):
                 blocks: List[Any] = [{"type": "text", "text": stable}, cache_point]
                 if variable.strip():
@@ -184,7 +184,7 @@ def apply_cache_points(
                     min_tokens,
                     model_id,
                 )
-        prefix_tokens += sum(_message_tokens(m, provider) for m in lc_messages if isinstance(m, SystemMessage))
+        prefix_tokens += sum(_message_tokens(m, family) for m in lc_messages if isinstance(m, SystemMessage))
 
     # Cumulative prefix size at the end of every conversation message.
     cumulative: Dict[int, int] = {}
@@ -192,7 +192,7 @@ def apply_cache_points(
     for index, message in enumerate(lc_messages):
         if isinstance(message, SystemMessage):
             continue
-        running += _message_tokens(message, provider)
+        running += _message_tokens(message, family)
         cumulative[index] = running
 
     # Newest request boundary first: the last message, then the message just
