@@ -102,6 +102,56 @@ def retry_model_id_with_inference_profile(model_id: str, settings: Any) -> str |
     return f"{prefix}.{model_id}"
 
 
+class _BedrockEmbeddingsAdapter:
+    """Binds a resolved :class:`ModelRef` to :class:`BedrockEmbeddingClient`.
+
+    Uses ``ref.model_id`` as the default when callers omit ``model_id`` and
+    strips this provider's prefix from provider-qualified per-call ids
+    (e.g. ``bedrock:amazon.titan-embed-text-v2:0``) before calling Bedrock.
+    """
+
+    def __init__(self, client: Any, ref: ModelRef):
+        self._client = client
+        self._ref = ref
+
+    @property
+    def model_id(self) -> str:
+        return self._ref.model_id
+
+    def _resolve_model_id(self, model_id: str | ModelRef | None) -> str:
+        if model_id is None or (isinstance(model_id, str) and not model_id.strip()):
+            return self._ref.model_id
+        resolved = ModelRef.parse(
+            model_id,
+            default_provider_id=self._ref.provider_id,
+            provider_ids={self._ref.provider_id},
+        )
+        if resolved.provider_id != self._ref.provider_id:
+            raise ConfigurationError(
+                f"Embeddings client for provider '{self._ref.provider_id}' "
+                f"cannot invoke model on provider '{resolved.provider_id}'"
+            )
+        return resolved.model_id
+
+    async def generate_embedding(self, text: str, model_id: str | ModelRef | None = None) -> list[float]:
+        return await self._client.generate_embedding(text, self._resolve_model_id(model_id))
+
+    async def generate_embeddings_batch(
+        self,
+        texts: list[str],
+        model_id: str | ModelRef | None = None,
+        batch_size: int = 25,
+    ) -> list[list[float]]:
+        return await self._client.generate_embeddings_batch(
+            texts,
+            self._resolve_model_id(model_id),
+            batch_size=batch_size,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
 class BedrockProvider(BaseModelProvider):
     """Bedrock adapter. ``settings`` is the ``ChatConfig`` supplying region and credentials (``None`` = defaults).
 
@@ -149,7 +199,7 @@ class BedrockProvider(BaseModelProvider):
     def build_embeddings(self, ref: ModelRef) -> Any:
         from ..rag.bedrock_embeddings import BedrockEmbeddingClient
 
-        return BedrockEmbeddingClient(self._settings)
+        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings), ref)
 
     def list_models(self) -> list[ModelProfile]:
         return [

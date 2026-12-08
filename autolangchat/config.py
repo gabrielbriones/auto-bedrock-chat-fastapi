@@ -1651,7 +1651,12 @@ class ChatConfig(BaseSettings):
         return v
 
     @field_validator(
-        "model_id", "fallback_model", "summarization_model_id", "conversation_title_model_id", "available_models"
+        "model_id",
+        "fallback_model",
+        "summarization_model_id",
+        "conversation_title_model_id",
+        "available_models",
+        "kb_embedding_model",
     )
     @classmethod
     def normalize_model_refs(cls, v):

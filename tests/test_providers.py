@@ -337,12 +337,35 @@ class TestBedrockProvider:
         assert "temperature" not in mock_cls.call_args.kwargs
         llm.ainvoke.assert_awaited_once()
 
-    def test_embeddings_client_uses_the_settings(self):
+    async def test_embeddings_client_binds_resolved_model_and_strips_provider_prefix(self):
         config = _config()
-        with patch("autolangchat.rag.bedrock_embeddings.BedrockEmbeddingClient") as mock_cls:
-            client = get_provider_registry(config).build_embeddings(config.kb_embedding_model)
+        raw_client = MagicMock()
+        raw_client.generate_embedding = AsyncMock(return_value=[0.1, 0.2])
+        raw_client.generate_embeddings_batch = AsyncMock(return_value=[[0.1, 0.2]])
+
+        with patch("autolangchat.rag.bedrock_embeddings.BedrockEmbeddingClient", return_value=raw_client) as mock_cls:
+            client = get_provider_registry(config).build_embeddings("cohere.embed-english-v3")
+
         mock_cls.assert_called_once_with(config)
-        assert client is mock_cls.return_value
+        assert client.model_id == "cohere.embed-english-v3"
+
+        await client.generate_embedding("hello")
+        raw_client.generate_embedding.assert_awaited_with("hello", "cohere.embed-english-v3")
+
+        await client.generate_embeddings_batch(["a", "b"])
+        raw_client.generate_embeddings_batch.assert_awaited_with(["a", "b"], "cohere.embed-english-v3", batch_size=25)
+
+        await client.generate_embedding("hello", model_id="bedrock:amazon.titan-embed-text-v2:0")
+        raw_client.generate_embedding.assert_awaited_with("hello", "amazon.titan-embed-text-v2:0")
+
+        await client.generate_embeddings_batch(["a"], model_id="bedrock:amazon.titan-embed-text-v2:0", batch_size=10)
+        raw_client.generate_embeddings_batch.assert_awaited_with(["a"], "amazon.titan-embed-text-v2:0", batch_size=10)
+
+        await client.generate_embedding("hello", model_id="amazon.titan-embed-text-v2:0")
+        raw_client.generate_embedding.assert_awaited_with("hello", "amazon.titan-embed-text-v2:0")
+
+        with pytest.raises(ConfigurationError, match="other"):
+            await client.generate_embedding("hello", model_id=ModelRef("other", "m1"))
 
     async def test_discovery_delegates_to_bedrock_control_plane(self):
         config = _config()
@@ -375,10 +398,12 @@ class TestConfigNormalization:
             AUTOCHAT_MODEL_ID=f"bedrock:{SONNET_5}",
             AUTOCHAT_FALLBACK_MODEL=f"bedrock:{LLAMA_3_3}",
             AUTOCHAT_AVAILABLE_MODELS=f"bedrock:{NOVA_PRO},{LLAMA_3_3}",
+            KB_EMBEDDING_MODEL="bedrock:amazon.titan-embed-text-v2:0",
         )
         assert config.model_id == SONNET_5
         assert config.fallback_model == LLAMA_3_3
         assert config.available_models == [NOVA_PRO, LLAMA_3_3]
+        assert config.kb_embedding_model == "amazon.titan-embed-text-v2:0"
 
     def test_bare_ids_keep_working(self):
         assert ChatConfig(AUTOCHAT_MODEL_ID=SONNET_5).model_id == SONNET_5

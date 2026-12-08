@@ -466,15 +466,20 @@ class TestProviderHooks:
     @pytest.mark.asyncio
     async def test_retry_ref_and_usage_come_from_the_provider(self):
         provider = _HookProvider([_llm([Exception("retry elsewhere")]), _llm([_ai_message()])])
+        ledger = UsageLedger("turn-provider-hooks")
+        config = {"configurable": {"chat_config": _config(model_id="m1", fallback_model=None), "usage_ledger": ledger}}
 
         with patch(
             "autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=ProviderRegistry([provider])
         ):
-            result = await llm_call_node(_state(), _runnable_config(_config(model_id="m1", fallback_model=None)))
+            result = await llm_call_node(_state(), config)
 
         assert provider.refs == [ModelRef("local", "m1"), ModelRef("local", "m1-retry")]
         assert result["metadata"]["inference_profile_model_id"] == "m1-retry"
         assert result["messages"][-1]["metadata"]["usage"] == {"input_tokens": 1, "output_tokens": 2}
+        assert len(ledger.events) == 1
+        assert (ledger.events[0].purpose, ledger.events[0].model_id) == ("retry", "m1-retry")
+        assert (ledger.events[0].input_tokens, ledger.events[0].output_tokens) == (1, 2)
 
     @pytest.mark.asyncio
     async def test_context_overflow_is_classified_by_the_provider(self):

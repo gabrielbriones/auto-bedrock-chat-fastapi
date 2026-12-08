@@ -537,8 +537,12 @@ class FeedbackSynthesizer:
         ai_msg = await llm.ainvoke(lc_messages)
         ledger = _operation_ledger.get()
         if ledger is not None:
+            usage_metadata = getattr(ai_msg, "usage_metadata", None)
             ledger.record_usage_metadata(
-                purpose="summarization", model_id=model_id, usage_metadata=getattr(ai_msg, "usage_metadata", None)
+                purpose="summarization",
+                model_id=model_id,
+                usage_metadata=usage_metadata,
+                normalized_usage=registry.provider_for(model_id)[0].normalize_usage(usage_metadata),
             )
         raw_content_val = ai_msg.content
         return (

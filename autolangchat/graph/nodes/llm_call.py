@@ -636,6 +636,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
             purpose=invocation_purpose,
             model_id=response_dict["metadata"].get("model_id") or invocation_model_id,
             usage_metadata=getattr(ai_msg, "usage_metadata", None),
+            normalized_usage=response_dict["metadata"].get("usage"),
         )
 
     # Some models (notably Meta Llama, XMGPLAT-11193) emit a tool call as

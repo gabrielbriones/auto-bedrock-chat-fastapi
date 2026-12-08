@@ -124,20 +124,34 @@ class UsageLedger:
         purpose: UsagePurpose,
         model_id: str,
         usage_metadata: Any,
+        normalized_usage: Optional[Dict[str, Any]] = None,
     ) -> Optional[UsageEvent]:
-        """Record a LangChain ``AIMessage.usage_metadata``; ``None`` if it is empty."""
-        if not isinstance(usage_metadata, dict) or not usage_metadata:
+        """Record LangChain ``AIMessage.usage_metadata`` and/or provider-normalized counts; ``None`` if both empty."""
+        raw = usage_metadata if isinstance(usage_metadata, dict) and usage_metadata else None
+        normalized = normalized_usage if isinstance(normalized_usage, dict) and normalized_usage else None
+        if raw is None and normalized is None:
             return None
-        cache = cache_token_counts(usage_metadata)
+        cache = cache_token_counts(raw) if raw is not None else {}
+
+        def _pick(key: str, raw_value: Any) -> int:
+            if normalized is not None and key in normalized and normalized[key] is not None:
+                return _token_count(normalized[key])
+            return _token_count(raw_value)
+
+        cache_write_tokens = _pick("cache_write_tokens", cache.get("cache_write_tokens", 0))
+        cache_write_1h_tokens = min(
+            _pick("cache_write_1h_tokens", cache.get("cache_write_1h_tokens", 0)),
+            cache_write_tokens,
+        )
         return self.record(
             purpose=purpose,
             model_family=family_for_model(model_id),
             model_id=model_id,
-            input_tokens=_token_count(usage_metadata.get("input_tokens")),
-            output_tokens=_token_count(usage_metadata.get("output_tokens")),
-            cache_read_tokens=cache.get("cache_read_tokens", 0),
-            cache_write_tokens=cache.get("cache_write_tokens", 0),
-            cache_write_1h_tokens=cache.get("cache_write_1h_tokens", 0),
+            input_tokens=_pick("input_tokens", raw.get("input_tokens") if raw else None),
+            output_tokens=_pick("output_tokens", raw.get("output_tokens") if raw else None),
+            cache_read_tokens=_pick("cache_read_tokens", cache.get("cache_read_tokens", 0)),
+            cache_write_tokens=cache_write_tokens,
+            cache_write_1h_tokens=cache_write_1h_tokens,
         )
 
     @property
