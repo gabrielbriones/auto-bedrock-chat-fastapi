@@ -47,14 +47,18 @@ async def list_products():
 add_autolangchat(app, allowed_paths=["/products"])
 ```
 
-### Configure AWS (`.env`)
+### Configure an LLM provider (`.env`)
+
+Declare the providers the app may use (here Amazon Bedrock with your ambient AWS credentials: IAM role,
+AWS CLI profile or the standard AWS environment variables). The app does not start without one:
 
 ```bash
-AWS_REGION=us-east-1
-AWS_ACCESS_KEY_ID=your-key
-AWS_SECRET_ACCESS_KEY=your-secret
-AUTOCHAT_MODEL_ID=us.anthropic.claude-sonnet-5
+AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","label":"Amazon Bedrock","region":"us-east-1","default_model":"us.anthropic.claude-sonnet-5"}]'
+# or point to a YAML/JSON file with several providers: AUTOCHAT_PROVIDERS_FILE=providers.yaml
 ```
+
+See the [configuration guide](docs/wiki/configuration.md#llm-providers) for the provider file format, `credential_ref`
+secrets, OpenAI-compatible endpoints, and how to migrate from the removed `AWS_*` / `AUTOCHAT_MODEL_ID` variables.
 
 ### Run
 

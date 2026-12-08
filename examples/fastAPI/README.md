@@ -48,17 +48,23 @@ cd /home/gbriones/auto-bedrock-chat-fastapi
 poetry install
 ```
 
-### 2. Configure AWS Credentials
+### 2. Configure an LLM provider and AWS Credentials
 
-Ensure your AWS credentials are configured (for Bedrock access):
+Declare a Bedrock provider (region and default model live on the provider entry):
 
 ```bash
-export AWS_REGION=us-east-1
+export AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","label":"Amazon Bedrock","region":"us-east-1","default_model":"us.anthropic.claude-sonnet-5"}]'
+```
+
+Bedrock uses your ambient AWS credentials (`credential_ref: ambient`). Configure them with the AWS CLI profile / IAM
+role, or boto3's own environment variables:
+
+```bash
 export AWS_ACCESS_KEY_ID=your_key
 export AWS_SECRET_ACCESS_KEY=your_secret
 ```
 
-Or use AWS CLI profile / IAM role.
+See the [configuration guide](../../docs/wiki/configuration.md#llm-providers) for details.
 
 ### 3. Run the Example
 

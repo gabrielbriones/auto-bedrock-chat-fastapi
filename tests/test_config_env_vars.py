@@ -12,15 +12,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
+from tests.provider_settings import provider_env
+
 
 def _load_config(**env_overrides):
     """Import-safe helper: load ChatConfig with a clean env patch."""
-    base_env = {
-        # Minimal required var so pydantic-settings is happy
-        "AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5",
-    }
-    base_env.update(env_overrides)
-    with patch.dict(os.environ, base_env, clear=True):
+    with patch.dict(os.environ, env_overrides, clear=True):
         # Force re-import so pydantic-settings picks up the patched env
         from importlib import import_module, reload
 
@@ -33,16 +30,13 @@ def _load_config(**env_overrides):
 class TestAutochatEnvVarPrefix:
     """AUTOCHAT_* vars are read; BEDROCK_* vars are ignored."""
 
-    def test_model_id_from_autochat_var(self):
-        config = _load_config(AUTOCHAT_MODEL_ID="us.anthropic.claude-haiku-4-5-20251001-v1:0")
+    def test_default_model_comes_from_the_default_provider(self):
+        config = _load_config(**provider_env("us.anthropic.claude-haiku-4-5-20251001-v1:0"))
         assert config.model_id == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
     def test_bedrock_model_id_ignored(self):
-        """BEDROCK_MODEL_ID must have no effect — config uses AUTOCHAT_MODEL_ID."""
-        config = _load_config(
-            AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5",
-            BEDROCK_MODEL_ID="should-be-ignored",
-        )
+        """BEDROCK_MODEL_ID must have no effect — the model comes from the provider entry."""
+        config = _load_config(**provider_env("us.anthropic.claude-sonnet-5"), BEDROCK_MODEL_ID="should-be-ignored")
         assert config.model_id == "us.anthropic.claude-sonnet-5"
 
     def test_temperature_from_autochat_var(self):
@@ -161,11 +155,6 @@ class TestAutochatEnvVarPrefix:
         config = _load_config(AUTOCHAT_SESSION_TIMEOUT="7200")
         assert config.session_timeout == 7200
 
-    def test_aws_region_default(self):
-        """AWS region has a sensible default when not set."""
-        config = _load_config()
-        assert config.aws_region  # non-empty string
-
     def test_kb_similarity_threshold_default(self):
         """Regression guard: kb_similarity_threshold's default must match its
         own Field description (previously drifted to 0.3 while the
@@ -177,13 +166,15 @@ class TestAutochatEnvVarPrefix:
         config = _load_config(KB_SIMILARITY_THRESHOLD="0.5")
         assert config.kb_similarity_threshold == 0.5
 
-    def test_fallback_model_from_autochat_var(self):
-        config = _load_config(AUTOCHAT_FALLBACK_MODEL="us.anthropic.claude-haiku-4-5-20251001-v1:0")
+    def test_fallback_model_comes_from_the_default_provider(self):
+        config = _load_config(
+            **provider_env(fallback_model="us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        )
         assert config.fallback_model == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
     def test_bedrock_fallback_model_ignored(self):
         config = _load_config(
-            AUTOCHAT_FALLBACK_MODEL="us.anthropic.claude-opus-4-8",
+            **provider_env(fallback_model="us.anthropic.claude-opus-4-8"),
             BEDROCK_FALLBACK_MODEL="should-be-ignored",
         )
         assert config.fallback_model == "us.anthropic.claude-opus-4-8"

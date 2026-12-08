@@ -1,0 +1,589 @@
+"""XMGPLAT-12423 -- provider list loading, validation, credential resolution and redaction."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
+
+from autolangchat.config import ChatConfig, load_config, validate_config
+from autolangchat.exceptions import ConfigurationError
+from autolangchat.model_capabilities import build_bedrock_kwargs
+from autolangchat.providers import (
+    BaseModelProvider,
+    ChatModelParams,
+    ModelRef,
+    active_provider_configs,
+    clear_provider_config_cache,
+    get_provider_registry,
+    load_provider_configs,
+    normalize_model_key,
+    parse_provider_configs,
+    register_provider_type,
+)
+from autolangchat.providers.registry import _PROVIDER_TYPES
+
+BEDROCK = {"id": "bedrock", "type": "bedrock", "label": "Bedrock", "region": "us-east-1", "default_model": "m1"}
+REAL_BEDROCK = BEDROCK | {"default_model": "us.anthropic.claude-sonnet-5"}
+COMPAT = {
+    "id": "local",
+    "type": "openai_compatible",
+    "label": "Local",
+    "base_url": "http://localhost:8000/v1",
+    "credential_ref": "env:XMG_LOCAL_KEY",
+    "default_model": "llama",
+}
+
+
+@pytest.fixture(autouse=True)
+def _isolated_provider_settings(monkeypatch, tmp_path):
+    for name in ("AUTOCHAT_PROVIDERS", "AUTOCHAT_PROVIDERS_FILE", "XMG_LOCAL_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.chdir(tmp_path)  # keeps the repo's .env.test (which configures a provider) out of the way
+    clear_provider_config_cache()
+    yield
+    clear_provider_config_cache()
+
+
+def _parse(*entries):
+    return parse_provider_configs(list(entries))
+
+
+class TestParsing:
+    def test_bedrock_and_openai_compatible_entries_load(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        configs = _parse(
+            {**BEDROCK, "default_region": "EU", "available_models": ["m1", "m2"], "fallback_model": "m2"}, COMPAT
+        )
+
+        bedrock, local = configs
+        assert (bedrock.id, bedrock.type, bedrock.region, bedrock.default_region) == (
+            "bedrock",
+            "bedrock",
+            "us-east-1",
+            "eu",
+        )
+        assert bedrock.available_models == ("m1", "m2")
+        assert bedrock.fallback_model == "m2"
+        assert bedrock.credential is None
+        assert (local.base_url, local.verify_ssl, local.credential.get_secret_value()) == (
+            "http://localhost:8000/v1",
+            True,
+            "s3cret",
+        )
+
+    def test_providers_key_wrapper_is_accepted(self):
+        assert [c.id for c in parse_provider_configs({"providers": [BEDROCK]})] == ["bedrock"]
+
+    @pytest.mark.parametrize(
+        "entry,message",
+        [
+            ({**BEDROCK, "type": "azure"}, "unknown or missing type"),
+            ({k: v for k, v in BEDROCK.items() if k != "type"}, "unknown or missing type"),
+            ({**BEDROCK, "id": "Bad.Id"}, "id: .*must match"),
+            ({k: v for k, v in BEDROCK.items() if k != "region"}, "region: Field required"),
+            ({k: v for k, v in BEDROCK.items() if k != "default_model"}, "default_model: Field required"),
+            ({**BEDROCK, "default_region": "mars"}, "default_region"),
+            ({**BEDROCK, "base_url": "http://x"}, "base_url: Extra inputs are not permitted"),
+            ({k: v for k, v in COMPAT.items() if k != "base_url"}, "base_url: Field required"),
+            ({**COMPAT, "base_url": "ftp://x"}, "base_url: .*http"),
+            ({**COMPAT, "timeout": 0}, "timeout"),
+            ("not-an-object", "must be an object"),
+        ],
+    )
+    def test_schema_errors_fail(self, entry, message, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        with pytest.raises(ConfigurationError, match=message):
+            _parse(entry)
+
+    @pytest.mark.parametrize("data", [[], {}, None, "bedrock", {"providers": []}])
+    def test_an_empty_or_malformed_list_fails(self, data):
+        with pytest.raises(ConfigurationError, match="non-empty list"):
+            parse_provider_configs(data)
+
+    def test_duplicate_ids_and_two_defaults_fail(self):
+        with pytest.raises(ConfigurationError, match="Duplicate"):
+            _parse(BEDROCK, BEDROCK)
+        with pytest.raises(ConfigurationError, match="Only one"):
+            _parse({**BEDROCK, "default": True}, {**BEDROCK, "id": "other", "default": True})
+
+    def test_default_flags_are_preserved(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        first, flagged = _parse(BEDROCK, {**COMPAT, "default": True})
+        assert (first.default, flagged.default) == (False, True)
+
+
+class TestCredentials:
+    def test_unset_env_secret_fails_naming_the_provider(self):
+        with pytest.raises(ConfigurationError, match="'local'.*env:XMG_LOCAL_KEY"):
+            _parse(COMPAT)
+
+    def test_a_pasted_secret_is_not_echoed(self):
+        with pytest.raises(ConfigurationError) as exc_info:
+            _parse({**COMPAT, "credential_ref": "sk-pasted-secret"})
+        assert "sk-pasted-secret" not in str(exc_info.value)
+
+    def test_secrets_never_appear_in_repr(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret-value")
+        configs = _parse({**COMPAT, "headers": {"X-Team": "header-value"}})
+        assert "s3cret-value" not in repr(configs)
+        assert "header-value" not in repr(configs)
+
+    def test_validation_errors_do_not_echo_values(self):
+        with pytest.raises(ConfigurationError) as exc_info:
+            _parse({**BEDROCK, "region": 123, "credential_ref": "ambient", "default_model": "super-secret-model"})
+        assert "super-secret-model" not in str(exc_info.value)
+
+
+class TestSources:
+    def test_nothing_configured_returns_none(self):
+        assert load_provider_configs({}) is None
+        assert load_provider_configs({"AUTOCHAT_PROVIDERS": "  "}) is None
+
+    def test_inline_json(self):
+        configs = load_provider_configs({"AUTOCHAT_PROVIDERS": json.dumps([BEDROCK])})
+        assert [c.id for c in configs] == ["bedrock"]
+
+    @pytest.mark.parametrize(
+        "name,content",
+        [
+            ("providers.json", json.dumps([BEDROCK])),
+            ("providers.yaml", "- " + "\n  ".join(f"{k}: {v}" for k, v in BEDROCK.items())),
+        ],
+    )
+    def test_files(self, tmp_path, name, content):
+        path = tmp_path / name
+        path.write_text(content, encoding="utf-8")
+        configs = load_provider_configs({"AUTOCHAT_PROVIDERS_FILE": str(path)})
+        assert [c.id for c in configs] == ["bedrock"]
+
+    def test_both_sources_fail(self, tmp_path):
+        path = tmp_path / "providers.json"
+        path.write_text(json.dumps([BEDROCK]))
+        with pytest.raises(ConfigurationError, match="only one"):
+            load_provider_configs({"AUTOCHAT_PROVIDERS": json.dumps([BEDROCK]), "AUTOCHAT_PROVIDERS_FILE": str(path)})
+
+    def test_missing_file_fails(self, tmp_path):
+        with pytest.raises(ConfigurationError, match="Cannot read"):
+            load_provider_configs({"AUTOCHAT_PROVIDERS_FILE": str(tmp_path / "missing.yaml")})
+
+    @pytest.mark.parametrize(
+        "name,content", [("bad.json", '[{"id": "x",'), ("bad.yaml", "- id: [unclosed secret-token")]
+    )
+    def test_malformed_files_fail_without_echoing_content(self, tmp_path, name, content):
+        path = tmp_path / name
+        path.write_text(content)
+        with pytest.raises(ConfigurationError) as exc_info:
+            load_provider_configs({"AUTOCHAT_PROVIDERS_FILE": str(path)})
+        assert "secret-token" not in str(exc_info.value)
+
+    def test_settings_are_also_read_from_the_env_file(self, tmp_path, monkeypatch):
+        (tmp_path / ".env.test").write_text(f"AUTOCHAT_PROVIDERS={json.dumps([BEDROCK])}\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        assert [c.id for c in active_provider_configs()] == ["bedrock"]
+        assert active_provider_configs()[0].region == "us-east-1"
+
+    def test_the_process_environment_wins_over_the_env_file(self, tmp_path, monkeypatch):
+        (tmp_path / ".env.test").write_text(f"AUTOCHAT_PROVIDERS={json.dumps([BEDROCK])}\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"id": "from-env"}]))
+        assert [c.id for c in active_provider_configs()] == ["from-env"]
+
+    def test_an_old_family_value_points_to_the_replacement_setting(self):
+        with pytest.raises(ConfigurationError, match="AUTOCHAT_MODEL_FAMILY"):
+            load_provider_configs({"AUTOCHAT_PROVIDERS": "Anthropic,Meta"})
+
+    def test_malformed_inline_json_fails(self):
+        with pytest.raises(ConfigurationError, match="not valid JSON"):
+            load_provider_configs({"AUTOCHAT_PROVIDERS": "[{"})
+
+
+class TestRegistryIntegration:
+    def test_without_a_provider_list_the_single_bedrock_entry_remains(self):
+        assert [c.id for c in active_provider_configs()] == ["bedrock"]
+        assert get_provider_registry().ids == ["bedrock"]
+
+    def test_the_registry_and_model_keys_use_the_configured_list(self, monkeypatch):
+        monkeypatch.setenv(
+            "AUTOCHAT_PROVIDERS", json.dumps([{**BEDROCK, "id": "aws", "default": True}, BEDROCK | {"id": "other"}])
+        )
+        registry = get_provider_registry()
+        assert registry.ids == ["aws", "other"]
+        assert registry.default_id == "aws"
+        assert registry.describe() == [{"id": "aws", "label": "Bedrock"}, {"id": "other", "label": "Bedrock"}]
+        assert normalize_model_key("aws:some-model") == "some-model"
+        assert normalize_model_key("other:some-model") == "other:some-model"
+
+    def test_the_list_is_loaded_once_until_a_setting_changes(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK]))
+        first = active_provider_configs()
+        assert active_provider_configs() is first
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"id": "second"}]))
+        assert [c.id for c in active_provider_configs()] == ["second"]
+
+    def test_an_invalid_list_fails_registry_construction(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([{"id": "x", "type": "bedrock"}]))
+        with pytest.raises(ConfigurationError, match="region"):
+            get_provider_registry()
+
+
+def _chat_config(monkeypatch, *entries, **env):
+    monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps(list(entries)))
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    return ChatConfig()
+
+
+class TestChatConfigFromTheDefaultProvider:
+    def test_model_settings_come_from_the_default_entry(self, monkeypatch):
+        config = _chat_config(
+            monkeypatch,
+            {**BEDROCK, "default_model": "us.anthropic.claude-opus-4-8"},
+            {
+                **BEDROCK,
+                "id": "second",
+                "default": True,
+                "default_model": "us.anthropic.claude-sonnet-5",
+                "fallback_model": "us.anthropic.claude-opus-4-8",
+                "available_models": ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"],
+                "default_region": "us",
+            },
+        )
+
+        assert config.model_id == "us.anthropic.claude-sonnet-5"
+        assert config.fallback_model == "us.anthropic.claude-opus-4-8"
+        assert config.available_models == ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"]
+        assert config.default_region == "us"
+
+    def test_the_first_entry_is_the_default_without_a_flag(self, monkeypatch):
+        config = _chat_config(monkeypatch, {**BEDROCK, "default_model": "us.anthropic.claude-opus-4-8"})
+        assert config.model_id == "us.anthropic.claude-opus-4-8"
+        assert config.fallback_model is None and config.available_models is None
+
+    @pytest.mark.parametrize("name", ["MODEL_ID", "model_id", "FALLBACK_MODEL", "AVAILABLE_MODELS", "DEFAULT_REGION"])
+    def test_plain_environment_variables_do_not_set_derived_values(self, monkeypatch, name):
+        config = _chat_config(monkeypatch, {**BEDROCK, "default_model": "us.anthropic.claude-opus-4-8"}, **{name: "x"})
+        assert config.model_id == "us.anthropic.claude-opus-4-8"
+        assert config.fallback_model is None and config.available_models is None
+        assert config.default_region == "global"
+
+    @pytest.mark.parametrize(
+        "variable,entry_field",
+        [
+            ("AUTOCHAT_MODEL_ID", "default_model"),
+            ("AUTOCHAT_FALLBACK_MODEL", "fallback_model"),
+            ("AUTOCHAT_AVAILABLE_MODELS", "available_models"),
+            ("AUTOCHAT_DEFAULT_REGION", "default_region"),
+        ],
+    )
+    def test_removed_global_settings_fail_startup(self, monkeypatch, variable, entry_field):
+        with pytest.raises(ValidationError, match=f"{variable} has been removed; set {entry_field}"):
+            _chat_config(monkeypatch, BEDROCK, **{variable: "us.anthropic.claude-sonnet-5"})
+
+    def test_aws_variables_no_longer_configure_anything(self, monkeypatch):
+        config = _chat_config(monkeypatch, REAL_BEDROCK, AWS_REGION="eu-west-1", AWS_ACCESS_KEY_ID="AKIA")
+        assert not hasattr(config, "aws_region") and not hasattr(config, "aws_access_key_id")
+        assert not hasattr(config, "get_aws_config")
+
+    def test_bedrock_models_are_checked_against_the_catalog(self, monkeypatch):
+        with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
+            _chat_config(monkeypatch, {**BEDROCK, "default_model": "not-a-real-model"})
+
+    def test_other_provider_types_have_no_catalog_yet(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        config = _chat_config(monkeypatch, {**COMPAT, "default": True, "default_model": "any-served-model"})
+        assert config.model_id == "any-served-model"
+
+    def test_runtime_overrides_still_apply_on_top(self, monkeypatch):
+        config = _chat_config(monkeypatch, BEDROCK | {"default_model": "us.anthropic.claude-opus-4-8"})
+        assert config.model_copy(update={"model_id": "us.anthropic.claude-sonnet-5"}).model_id == (
+            "us.anthropic.claude-sonnet-5"
+        )
+
+    def test_provider_secrets_are_not_part_of_the_config(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret-value")
+        config = _chat_config(monkeypatch, REAL_BEDROCK, {**COMPAT})
+        assert "s3cret-value" not in repr(config) and "s3cret-value" not in json.dumps(config.model_dump(), default=str)
+
+
+class TestLoadConfigOverrides:
+    def test_model_overrides_apply_to_the_derived_values(self, monkeypatch):
+        monkeypatch.setenv(
+            "AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"default_model": "us.anthropic.claude-opus-4-8"}])
+        )
+        config = load_config(
+            model_id="anthropic.claude-sonnet-5", default_region="us", fallback_model="anthropic.claude-opus-4-8"
+        )
+        assert config.default_region == "us"
+        assert config.model_id == "us.anthropic.claude-sonnet-5"
+        assert config.fallback_model == "us.anthropic.claude-opus-4-8"
+        assert load_config(temperature=0.2).model_id == "us.anthropic.claude-opus-4-8"
+
+    def test_the_aws_region_override_was_removed(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK]))
+        with pytest.raises(ConfigurationError, match="region"):
+            load_config(aws_region="eu-west-1")
+
+
+class _ChatOnlyProvider(BaseModelProvider):
+    """Stands in for an OpenAI-compatible adapter, which does not exist yet and has no embeddings."""
+
+    type = "openai_compatible"
+
+
+class TestKnowledgeBaseEmbeddingProvider:
+    """With RAG enabled, KB_EMBEDDING_MODEL must resolve to a provider that supports embeddings."""
+
+    @pytest.fixture
+    def compat_default(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv(
+            "AUTOCHAT_PROVIDERS",
+            json.dumps([{**COMPAT, "default": True}, REAL_BEDROCK]),
+        )
+        original = dict(_PROVIDER_TYPES)
+        register_provider_type("openai_compatible", lambda config, settings: _ChatOnlyProvider(config))
+        yield
+        _PROVIDER_TYPES.clear()
+        _PROVIDER_TYPES.update(original)
+
+    def test_a_bare_embedding_model_on_a_provider_without_embeddings_fails(self, compat_default, monkeypatch):
+        monkeypatch.setenv("ENABLE_RAG", "true")
+        with patch("boto3.Session"), pytest.raises(ConfigurationError, match="provider 'local'.*no embeddings support"):
+            validate_config(ChatConfig())
+
+    def test_a_bedrock_prefixed_embedding_model_is_accepted(self, compat_default, monkeypatch):
+        monkeypatch.setenv("ENABLE_RAG", "true")
+        monkeypatch.setenv("KB_EMBEDDING_MODEL", "bedrock:amazon.titan-embed-text-v2:0")
+        with patch("boto3.Session"):
+            validate_config(ChatConfig())
+
+    def test_the_check_is_skipped_when_rag_is_disabled(self, compat_default):
+        with patch("boto3.Session"):
+            validate_config(ChatConfig())
+
+    def test_require_embeddings_resolves_the_provider(self, compat_default):
+        registry = get_provider_registry()
+        assert registry.require_embeddings("bedrock:amazon.titan-embed-text-v2:0") == ModelRef(
+            "bedrock", "amazon.titan-embed-text-v2:0"
+        )
+        with pytest.raises(ConfigurationError, match="no embeddings support"):
+            registry.require_embeddings("amazon.titan-embed-text-v2:0")
+
+
+class TestStartupFailures:
+    def test_no_configured_provider_fails_startup(self):
+        with pytest.raises(ConfigurationError, match="No LLM provider is configured.*AUTOCHAT_PROVIDERS_FILE"):
+            validate_config(ChatConfig())
+
+    def test_a_configured_list_passes_when_credentials_resolve(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        with patch("boto3.Session") as session:
+            session.return_value.get_credentials.return_value = object()
+            validate_config(ChatConfig())
+
+    def test_bedrock_with_ambient_credentials_works_with_an_iam_role_and_no_static_keys(self, monkeypatch):
+        for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        with patch("boto3.Session") as session:
+            session.return_value.get_credentials.return_value = SimpleNamespace(method="iam-role")
+            validate_config(ChatConfig())
+        session.assert_called_once_with()  # no static keys passed
+
+    def test_missing_ambient_credentials_fail_startup(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        with patch("boto3.Session") as session:
+            session.return_value.get_credentials.return_value = None
+            with pytest.raises(ConfigurationError, match="AWS credentials not found"):
+                validate_config(ChatConfig())
+
+    def test_boto3_errors_are_reported_as_configuration_errors(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        with patch("boto3.Session", side_effect=RuntimeError("profile not found")):
+            with pytest.raises(ConfigurationError, match="AWS configuration error: profile not found"):
+                validate_config(ChatConfig())
+
+    def test_the_aws_check_is_skipped_without_an_ambient_bedrock_provider(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([{**COMPAT, "default": True}]))
+        with patch("boto3.Session", side_effect=AssertionError("boto3 must not be consulted")):
+            validate_config(ChatConfig())
+
+    @pytest.mark.parametrize(
+        "providers,message",
+        [
+            ([], "non-empty list"),
+            ([REAL_BEDROCK, REAL_BEDROCK], "Duplicate LLM provider id"),
+            ([{**REAL_BEDROCK, "default": True}, {**REAL_BEDROCK, "id": "b", "default": True}], "Only one"),
+            ([{**REAL_BEDROCK, "type": "azure"}], "unknown or missing type"),
+            ([{k: v for k, v in COMPAT.items() if k != "base_url"}], "base_url"),
+        ],
+    )
+    def test_schema_errors_fail_before_any_model_is_used(self, monkeypatch, providers, message):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps(providers))
+        with pytest.raises(ConfigurationError, match=message):
+            ChatConfig()
+
+    def test_an_unresolved_env_secret_fails_startup(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([COMPAT]))
+        with pytest.raises(ConfigurationError, match="XMG_LOCAL_KEY"):
+            ChatConfig()
+
+
+SECRET = "s3cret-token-value"
+
+
+class TestSecretsNeverLeave:
+    @pytest.fixture
+    def secret_provider(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", SECRET)
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK | {"default": True}, COMPAT]))
+
+    def test_loading_logs_ids_but_never_secrets(self, secret_provider, caplog):
+        with caplog.at_level(logging.DEBUG):
+            configs = active_provider_configs()
+        assert [c.id for c in configs] == ["bedrock", "local"]
+        assert SECRET not in caplog.text and SECRET not in repr(configs)
+
+    def test_error_messages_never_contain_secrets(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", SECRET)
+        with pytest.raises(ConfigurationError) as exc_info:
+            _parse({**COMPAT, "base_url": f"ftp://{SECRET}"})
+        assert SECRET not in str(exc_info.value)
+
+    def test_the_bootstrap_config_payload_never_contains_them(self, secret_provider):
+        from tests.test_chat_bootstrap_config_route import _make_bare_plugin
+
+        plugin = _make_bare_plugin(ChatConfig())
+        response = TestClient(plugin.app).get("/chat/config")
+        assert response.status_code == 200
+        assert SECRET not in response.text and "XMG_LOCAL_KEY" not in response.text
+
+    @pytest.mark.parametrize("failure", [None, RuntimeError("provider down")])
+    def test_the_health_response_exposes_only_model_and_region(self, secret_provider, failure):
+        from tests.test_chat_bootstrap_config_route import _make_bare_plugin
+
+        plugin = _make_bare_plugin(ChatConfig())
+        registry = MagicMock()
+        registry.health = AsyncMock(side_effect=failure)
+        with patch("autolangchat.plugin.get_provider_registry", return_value=registry):
+            body = TestClient(plugin.app).get("/chat/health").json()
+
+        assert SECRET not in json.dumps(body)
+        assert body["llm"]["region"] == "us-east-1"
+        assert set(body["config"]) == {"model_id", "region", "ui_enabled", "max_sessions"}
+
+    def test_ui_model_payloads_and_config_dumps_never_contain_them(self, secret_provider):
+        config = ChatConfig()
+        serialized = json.dumps(
+            [
+                config.get_available_models_for_ui(),
+                config.get_available_models_grouped_for_ui(),
+                config.model_dump(),
+            ],
+            default=str,
+        )
+        assert SECRET not in serialized and "XMG_LOCAL_KEY" not in serialized
+        assert SECRET not in repr(config)
+
+
+class TestBedrockEntryParity:
+    """A provider entry produces the same request kwargs the removed AWS_* settings did."""
+
+    @pytest.mark.parametrize("region", ["us-east-1", "eu-central-1"])
+    @pytest.mark.parametrize("model_id", ["us.anthropic.claude-sonnet-5", "meta.llama3-3-70b-instruct-v1:0"])
+    def test_entry_region_and_model_settings_drive_the_kwargs(self, monkeypatch, region, model_id):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK | {"region": region}]))
+        config = ChatConfig()
+        provider = get_provider_registry(config).default
+        kwargs = provider.chat_model_kwargs(ModelRef("bedrock", model_id), ChatModelParams.from_config(config))
+
+        assert kwargs == build_bedrock_kwargs(model_id, config, region_name=region)
+        assert kwargs["region_name"] == region
+        assert "aws_access_key_id" not in kwargs and "aws_secret_access_key" not in kwargs
+
+
+class TestReviewFollowUps:
+    @pytest.fixture
+    def dynamic_overrides(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        monkeypatch.setenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES", "true")
+        return ChatConfig()
+
+    @pytest.mark.parametrize("value", ["bedrock:", "bedrock: ", "openai:x", "nope"])
+    def test_malformed_override_model_ids_are_rejected_not_raised(self, dynamic_overrides, value):
+        valid, rejected = dynamic_overrides.validate_overrides({"model_id": value})
+        assert valid == {} and len(rejected) == 1
+
+    def test_the_provider_list_is_not_reparsed_per_call(self, monkeypatch, tmp_path):
+        (tmp_path / ".env.test").write_text(f"AUTOCHAT_PROVIDERS={json.dumps([BEDROCK])}\n", encoding="utf-8")
+        first = active_provider_configs()
+        with patch("dotenv.dotenv_values", side_effect=AssertionError("the .env file must not be re-parsed")):
+            for _ in range(50):
+                assert active_provider_configs() is first
+                get_provider_registry()
+
+    def test_a_changed_env_file_or_provider_file_is_picked_up(self, monkeypatch, tmp_path):
+        env_file = tmp_path / ".env.test"
+        env_file.write_text(f"AUTOCHAT_PROVIDERS={json.dumps([BEDROCK])}\n", encoding="utf-8")
+        assert [c.id for c in active_provider_configs()] == ["bedrock"]
+        env_file.write_text(f"AUTOCHAT_PROVIDERS={json.dumps([BEDROCK | {'id': 'renamed'}])}\n  \n", encoding="utf-8")
+        assert [c.id for c in active_provider_configs()] == ["renamed"]
+
+        providers_file = tmp_path / "providers.json"
+        providers_file.write_text(json.dumps([BEDROCK | {"id": "from-file"}]), encoding="utf-8")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS_FILE", str(providers_file))
+        monkeypatch.delenv("AUTOCHAT_PROVIDERS", raising=False)
+        env_file.write_text("", encoding="utf-8")
+        assert [c.id for c in active_provider_configs()] == ["from-file"]
+        providers_file.write_text(json.dumps([BEDROCK | {"id": "edited"}]), encoding="utf-8")
+        os.utime(providers_file, ns=(1, providers_file.stat().st_mtime_ns + 10**9))
+        assert [c.id for c in active_provider_configs()] == ["edited"]
+
+    def test_kb_populate_requires_a_configured_provider(self, caplog):
+        import asyncio
+
+        from autolangchat.commands.kb import kb_populate
+
+        with caplog.at_level(logging.ERROR):
+            assert (
+                asyncio.run(kb_populate(force=True, config=ChatConfig().model_copy(update={"enable_rag": True})))
+                is False
+            )
+        assert "No LLM provider is configured" in caplog.text
+
+
+class TestEnvCredentialFromDotenv:
+    """``env:<VAR>`` reads the process environment first, then the default .env file."""
+
+    def test_a_key_kept_only_in_the_env_file_is_found(self, tmp_path):
+        (tmp_path / ".env.test").write_text(f"XMG_LOCAL_KEY={SECRET}\n", encoding="utf-8")
+        configs = _parse(COMPAT)
+        assert configs[0].credential.get_secret_value() == SECRET
+        assert SECRET not in repr(configs)
+
+    def test_the_process_environment_wins_over_the_env_file(self, tmp_path, monkeypatch):
+        (tmp_path / ".env.test").write_text("XMG_LOCAL_KEY=from-file\n", encoding="utf-8")
+        monkeypatch.setenv("XMG_LOCAL_KEY", "from-process")
+        assert _parse(COMPAT)[0].credential.get_secret_value() == "from-process"
+
+    @pytest.mark.parametrize("content", ["", "XMG_LOCAL_KEY=\n", "# XMG_LOCAL_KEY=commented\n"])
+    def test_unset_in_both_places_still_fails(self, tmp_path, content):
+        (tmp_path / ".env.test").write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigurationError, match="XMG_LOCAL_KEY"):
+            _parse(COMPAT)
+
+    def test_editing_the_env_file_reloads_the_provider_list(self, tmp_path, monkeypatch):
+        env_file = tmp_path / ".env.test"
+        env_file.write_text(f"AUTOCHAT_PROVIDERS={json.dumps([COMPAT])}\nXMG_LOCAL_KEY=first\n", encoding="utf-8")
+        assert active_provider_configs()[0].credential.get_secret_value() == "first"
+        env_file.write_text(f"AUTOCHAT_PROVIDERS={json.dumps([COMPAT])}\nXMG_LOCAL_KEY=second-key\n", encoding="utf-8")
+        assert active_provider_configs()[0].credential.get_secret_value() == "second-key"

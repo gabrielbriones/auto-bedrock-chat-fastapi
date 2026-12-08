@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -36,6 +37,7 @@ from autolangchat.providers import (
 from autolangchat.providers.base import normalize_usage
 from autolangchat.providers.bedrock import BedrockProvider
 from autolangchat.providers.registry import _PROVIDER_TYPES
+from tests.provider_settings import provider_env
 
 SONNET_5 = "us.anthropic.claude-sonnet-5"
 LLAMA_3_3 = "meta.llama3-3-70b-instruct-v1:0"
@@ -225,7 +227,6 @@ class TestBedrockParity:
     CONFIGS = [
         {},
         {"temperature": 0.3, "top_p": 0.5, "max_tokens": 100_000},
-        {"aws_region": "eu-central-1", "aws_access_key_id": "AKIA", "aws_secret_access_key": "secret"},
         {"max_tokens": 64, "timeout": 900},
     ]
 
@@ -269,7 +270,7 @@ class TestBedrockParity:
             max_tokens=config.max_tokens,
             temperature=0.0,
             top_p=None,
-            region_name=config.aws_region,
+            region_name="us-east-1",
         )
 
     def test_synthesizer_without_config_uses_legacy_defaults(self):
@@ -301,7 +302,7 @@ class TestBedrockProvider:
         assert profiles[SONNET_5].ref == ModelRef("bedrock", SONNET_5)
 
     def test_inference_profile_error_maps_to_a_region_prefixed_retry(self):
-        provider = self._provider(aws_region="eu-west-1", default_region="global")
+        provider = BedrockProvider(ProviderConfig("bedrock", "bedrock", region="eu-west-1", default_region="global"))
         retry = provider.retry_ref_for_error(ModelRef("bedrock", LLAMA_3_3), Exception(INFERENCE_PROFILE_ERROR))
         assert retry == ModelRef("bedrock", f"eu.{LLAMA_3_3}")
 
@@ -346,7 +347,7 @@ class TestBedrockProvider:
         with patch("autolangchat.rag.bedrock_embeddings.BedrockEmbeddingClient", return_value=raw_client) as mock_cls:
             client = get_provider_registry(config).build_embeddings("cohere.embed-english-v3")
 
-        mock_cls.assert_called_once_with(config)
+        mock_cls.assert_called_once_with(config, "us-east-1")
         assert client.model_id == "cohere.embed-english-v3"
 
         await client.generate_embedding("hello")
@@ -373,7 +374,7 @@ class TestBedrockProvider:
             "autolangchat.model_capabilities.discover_invocable_model_ids", AsyncMock(return_value={SONNET_5})
         ) as discover:
             assert await get_provider_registry(config).default.discover_models() == {SONNET_5}
-        discover.assert_awaited_once_with(config)
+        discover.assert_awaited_once_with("us-east-1")
 
     def test_tools_are_bound_only_when_supported(self):
         llm = MagicMock()
@@ -387,6 +388,11 @@ class TestBedrockProvider:
             llm.bind_tools.assert_not_called()
 
 
+def _chat_config(**env) -> ChatConfig:
+    with patch.dict(os.environ, env, clear=True):
+        return ChatConfig()
+
+
 class TestConfigNormalization:
     def test_normalize_model_key(self):
         assert normalize_model_key(SONNET_5) == SONNET_5
@@ -394,10 +400,12 @@ class TestConfigNormalization:
         assert normalize_model_key(NOVA_PRO) == NOVA_PRO
 
     def test_prefixed_model_ids_are_accepted_and_normalized(self):
-        config = ChatConfig(
-            AUTOCHAT_MODEL_ID=f"bedrock:{SONNET_5}",
-            AUTOCHAT_FALLBACK_MODEL=f"bedrock:{LLAMA_3_3}",
-            AUTOCHAT_AVAILABLE_MODELS=f"bedrock:{NOVA_PRO},{LLAMA_3_3}",
+        config = _chat_config(
+            **provider_env(
+                f"bedrock:{SONNET_5}",
+                fallback_model=f"bedrock:{LLAMA_3_3}",
+                available_models=[f"bedrock:{NOVA_PRO}", LLAMA_3_3],
+            ),
             KB_EMBEDDING_MODEL="bedrock:amazon.titan-embed-text-v2:0",
         )
         assert config.model_id == SONNET_5
@@ -406,12 +414,12 @@ class TestConfigNormalization:
         assert config.kb_embedding_model == "amazon.titan-embed-text-v2:0"
 
     def test_bare_ids_keep_working(self):
-        assert ChatConfig(AUTOCHAT_MODEL_ID=SONNET_5).model_id == SONNET_5
+        assert _chat_config(**provider_env(SONNET_5)).model_id == SONNET_5
 
     @pytest.mark.parametrize("value", ["openai:gpt-4o", "bedrock:"])
     def test_unknown_or_empty_references_are_rejected(self, value):
         with pytest.raises(ValueError):
-            ChatConfig(AUTOCHAT_MODEL_ID=value)
+            _chat_config(**provider_env(value))
 
     def test_dynamic_override_accepts_a_prefixed_model_id(self):
         config = _config(enable_dynamic_overrides=True, default_region="us")

@@ -49,11 +49,11 @@ preprocess_messages(history)
 > (`AUTOCHAT_SINGLE_MSG_LENGTH_THRESHOLD`, `AUTOCHAT_SINGLE_MSG_TRUNCATION_TARGET`,
 > `AUTOCHAT_HISTORY_TOTAL_LENGTH_THRESHOLD`, `AUTOCHAT_HISTORY_MSG_LENGTH_THRESHOLD`,
 > `AUTOCHAT_HISTORY_MSG_TRUNCATION_TARGET`) are **no longer configurable**. They are
-> computed automatically from `AUTOCHAT_MODEL_ID`'s `max_input_tokens` (via
+> computed automatically from the default provider's `default_model`'s `max_input_tokens` (via
 > `langchain_aws.data._profiles`), scaled proportionally from the package's
 > original defaults so a smaller-context model automatically gets a smaller
 > char budget instead of risking a Bedrock "Input is too long" overflow. To
-> change truncation behavior, change `AUTOCHAT_MODEL_ID` instead — there is no
+> change truncation behavior, change `default_model` (on the provider entry) instead — there is no
 > other lever.
 
 | Setting                                     | Default (1M-token model) | Description                                       |
@@ -272,7 +272,7 @@ AUTOCHAT_SUMMARIZATION_MAX_TOKENS=512
 AUTOCHAT_SUMMARIZATION_TOP_P=0.4
 ```
 
-- `AUTOCHAT_SUMMARIZATION_MODEL_ID` — falls back to `AUTOCHAT_MODEL_ID` when unset.
+- `AUTOCHAT_SUMMARIZATION_MODEL_ID` — falls back to the default model when unset.
 - `AUTOCHAT_SUMMARIZATION_MAX_TOKENS` — falls back to `AUTOCHAT_MAX_TOKENS` when unset.
 - `AUTOCHAT_SUMMARIZATION_TEMPERATURE` — when unset (and `AUTOCHAT_SUMMARIZATION_TOP_P` is also unset), falls back to `DEFAULT_SUMMARIZATION_TEMPERATURE` (`0.7`).
 - `AUTOCHAT_SUMMARIZATION_TOP_P` — only takes effect when no summarization temperature is in effect (an explicit `AUTOCHAT_SUMMARIZATION_TEMPERATURE` always wins), since Bedrock Converse rejects requests specifying both simultaneously.

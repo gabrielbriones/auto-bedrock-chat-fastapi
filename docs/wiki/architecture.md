@@ -125,19 +125,25 @@ See [Skills](skills) for the model, limits, configuration and API.
 
 Every LLM client is built by a provider adapter, never by the calling code. `autolangchat/providers/` holds:
 
-| Piece              | Role                                                                                                     |
-| ------------------ | -------------------------------------------------------------------------------------------------------- |
-| `ModelRef`         | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider |
-| `ModelProvider`    | Adapter protocol (below)                                                                                 |
-| `ProviderRegistry` | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)      |
-| `credentials.py`   | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)               |
-| `bedrock.py`       | `BedrockProvider`, the only adapter today                                                                |
+| Piece              | Role                                                                                                               |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------ |
+| `ModelRef`         | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider           |
+| `ModelProvider`    | Adapter protocol (below)                                                                                           |
+| `ProviderRegistry` | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                |
+| `loader.py`        | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s |
+| `credentials.py`   | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                         |
+| `bedrock.py`       | `BedrockProvider`, the only adapter today                                                                          |
 
 Callers go through the registry: the chat graph (`_build_llm`, including the summarizer), the conversation
 titler, the `/chat/health` probe, the feedback synthesizer, the KB embeddings client, model discovery and
 tool-calling/prompt-caching capability checks. `get_provider_registry(chat_config)` builds the registry from
-the config at hand; until the provider list becomes configurable it holds a single `bedrock` provider
-(`credential_ref: ambient`) derived from the current settings.
+the administrator-declared provider list (loaded once by `loader.py`; see
+[Configuration](configuration.md#llm-providers)), so each adapter gets its own region, credentials and options
+from its `ProviderConfig`. The default provider's `default_model`, `fallback_model`, `available_models` and
+`default_region` become the matching `ChatConfig` values. The list is deployment-controlled and never stored in
+the database. `validate_config()` fails startup when no provider is configured, when an ambient Bedrock provider
+finds no AWS credentials, or (with RAG enabled) when the knowledge base's embedding model belongs to a provider
+without embeddings support (`supports_embeddings`; only Bedrock today).
 
 ### Adapter protocol
 
@@ -160,10 +166,10 @@ never receive them.
 ### Adding a provider type
 
 1. Subclass `BaseModelProvider` (defaults for discovery, overflow detection, retry and usage) and implement
-   `build_chat_model`, `build_embeddings`, `list_models`, `capabilities` and `health`. Set `type`.
+   `build_chat_model`, `build_embeddings`, `list_models`, `capabilities` and `health`. Set `type`, and `supports_embeddings = True` only if `build_embeddings` works.
 2. Resolve secrets with `resolve_credential(config.credential_ref)`; never log or return them.
 3. Register the factory: `register_provider_type("<type>", lambda config, settings: MyProvider(config, settings))`.
-4. Add an entry with that `type` to the provider list. Graph, handler and synthesizer code need no changes.
+4. Add the type's options to the entry schema in `loader.py` (`_ENTRY_TYPES`) if it needs any, then add an entry with that `type` to the provider list. Graph, handler and synthesizer code need no changes.
 
 ---
 

@@ -23,11 +23,18 @@ from .graph.tools.artifact_tools import build_artifact_tools
 from .graph.tools.generator import ToolsGenerator
 from .graph.tools.manager import ToolManager
 from .graph.tools.skill_tools import build_skill_tools
-from .providers import get_provider_registry
+from .model_capabilities import DEFAULT_AWS_REGION
+from .providers import default_provider_config, get_provider_registry
 from .session_manager import ChatSessionManager
 from .skills.service import SkillService
 from .spa import dashboard_path, mount_spa
 from .websocket_handler import WebSocketChatHandler
+
+
+def _default_provider_region() -> str:
+    """Region of the default provider entry (Bedrock's default when the entry sets none)."""
+    return default_provider_config().region or DEFAULT_AWS_REGION
+
 
 # SSO imports are deferred — only loaded when sso_enabled=True at runtime.
 # Install with the [sso] extra to get PyJWT[crypto] and passlib[bcrypt].
@@ -288,7 +295,11 @@ class AutoLangChatPlugin:
 
         # Initialize components
         self.session_manager = ChatSessionManager(self.config)
-        self.embedding_client = get_provider_registry(self.config).build_embeddings(self.config.kb_embedding_model)
+        # The knowledge base is the only user of embeddings; validate_config() has
+        # already checked that its provider supports them when RAG is enabled.
+        self.embedding_client = None
+        if self.config.enable_rag:
+            self.embedding_client = get_provider_registry(self.config).build_embeddings(self.config.kb_embedding_model)
 
         # Admin-managed skill store. Like the user-settings store, the backend
         # is inferred from the app's existing database; ``None`` when skills
@@ -724,12 +735,13 @@ class AutoLangChatPlugin:
         @self.app.get(f"{self.config.chat_endpoint}/health")
         async def chat_health():
             """Health check for autolangchat service"""
+            region = _default_provider_region()
             try:
                 await get_provider_registry(self.config).health(self.config.model_id)
                 llm_status = {
                     "status": "healthy",
                     "model": self.config.model_id,
-                    "region": self.config.aws_region,
+                    "region": region,
                     "response_received": True,
                 }
             except Exception as _hc_err:
@@ -737,7 +749,7 @@ class AutoLangChatPlugin:
                     "status": "unhealthy",
                     "error": str(_hc_err),
                     "model": self.config.model_id,
-                    "region": self.config.aws_region,
+                    "region": region,
                 }
                 return JSONResponse(
                     {
@@ -745,7 +757,7 @@ class AutoLangChatPlugin:
                         "llm": llm_status,
                         "config": {
                             "model_id": self.config.model_id,
-                            "region": self.config.aws_region,
+                            "region": region,
                             "ui_enabled": self.config.enable_ui,
                             "max_sessions": self.config.max_sessions,
                         },
@@ -758,7 +770,7 @@ class AutoLangChatPlugin:
                     "llm": llm_status,
                     "config": {
                         "model_id": self.config.model_id,
-                        "region": self.config.aws_region,
+                        "region": region,
                         "ui_enabled": self.config.enable_ui,
                         "max_sessions": self.config.max_sessions,
                     },
@@ -2401,11 +2413,12 @@ class AutoLangChatPlugin:
 
         self.config.set_invocable_model_ids(invocable)
         after = len(self.config.get_available_models())
+        region = _default_provider_region()
         logger.info(
             "Bedrock model discovery: %d of %d catalog model(s) invocable in %s",
             after,
             before,
-            self.config.aws_region,
+            region,
         )
         if before > after:
             logger.debug(
@@ -2417,7 +2430,7 @@ class AutoLangChatPlugin:
                 "Configured model '%s' is not listed as invocable in %s; it remains "
                 "selected and may fail at call time.",
                 self.config.model_id,
-                self.config.aws_region,
+                region,
             )
 
     async def _startup_open_feedback_store(self) -> None:
@@ -2782,7 +2795,6 @@ class AutoLangChatPlugin:
 def add_autolangchat(
     app: FastAPI,
     model_id: Optional[str] = None,
-    aws_region: Optional[str] = None,
     system_prompt: Optional[str] = None,
     temperature: Optional[float] = None,
     enable_ui: Optional[bool] = None,
@@ -2807,7 +2819,6 @@ def add_autolangchat(
     Args:
         app: FastAPI application instance
         model_id: LLM model ID to use (e.g. us.anthropic.claude-sonnet-5)
-        aws_region: AWS region for Bedrock inference
         system_prompt: Custom system prompt
         temperature: Model temperature (0.0-1.0)
         enable_ui: Whether to enable built-in chat UI
@@ -2846,8 +2857,6 @@ def add_autolangchat(
 
         if model_id is not None:
             config_overrides["model_id"] = model_id
-        if aws_region is not None:
-            config_overrides["aws_region"] = aws_region
         if system_prompt is not None:
             config_overrides["system_prompt"] = system_prompt
         if temperature is not None:

@@ -7,6 +7,7 @@ from typing import Any
 
 from ..exceptions import ConfigurationError
 from .base import PROVIDER_ID_PATTERN, ChatModelParams, ModelCapabilities, ModelProvider, ModelRef, ProviderConfig
+from .loader import get_configured_providers
 
 ProviderFactory = Callable[[ProviderConfig, Any], ModelProvider]
 """Builds an adapter from its declaration and the app settings (a ``ChatConfig``, or ``None``)."""
@@ -33,8 +34,11 @@ def _bedrock_factory(config: ProviderConfig, settings: Any) -> ModelProvider:
 register_provider_type("bedrock", _bedrock_factory)
 
 
-def default_provider_configs() -> list[ProviderConfig]:
-    """The provider list until XMGPLAT-12423 makes it configurable: one Bedrock entry."""
+def _legacy_bedrock_configs() -> list[ProviderConfig]:
+    """Bedrock entry used for lookups (capabilities, defaults) while no provider list is configured.
+
+    It is never a usable provider: ``validate_config()`` fails startup without a configured list.
+    """
     return [
         ProviderConfig(
             id=BEDROCK_PROVIDER_ID,
@@ -46,6 +50,18 @@ def default_provider_configs() -> list[ProviderConfig]:
     ]
 
 
+def active_provider_configs() -> list[ProviderConfig]:
+    """The configured provider list (``AUTOCHAT_PROVIDERS_FILE`` / ``AUTOCHAT_PROVIDERS``), loaded once."""
+    return get_configured_providers() or _legacy_bedrock_configs()
+
+
+def default_provider_config() -> ProviderConfig:
+    """The default entry of the active provider list: the ``default: true`` entry, else the first."""
+    configs = active_provider_configs()
+    default_id = _default_provider_id(configs)
+    return next(config for config in configs if config.id == default_id)
+
+
 def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
     defaults = [config.id for config in configs if config.default]
     if len(defaults) > 1:
@@ -55,7 +71,7 @@ def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
 
 def normalize_model_key(value: ModelLike, configs: Sequence[ProviderConfig] | None = None) -> str:
     """Canonical key for ``value`` (see :meth:`ModelRef.key`); needs no settings or adapters."""
-    configs = configs or default_provider_configs()
+    configs = configs or active_provider_configs()
     default_id = _default_provider_id(configs)
     ref = ModelRef.parse(value, default_provider_id=default_id, provider_ids={config.id for config in configs})
     return ref.key(default_id)
@@ -140,6 +156,17 @@ class ProviderRegistry:
         provider, ref = self.provider_for(model)
         return provider.build_embeddings(ref)
 
+    def require_embeddings(self, model: ModelLike) -> ModelRef:
+        """``model`` as a :class:`ModelRef`, or a :class:`ConfigurationError` when its provider can't serve embeddings."""
+        provider, ref = self.provider_for(model)
+        if not provider.supports_embeddings:
+            raise ConfigurationError(
+                f"KB_EMBEDDING_MODEL '{model}' resolves to provider '{provider.id}' (type '{provider.type}'), "
+                "which has no embeddings support. Embeddings are Bedrock-only for now: set KB_EMBEDDING_MODEL to "
+                "'<bedrock provider id>:<model id>' (a bare id belongs to the default provider)."
+            )
+        return ref
+
     async def health(self, model: ModelLike) -> None:
         provider, ref = self.provider_for(model)
         await provider.health(ref)
@@ -148,11 +175,11 @@ class ProviderRegistry:
 def get_provider_registry(settings: Any = None) -> ProviderRegistry:
     """The registry for ``settings`` (a ``ChatConfig``, or ``None`` for capability lookups only).
 
-    Built from :func:`default_provider_configs` until XMGPLAT-12423 loads the
-    provider list from configuration. Construction is cheap, so callers build
-    it from the config they hold (which may carry per-turn overrides).
+    Built from the configured provider list (see :mod:`autolangchat.providers.loader`).
+    Construction is cheap, so callers build it from the config they hold (which
+    may carry per-turn overrides); the list itself is loaded once.
     """
-    return ProviderRegistry.from_configs(default_provider_configs(), settings)
+    return ProviderRegistry.from_configs(active_provider_configs(), settings)
 
 
 def capabilities_for(model: ModelLike | None, settings: Any = None) -> ModelCapabilities:

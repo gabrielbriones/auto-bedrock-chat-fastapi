@@ -11,17 +11,20 @@ import pytest
 from pydantic import ValidationError
 
 from autolangchat.config import ChatConfig, load_config, resolve_model_region
+from autolangchat.exceptions import ConfigurationError
 from autolangchat.providers.bedrock import (
     retry_model_id_with_inference_profile as _retry_model_id_with_inference_profile,
 )
+from tests.provider_settings import provider_env
 
 BARE_SONNET = "anthropic.claude-sonnet-5"
 # A bare id with no inference-profile variant in langchain-aws's _PROFILES.
 LLAMA_3_3 = "meta.llama3-3-70b-instruct-v1:0"
 
 
-def _config(**env) -> ChatConfig:
-    with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": f"us.{BARE_SONNET}", **env}, clear=True):
+def _config(default_model: str = f"us.{BARE_SONNET}", default_region: str | None = None, **env) -> ChatConfig:
+    provider = provider_env(default_model, default_region=default_region)
+    with patch.dict(os.environ, {**provider, **env}, clear=True):
         return ChatConfig()
 
 
@@ -42,28 +45,29 @@ class TestResolveModelRegion:
 
 
 class TestChatConfigDefaultRegion:
-    def test_library_defaults_to_global(self):
+    def test_library_defaults_to_global(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)  # no .env.test, so no provider list is configured
         with patch.dict(os.environ, {}, clear=True):
             config = ChatConfig(_env_file=None)
         assert config.default_region == "global"
         assert config.model_id == f"global.{BARE_SONNET}"
 
     def test_default_region_is_normalized(self):
-        assert _config(AUTOCHAT_DEFAULT_REGION=" US ").default_region == "us"
+        assert _config(default_region=" US ").default_region == "us"
 
     def test_unknown_default_region_is_rejected(self):
-        with pytest.raises(ValidationError, match="default_region"):
-            _config(AUTOCHAT_DEFAULT_REGION="us-east-1")
+        with pytest.raises(ConfigurationError, match="default_region"):
+            _config(default_region="us-east-1")
 
     def test_bare_configured_model_id_resolves_to_default_region(self):
-        assert _config(AUTOCHAT_MODEL_ID=BARE_SONNET).model_id == f"global.{BARE_SONNET}"
-        assert _config(AUTOCHAT_MODEL_ID=BARE_SONNET, AUTOCHAT_DEFAULT_REGION="us").model_id == f"us.{BARE_SONNET}"
+        assert _config(BARE_SONNET).model_id == f"global.{BARE_SONNET}"
+        assert _config(BARE_SONNET, default_region="us").model_id == f"us.{BARE_SONNET}"
 
     def test_explicit_configured_region_is_kept(self):
-        assert _config(AUTOCHAT_MODEL_ID=f"eu.{BARE_SONNET}").model_id == f"eu.{BARE_SONNET}"
+        assert _config(f"eu.{BARE_SONNET}").model_id == f"eu.{BARE_SONNET}"
 
     def test_load_config_resolves_against_the_callers_default_region(self):
-        with patch.dict(os.environ, {"AUTOCHAT_FALLBACK_MODEL": BARE_SONNET}, clear=True):
+        with patch.dict(os.environ, provider_env(fallback_model=BARE_SONNET), clear=True):
             config = load_config(model_id=BARE_SONNET, default_region="us")
         assert config.default_region == "us"
         assert config.model_id == f"us.{BARE_SONNET}"
@@ -78,7 +82,7 @@ class TestOverrideDefaultRegion:
         assert valid == {"model_id": f"global.{BARE_SONNET}"}
 
     def test_default_region_override_honours_host_region(self):
-        config = _config(AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES="true", AUTOCHAT_DEFAULT_REGION="us")
+        config = _config(default_region="us", AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES="true")
         valid, rejected = config.validate_overrides({"model_id": BARE_SONNET})
         assert rejected == []
         assert valid == {"model_id": f"us.{BARE_SONNET}"}
@@ -98,9 +102,7 @@ class TestOverrideDefaultRegion:
 
 class TestInferenceProfileRetryUsesDefaultRegion:
     def test_retry_prefers_the_default_region_profile(self):
-        config = _config(AUTOCHAT_DEFAULT_REGION="eu", AWS_REGION="us-west-2")
-        assert _retry_model_id_with_inference_profile(BARE_SONNET, config) == f"eu.{BARE_SONNET}"
+        assert _retry_model_id_with_inference_profile(BARE_SONNET, "eu", "us-west-2") == f"eu.{BARE_SONNET}"
 
     def test_retry_falls_back_to_aws_region_without_a_default_region_profile(self):
-        config = _config(AWS_REGION="eu-west-1")
-        assert _retry_model_id_with_inference_profile(LLAMA_3_3, config) == f"eu.{LLAMA_3_3}"
+        assert _retry_model_id_with_inference_profile(LLAMA_3_3, "global", "eu-west-1") == f"eu.{LLAMA_3_3}"

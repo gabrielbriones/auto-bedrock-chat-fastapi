@@ -5,7 +5,6 @@ degrade-on-failure wrapper, the ChatConfig filtering it feeds, and the plugin
 startup hook.
 """
 
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -17,15 +16,7 @@ from autolangchat.model_capabilities import (
     fetch_invocable_model_ids,
 )
 
-
-def _config(**kwargs):
-    base = {
-        "aws_region": "us-west-2",
-        "aws_access_key_id": None,
-        "aws_secret_access_key": None,
-    }
-    base.update(kwargs)
-    return SimpleNamespace(**base)
+REGION = "us-west-2"
 
 
 def _client(foundation_ids=(), profile_ids=(), profiles_raise=None):
@@ -43,31 +34,25 @@ def _client(foundation_ids=(), profile_ids=(), profiles_raise=None):
 
 
 class TestControlClientConstruction:
-    def test_uses_configured_region(self):
+    def test_uses_the_given_region(self):
         with patch("boto3.client") as mock_client:
-            _build_bedrock_control_client(_config(aws_region="eu-central-1"))
+            _build_bedrock_control_client("eu-central-1")
         assert mock_client.call_args.kwargs["region_name"] == "eu-central-1"
 
     def test_defaults_region_when_unset(self):
         with patch("boto3.client") as mock_client:
-            _build_bedrock_control_client(_config(aws_region=None))
+            _build_bedrock_control_client(None)
         assert mock_client.call_args.kwargs["region_name"] == "us-east-1"
 
-    def test_passes_explicit_credentials_when_both_present(self):
+    def test_never_passes_credentials(self):
         with patch("boto3.client") as mock_client:
-            _build_bedrock_control_client(_config(aws_access_key_id="AK", aws_secret_access_key="SK"))
-        kwargs = mock_client.call_args.kwargs
-        assert kwargs["aws_access_key_id"] == "AK"
-        assert kwargs["aws_secret_access_key"] == "SK"
-
-    def test_omits_credentials_when_only_one_half_present(self):
-        with patch("boto3.client") as mock_client:
-            _build_bedrock_control_client(_config(aws_access_key_id="AK", aws_secret_access_key=None))
+            _build_bedrock_control_client("us-west-2")
         assert "aws_access_key_id" not in mock_client.call_args.kwargs
+        assert "aws_secret_access_key" not in mock_client.call_args.kwargs
 
     def test_targets_the_control_plane_not_the_runtime(self):
         with patch("boto3.client") as mock_client:
-            _build_bedrock_control_client(_config())
+            _build_bedrock_control_client(REGION)
         assert mock_client.call_args.args[0] == "bedrock"
 
 
@@ -78,7 +63,7 @@ class TestFetchInvocableModelIds:
             profile_ids=["us.meta.llama3-3-70b-instruct-v1:0"],
         )
         with patch("autolangchat.model_capabilities._build_bedrock_control_client", return_value=client):
-            result = fetch_invocable_model_ids(_config())
+            result = fetch_invocable_model_ids(REGION)
 
         assert result == {
             "meta.llama3-3-70b-instruct-v1:0",
@@ -91,7 +76,7 @@ class TestFetchInvocableModelIds:
             profiles_raise=Exception("AccessDeniedException"),
         )
         with patch("autolangchat.model_capabilities._build_bedrock_control_client", return_value=client):
-            result = fetch_invocable_model_ids(_config())
+            result = fetch_invocable_model_ids(REGION)
 
         assert result == {"anthropic.claude-sonnet-5"}
 
@@ -100,7 +85,7 @@ class TestFetchInvocableModelIds:
         client.list_foundation_models.side_effect = Exception("AccessDeniedException")
         with patch("autolangchat.model_capabilities._build_bedrock_control_client", return_value=client):
             with pytest.raises(Exception, match="AccessDenied"):
-                fetch_invocable_model_ids(_config())
+                fetch_invocable_model_ids(REGION)
 
     def test_skips_entries_without_an_id(self):
         client = MagicMock()
@@ -109,7 +94,7 @@ class TestFetchInvocableModelIds:
         paginator.paginate.return_value = [{"inferenceProfileSummaries": []}]
         client.get_paginator.return_value = paginator
         with patch("autolangchat.model_capabilities._build_bedrock_control_client", return_value=client):
-            assert fetch_invocable_model_ids(_config()) == {"a"}
+            assert fetch_invocable_model_ids(REGION) == {"a"}
 
 
 class TestDiscoverInvocableModelIds:
@@ -119,7 +104,7 @@ class TestDiscoverInvocableModelIds:
             "autolangchat.model_capabilities.fetch_invocable_model_ids",
             return_value={"anthropic.claude-sonnet-5"},
         ):
-            result = await discover_invocable_model_ids(_config())
+            result = await discover_invocable_model_ids(REGION)
         assert result == {"anthropic.claude-sonnet-5"}
 
     @pytest.mark.asyncio
@@ -128,7 +113,7 @@ class TestDiscoverInvocableModelIds:
             "autolangchat.model_capabilities.fetch_invocable_model_ids",
             side_effect=Exception("AccessDeniedException"),
         ):
-            assert await discover_invocable_model_ids(_config()) is None
+            assert await discover_invocable_model_ids(REGION) is None
 
     @pytest.mark.asyncio
     async def test_returns_none_on_timeout(self):
@@ -138,7 +123,7 @@ class TestDiscoverInvocableModelIds:
             "autolangchat.model_capabilities.fetch_invocable_model_ids",
             side_effect=lambda cfg: time.sleep(0.5),
         ):
-            assert await discover_invocable_model_ids(_config(), timeout=0.01) is None
+            assert await discover_invocable_model_ids(REGION, timeout=0.01) is None
 
 
 class TestChatConfigCatalogFiltering:
@@ -157,7 +142,7 @@ class TestChatConfigCatalogFiltering:
     def test_drops_phantom_ids(self):
         """The concrete XMGPLAT-11193 bug: openai.gpt-5.5 is in _PROFILES but
         does not exist in us-west-2."""
-        config = ChatConfig(AUTOCHAT_AVAILABLE_MODELS=["openai.gpt-5.5", "anthropic.claude-sonnet-5"])
+        config = ChatConfig().model_copy(update={"available_models": ["openai.gpt-5.5", "anthropic.claude-sonnet-5"]})
         config.set_invocable_model_ids({"anthropic.claude-sonnet-5"})
 
         assert config.get_available_models() == ["anthropic.claude-sonnet-5"]

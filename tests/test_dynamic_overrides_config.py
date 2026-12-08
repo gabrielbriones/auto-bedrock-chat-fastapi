@@ -13,14 +13,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
+from tests.provider_settings import provider_env
+
 
 def _load_config(**env_overrides):
     """Import-safe helper: load ChatConfig with a clean env patch."""
-    base_env = {
-        "AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5",
-    }
-    base_env.update(env_overrides)
-    with patch.dict(os.environ, base_env, clear=True):
+    with patch.dict(os.environ, env_overrides, clear=True):
         from importlib import reload
 
         import autolangchat.config as cfg_mod
@@ -63,7 +61,9 @@ class TestDynamicOverrideConfigFields:
         assert len(config.get_available_models()) > 0
 
     def test_available_models_from_env_var_comma_separated(self):
-        config = _load_config(AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,us.anthropic.claude-opus-4-8")
+        config = _load_config(
+            **provider_env(available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"])
+        )
         assert config.available_models == ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"]
         assert config.get_available_models() == ["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"]
 
@@ -86,7 +86,7 @@ class TestDynamicOverrideConfigFields:
     def test_model_family_filters_available_models_override(self):
         config = _load_config(
             AUTOCHAT_MODEL_FAMILY="Anthropic",
-            AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,openai.gpt-oss-120b-1:0",
+            **provider_env(available_models=["us.anthropic.claude-sonnet-5", "openai.gpt-oss-120b-1:0"]),
         )
         assert config.get_available_models() == ["us.anthropic.claude-sonnet-5"]
 
@@ -94,30 +94,22 @@ class TestDynamicOverrideConfigFields:
         with pytest.raises(ValidationError, match="unrecognized model family name"):
             _load_config(AUTOCHAT_MODEL_FAMILY="Anthropic,NotARealFamily")
 
-    @pytest.mark.parametrize("value", ["Anthropic,Meta", ""])
-    def test_removed_autochat_providers_fails_startup_naming_replacement(self, value):
-        with pytest.raises(ValidationError, match="AUTOCHAT_MODEL_FAMILY"):
-            _load_config(AUTOCHAT_PROVIDERS=value)
+    def test_old_family_value_in_autochat_providers_fails_startup_naming_replacement(self):
+        from autolangchat.exceptions import ConfigurationError
+
+        with pytest.raises(ConfigurationError, match="AUTOCHAT_MODEL_FAMILY"):
+            _load_config(AUTOCHAT_PROVIDERS="Anthropic,Meta")
 
     def test_removed_providers_override_in_load_config_is_rejected_not_dropped(self):
         from autolangchat.exceptions import ConfigurationError
 
-        with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5"}, clear=True):
+        with patch.dict(os.environ, provider_env("us.anthropic.claude-sonnet-5"), clear=True):
             import autolangchat.config as cfg_mod
 
             with pytest.raises(ConfigurationError, match="model_family"):
                 cfg_mod.load_config(providers=["Anthropic"])
             assert cfg_mod.load_config(providers=None).model_family is None
             assert cfg_mod.load_config(model_family=["Meta"]).model_family == ["Meta"]
-
-    def test_removed_autochat_providers_in_env_file_fails_startup(self, tmp_path):
-        env_file = tmp_path / ".env"
-        env_file.write_text("AUTOCHAT_PROVIDERS=Anthropic\n", encoding="utf-8")
-        with patch.dict(os.environ, {"AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5"}, clear=True):
-            import autolangchat.config as cfg_mod
-
-            with pytest.raises(ValidationError, match="AUTOCHAT_MODEL_FAMILY"):
-                cfg_mod.ChatConfig(_env_file=str(env_file))
 
 
 class TestModelCatalog:
@@ -165,8 +157,10 @@ class TestModelCatalog:
 
     def test_grouped_models_put_current_provider_first_and_sort_models(self):
         config = _load_config(
-            AUTOCHAT_MODEL_ID="openai.gpt-oss-120b-1:0",
-            AUTOCHAT_AVAILABLE_MODELS=("us.anthropic.claude-sonnet-5," "us.anthropic.claude-opus-4-8"),
+            **provider_env(
+                "openai.gpt-oss-120b-1:0",
+                available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"],
+            )
         )
 
         groups = config.get_available_models_grouped_for_ui()
@@ -185,22 +179,24 @@ class TestModelProfileRestriction:
 
     def test_unknown_model_id_rejected_at_construction(self):
         with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
-            _load_config(AUTOCHAT_MODEL_ID="not-a-real-model")
+            _load_config(**provider_env("not-a-real-model"))
 
     def test_known_model_id_accepted(self):
-        config = _load_config(AUTOCHAT_MODEL_ID="us.anthropic.claude-opus-4-8")
+        config = _load_config(**provider_env("us.anthropic.claude-opus-4-8"))
         assert config.model_id == "us.anthropic.claude-opus-4-8"
 
     def test_unknown_fallback_model_rejected_at_construction(self):
         with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
-            _load_config(AUTOCHAT_FALLBACK_MODEL="not-a-real-model")
+            _load_config(**provider_env(fallback_model="not-a-real-model"))
 
     def test_unknown_available_models_entry_rejected_at_construction(self):
         with pytest.raises(ValidationError, match="unrecognized model id"):
-            _load_config(AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,not-a-real-model")
+            _load_config(**provider_env(available_models=["us.anthropic.claude-sonnet-5", "not-a-real-model"]))
 
     def test_get_available_models_for_ui_includes_display_names(self):
-        config = _load_config(AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,us.anthropic.claude-opus-4-8")
+        config = _load_config(
+            **provider_env(available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"])
+        )
         ui_models = config.get_available_models_for_ui()
 
         assert {
@@ -222,7 +218,7 @@ class TestModelProfileRestriction:
         """openai.gpt-oss-120b-1:0 supports temperature, unlike the newer Claude
         models above -- confirms supports_temperature actually varies per model
         rather than being a constant."""
-        config = _load_config(AUTOCHAT_AVAILABLE_MODELS="openai.gpt-oss-120b-1:0")
+        config = _load_config(**provider_env(available_models=["openai.gpt-oss-120b-1:0"]))
         ui_models = config.get_available_models_for_ui()
 
         assert {
@@ -238,7 +234,9 @@ class TestModelProfileRestriction:
         a constant ceiling. The catalog's real caps drift between langchain-aws
         releases (sonnet-4-6 went 64000 -> 128000 in 1.7.9), so pin one entry
         to a distinct value instead of asserting on live catalog numbers."""
-        config = _load_config(AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-sonnet-5,us.anthropic.claude-sonnet-4-6")
+        config = _load_config(
+            **provider_env(available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-sonnet-4-6"])
+        )
         import autolangchat.config as cfg_mod
 
         pinned = {**cfg_mod._PROFILES["us.anthropic.claude-sonnet-4-6"], "max_output_tokens": 64000}
@@ -252,8 +250,7 @@ class TestModelProfileRestriction:
         """Even if the configured model_id is somehow left out of available_models,
         the dropdown must still include it (with its display name)."""
         config = _load_config(
-            AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5",
-            AUTOCHAT_AVAILABLE_MODELS="us.anthropic.claude-opus-4-8",
+            **provider_env("us.anthropic.claude-sonnet-5", available_models=["us.anthropic.claude-opus-4-8"])
         )
         ui_models = config.get_available_models_for_ui()
 
@@ -261,11 +258,11 @@ class TestModelProfileRestriction:
         assert "us.anthropic.claude-sonnet-5" in ids
 
     def test_get_model_display_name_defaults_to_current_model_id(self):
-        config = _load_config(AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5")
+        config = _load_config(**provider_env("us.anthropic.claude-sonnet-5"))
         assert config.get_model_display_name() == "Claude Sonnet 5 (US)"
 
     def test_get_model_display_name_accepts_explicit_model_id(self):
-        config = _load_config(AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5")
+        config = _load_config(**provider_env("us.anthropic.claude-sonnet-5"))
         assert config.get_model_display_name("us.anthropic.claude-opus-4-8") == "Claude Opus 4.8 (US)"
 
 

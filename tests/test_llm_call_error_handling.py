@@ -7,7 +7,7 @@ Covers the two failure paths added for the "only Claude Sonnet 5 works" bug:
   model" bucket (acceptance criterion 8);
 * a model that Bedrock says can only be invoked through a cross-region
   inference profile is retried once with a region-prefixed id derived from
-  ``chat_config.aws_region``.
+  the provider entry's ``region``.
 """
 
 from __future__ import annotations
@@ -230,11 +230,11 @@ class TestInferenceProfileDetection:
         assert _infer_profile_prefix_for_region(region) == expected
 
     def test_bare_model_id_gets_a_region_prefix(self):
-        retry_id = _retry_model_id_with_inference_profile(LLAMA_3_3, _config(aws_region="eu-west-1"))
+        retry_id = _retry_model_id_with_inference_profile(LLAMA_3_3, "global", "eu-west-1")
         assert retry_id == f"eu.{LLAMA_3_3}"
 
     def test_already_prefixed_model_id_has_nothing_to_retry_with(self):
-        assert _retry_model_id_with_inference_profile(f"us.{LLAMA_3_3}", _config()) is None
+        assert _retry_model_id_with_inference_profile(f"us.{LLAMA_3_3}", "global", "us-east-1") is None
 
 
 class TestWrapModelInvocationError:
@@ -273,7 +273,7 @@ class TestLLMCallNodeErrorPaths:
 
     @pytest.mark.asyncio
     async def test_retries_once_with_an_inference_profile_id(self):
-        chat_config = _config(model_id=LLAMA_3_3, aws_region="us-west-2", fallback_model=None)
+        chat_config = _config(model_id=LLAMA_3_3, fallback_model=None)
         failing_llm = MagicMock()
         failing_llm.ainvoke = AsyncMock(side_effect=Exception(INFERENCE_PROFILE_ERROR))
         working_llm = MagicMock()

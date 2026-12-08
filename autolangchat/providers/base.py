@@ -13,9 +13,13 @@ uses :class:`ModelRef` to normalize model ids during validation.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable
-from dataclasses import dataclass
+from collections.abc import Collection, Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
+
+from pydantic import SecretStr
+
+from ..exceptions import ConfigurationError
 
 # Provider ids are persisted next to model ids, so they are restricted to
 # slugs. A dot is never allowed, which keeps ``provider_id:model_id`` apart
@@ -117,13 +121,35 @@ class ChatModelParams:
 
 @dataclass(frozen=True)
 class ProviderConfig:
-    """Declaration of one provider. XMGPLAT-12423 loads a list of these from configuration."""
+    """Declaration of one provider, loaded from the provider list (see :mod:`autolangchat.providers.loader`).
+
+    Only the fields relevant to ``type`` are set; the loader enforces which
+    ones are required. ``credential`` is the secret ``credential_ref`` resolved
+    at load time (``None`` for ``ambient``).
+    """
 
     id: str
     type: str
     label: str = ""
     credential_ref: str = "ambient"
     default: bool = False
+    default_model: str = ""
+    fallback_model: str | None = None
+    available_models: tuple[str, ...] = ()
+    # Bedrock
+    region: str | None = None
+    default_region: str | None = None
+    discovery: bool = True
+    # OpenAI / OpenAI-compatible
+    base_url: str | None = None
+    organization: str | None = None
+    ca_bundle: str | None = None
+    verify_ssl: bool = True
+    timeout: float | None = None
+    max_retries: int | None = None
+    # Not for secrets: use ``credential_ref``.
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    credential: SecretStr | None = field(default=None, repr=False, compare=False)
 
 
 @runtime_checkable
@@ -138,6 +164,7 @@ class ModelProvider(Protocol):
     id: str
     label: str
     type: str
+    supports_embeddings: bool
 
     def build_chat_model(self, ref: ModelRef, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
         """A LangChain chat model (``ainvoke``/``astream``), bound to ``tools`` when the model supports them."""
@@ -173,10 +200,14 @@ class BaseModelProvider:
     id: str
     label: str
     type: str
+    supports_embeddings = False
 
     def __init__(self, config: ProviderConfig):
         self.id = config.id
         self.label = config.label or config.id
+
+    def build_embeddings(self, ref: ModelRef) -> Any:
+        raise ConfigurationError(f"Provider '{self.id}' (type '{self.type}') does not support embeddings")
 
     async def discover_models(self) -> set[str] | None:
         return None

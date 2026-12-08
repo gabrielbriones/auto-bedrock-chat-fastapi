@@ -269,8 +269,6 @@ def test_config_route_never_leaks_credentials_or_secrets():
         _make_config(
             sso_enabled=True,
             sso_session_secret="s3cr3t",
-            aws_access_key_id="AKIAFAKE",
-            aws_secret_access_key="fake-secret-key",
         )
     )
     client = TestClient(plugin.app)

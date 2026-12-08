@@ -23,6 +23,7 @@ from typing import Any, List
 import boto3
 
 from ..exceptions import BedrockClientError
+from ..model_capabilities import DEFAULT_AWS_REGION
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +36,14 @@ class BedrockEmbeddingClient:
     ``bedrock-runtime`` boto3 client.
 
     Args:
-        config: ``ChatConfig`` instance used for AWS region, credentials,
-            timeout, and rate-limit settings.
+        config: ``ChatConfig`` instance used for timeout and rate-limit settings.
+        region: AWS region (the Bedrock provider entry's ``region``). Credentials
+            come from boto3's default chain.
     """
 
-    def __init__(self, config: Any):
+    def __init__(self, config: Any, region: str | None = None):
         self.config = config
+        self.region = region or DEFAULT_AWS_REGION
         self._client = None
         self._last_request_time: float = 0
 
@@ -51,7 +54,7 @@ class BedrockEmbeddingClient:
         try:
             from botocore.config import Config
 
-            session = boto3.Session(**self.config.get_aws_config())
+            session = boto3.Session()
             client_config = Config(
                 read_timeout=max(120, self.config.timeout),
                 connect_timeout=30,
@@ -59,10 +62,10 @@ class BedrockEmbeddingClient:
             )
             self._client = session.client(
                 "bedrock-runtime",
-                region_name=self.config.aws_region,
+                region_name=self.region,
                 config=client_config,
             )
-            logger.info("Bedrock embedding client initialized for region: %s", self.config.aws_region)
+            logger.info("Bedrock embedding client initialized for region: %s", self.region)
         except Exception as exc:
             raise BedrockClientError(f"Failed to initialize Bedrock embedding client: {exc}") from exc
 
