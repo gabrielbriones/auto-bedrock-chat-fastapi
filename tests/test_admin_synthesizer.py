@@ -32,6 +32,8 @@ def _load_synthesizer_module():
 
 
 synth_mod, models_mod = _load_synthesizer_module()
+# Import the lazily loaded Bedrock adapter before tests stub langchain_core.messages, which it needs.
+synth_mod.get_provider_registry()
 FeedbackSynthesizer = synth_mod.FeedbackSynthesizer
 SynthesisAction = synth_mod.SynthesisAction
 SynthesisRunResult = synth_mod.SynthesisRunResult
@@ -43,6 +45,18 @@ _build_messages = synth_mod._build_messages
 FeedbackEntry = models_mod.FeedbackEntry
 Rating = models_mod.Rating
 ReviewStatus = models_mod.ReviewStatus
+
+
+def _registry_with_max_input(max_input_tokens):
+    """``get_provider_registry`` replacement whose capabilities report ``max_input_tokens``."""
+    real = synth_mod.get_provider_registry
+
+    def factory(settings=None):
+        registry = real(settings)
+        registry.capabilities = lambda model: types.SimpleNamespace(max_input_tokens=max_input_tokens)
+        return registry
+
+    return factory
 
 
 def _approved_entry(tags=None, correction_text="The correct answer is X.", reviewer_comment=None):
@@ -250,7 +264,7 @@ async def test_synthesize_raw_content_skips_llm_call_when_content_exceeds_model_
     oversized_content = "x" * 10_000
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 100}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(100)),
         patch.dict(
             sys.modules,
             {
@@ -258,9 +272,9 @@ async def test_synthesize_raw_content_skips_llm_call_when_content_exceeds_model_
                 "langchain_core.messages": types.SimpleNamespace(SystemMessage=MagicMock, HumanMessage=MagicMock),
             },
         ),
+        pytest.raises(ValueError, match="exceeds the estimated safe budget"),
     ):
-        with pytest.raises(ValueError, match="exceeds the estimated safe budget"):
-            await synth.synthesize_raw_content(content=oversized_content, title="Huge Doc")
+        await synth.synthesize_raw_content(content=oversized_content, title="Huge Doc")
 
     ainvoke.assert_not_awaited()
 
@@ -271,7 +285,7 @@ async def test_synthesize_raw_content_calls_llm_when_content_fits_model_budget()
     ainvoke = AsyncMock(return_value=MagicMock(content="a concise summary"))
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 100_000}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(100_000)),
         patch.dict(
             sys.modules,
             {
@@ -298,7 +312,7 @@ async def test_synthesize_raw_content_fits_ordinary_page_on_small_context_model(
     ordinary_page_content = "x" * 20_000
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 16_384}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(16_384)),
         patch.dict(
             sys.modules,
             {

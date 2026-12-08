@@ -258,7 +258,9 @@ async def test_rag_node_omits_catalog(case, monkeypatch):
     if case == "no-tool-manager":
         del config["configurable"]["tool_manager"]
     if case == "no-tool-calling":
-        monkeypatch.setitem(rag_node.__globals__, "supports_tool_calling", lambda model_id: False)
+        monkeypatch.setitem(
+            rag_node.__globals__, "capabilities_for", lambda *_: types.SimpleNamespace(tool_calling=False)
+        )
 
     result = await rag_node(_user_turn(), config)
 

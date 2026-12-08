@@ -259,7 +259,7 @@ class TestMarkerShape:
     def test_no_read_hint_for_model_without_tool_calling(self):
         store, scope = _store_and_scope()
         tools = [SimpleNamespace(name="read_content_range"), SimpleNamespace(name="grep_content")]
-        with patch.object(artifact_tools, "supports_tool_calling", return_value=False):
+        with patch.object(artifact_tools, "capabilities_for", return_value=SimpleNamespace(tool_calling=False)):
             marker = _results(
                 _spill([_entry(result=_big_json())], _config(langchain_tools=tools), _configurable(store, scope))
             )[0]["result"]

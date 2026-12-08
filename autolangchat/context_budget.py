@@ -60,7 +60,8 @@ from .defaults import (
     DEFAULT_CONTEXT_BUDGET_SAFETY_FRACTION,
     DEFAULT_MAX_INPUT_TOKENS_UNKNOWN,
 )
-from .model_capabilities import clamp_max_tokens, get_max_output_tokens, get_model_profile, supports_tool_calling
+from .model_capabilities import clamp_max_tokens, get_max_output_tokens, get_model_profile
+from .providers import capabilities_for
 
 logger = logging.getLogger(__name__)
 
@@ -394,7 +395,9 @@ class ContextBudget:
         model_id = model_id or ""
         family = family_for_model(model_id)
         max_input, known = _max_input_tokens(model_id)
-        tool_tokens = estimate_tool_schema_tokens(tools, family) if tools and supports_tool_calling(model_id) else 0
+        tool_tokens = (
+            estimate_tool_schema_tokens(tools, family) if tools and capabilities_for(model_id).tool_calling else 0
+        )
         fraction = min(max(float(safety_fraction), 0.0), 1.0)
         return cls(
             model_id=model_id,

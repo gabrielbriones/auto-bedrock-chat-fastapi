@@ -149,7 +149,7 @@ async def kb_populate(
         # Import here to avoid loading heavy dependencies if RAG not enabled
         from ..config import load_config
         from ..db import create_kb_store
-        from ..rag.bedrock_embeddings import BedrockEmbeddingClient
+        from ..providers import get_provider_registry
         from ..rag.kb_ingestion import ingest_local_source, ingest_web_source
 
         # Load configuration (use provided config or load from environment)
@@ -213,7 +213,7 @@ async def kb_populate(
 
         # Initialize components
         logger.info("🔧 Initializing components...")
-        bedrock_client = BedrockEmbeddingClient(config)
+        bedrock_client = get_provider_registry(config).build_embeddings(config.kb_embedding_model)
         if db_path != config.kb_database_path and config.kb_storage_type == "sqlite":
             config.kb_database_path = db_path
         vector_db = create_kb_store(config)

@@ -38,8 +38,8 @@ from typing import Any, Dict, List, Optional
 from langchain_core.runnables import RunnableConfig
 
 from ...defaults import DEFAULT_SKILL_CATALOG_MAX_CHARS
-from ...model_capabilities import supports_tool_calling
 from ...prompt_caching import build_system_message, prompt_caching_active
+from ...providers import capabilities_for
 from ...skills.prompt import LOAD_SKILL, format_skill_catalog
 from ..state import ChatState
 
@@ -94,7 +94,10 @@ def _skill_catalog_text(configurable: Dict[str, Any], chat_config: Any) -> str:
     a rebind by another connection mid-turn cannot change the catalog.
     """
     bound = {getattr(t, "name", None) for t in (getattr(chat_config, "langchain_tools", None) or [])}
-    if LOAD_SKILL not in bound or not supports_tool_calling(getattr(chat_config, "model_id", None) or ""):
+    if (
+        LOAD_SKILL not in bound
+        or not capabilities_for(getattr(chat_config, "model_id", None), chat_config).tool_calling
+    ):
         return ""
     snapshot = configurable.get("skill_snapshot")
     if snapshot is None:

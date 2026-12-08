@@ -30,8 +30,8 @@ from uuid import UUID, uuid4
 from ..db.feedback_base import BaseFeedbackStore
 from ..db.kb_base import BaseKBStore
 from ..defaults import CHARS_PER_TOKEN_ESTIMATE, RAW_CONTENT_SYNTHESIS_INPUT_FRACTION
-from ..model_capabilities import build_bedrock_kwargs, get_model_profile
 from ..models import FeedbackEntry, FeedbackListFilters, KBDocument, KBDocumentListFilters, ReviewStatus
+from ..providers import ChatModelParams, get_provider_registry
 from ..rag.embedding_pipeline import TextChunker
 from ..usage.ledger import UsageLedger
 
@@ -484,20 +484,14 @@ class FeedbackSynthesizer:
     # ------------------------------------------------------------------
 
     async def _invoke_llm(self, messages: List[Dict[str, Any]]) -> str:
-        """Invoke the configured Bedrock chat model and return the raw text response.
+        """Invoke the configured chat model and return the raw text response.
 
         Shared by :meth:`_synthesize_tag_group` and :meth:`synthesize_raw_content`
         so both LLM-call paths stay in sync (model_id/chat_config resolution,
-        temperature/max_tokens handling for reasoning models via
-        :func:`build_bedrock_kwargs`, and the input-size pre-check below).
+        temperature/max_tokens handling for reasoning models via the model's
+        provider, and the input-size pre-check below).
         """
-        try:
-            from langchain_aws import ChatBedrockConverse
-            from langchain_core.messages import HumanMessage, SystemMessage
-        except ImportError as _ie:  # pragma: no cover
-            raise ImportError(
-                "langchain-aws is required for synthesis. " "Install with: pip install langchain-aws"
-            ) from _ie
+        from langchain_core.messages import HumanMessage, SystemMessage
 
         cfg = self._chat_config
         model_id = self.model_id or (cfg.model_id if cfg else None)
@@ -506,10 +500,10 @@ class FeedbackSynthesizer:
                 "FeedbackSynthesizer: model_id is required. " "Pass model_id= or chat_config= at init time."
             )
 
-        # Pre-flight size check: skip a doomed Bedrock round-trip (extra
-        # latency, and an "Input is too long" ValidationException) for content
-        # we can already tell won't fit. Uses the model's own max_input_tokens
-        # (from _PROFILES via get_model_profile), converted to a character
+        # Pre-flight size check: skip a doomed round-trip (extra latency, and
+        # an "Input is too long" error) for content we can already tell won't
+        # fit. Uses the model's own max_input_tokens (from its provider's
+        # capabilities), converted to a character
         # budget via CHARS_PER_TOKEN_ESTIMATE -- max_input_tokens is a *token*
         # count, so comparing it directly against a *character* count without
         # this conversion would implicitly assume ~1 char/token and reject
@@ -517,7 +511,8 @@ class FeedbackSynthesizer:
         # Silently skipped (call proceeds normally) when the model has no
         # known profile -- consistent with this codebase's "no static
         # fallback" convention for these thresholds.
-        max_input_tokens = get_model_profile(model_id).get("max_input_tokens")
+        registry = get_provider_registry(cfg)
+        max_input_tokens = registry.capabilities(model_id).max_input_tokens
         if max_input_tokens:
             input_chars = sum(len(m["content"]) for m in messages)
             threshold_chars = round(RAW_CONTENT_SYNTHESIS_INPUT_FRACTION * max_input_tokens * CHARS_PER_TOKEN_ESTIMATE)
@@ -528,7 +523,6 @@ class FeedbackSynthesizer:
                     "skipping LLM call"
                 )
 
-        aws_region = cfg.aws_region if cfg else "us-east-1"
         max_tokens = cfg.max_tokens if cfg else 4096
 
         lc_messages = [
@@ -537,22 +531,18 @@ class FeedbackSynthesizer:
         ]
         # Synthesis wants deterministic output, but models that reject
         # temperature (e.g. reasoning models) must not receive it -- the
-        # shared builder drops it for those and clamps max_tokens to the
-        # model's own output cap.
-        llm_kwargs = build_bedrock_kwargs(
-            model_id,
-            cfg,
-            max_tokens=max_tokens,
-            temperature=0.0,
-            top_p=None,
-            region_name=aws_region,
-        )
-        llm = ChatBedrockConverse(**llm_kwargs)
+        # provider drops it for those and clamps max_tokens to the model's
+        # own output cap.
+        llm = registry.build_chat_model(model_id, ChatModelParams(max_tokens=max_tokens, temperature=0.0))
         ai_msg = await llm.ainvoke(lc_messages)
         ledger = _operation_ledger.get()
         if ledger is not None:
+            usage_metadata = getattr(ai_msg, "usage_metadata", None)
             ledger.record_usage_metadata(
-                purpose="summarization", model_id=model_id, usage_metadata=getattr(ai_msg, "usage_metadata", None)
+                purpose="summarization",
+                model_id=model_id,
+                usage_metadata=usage_metadata,
+                normalized_usage=registry.provider_for(model_id)[0].normalize_usage(usage_metadata),
             )
         raw_content_val = ai_msg.content
         return (

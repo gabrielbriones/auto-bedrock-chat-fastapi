@@ -42,7 +42,7 @@ from ...defaults import (
     ARTIFACT_TOOL_DEFAULT_MAX_LINES,
     ARTIFACT_TOOL_DEFAULT_MAX_MATCHES,
 )
-from ...model_capabilities import supports_tool_calling
+from ...providers import capabilities_for
 from .internal import ARTIFACT_UNAVAILABLE, CONTEXT_EXHAUSTED, INVALID_ARGUMENTS, InternalTool, ToolContext, tool_error
 
 READ_CONTENT_RANGE = "read_content_range"
@@ -53,7 +53,7 @@ GREP_ARTIFACT_ALIAS = "grep_artifact"
 
 def artifact_tools_bound(chat_config: Any, model_id: str) -> bool:
     """Whether the artifact tools are bound to the model, so handles are worth advertising."""
-    if not getattr(chat_config, "artifact_enabled", True) or not supports_tool_calling(model_id):
+    if not getattr(chat_config, "artifact_enabled", True) or not capabilities_for(model_id, chat_config).tool_calling:
         return False
     bound = {getattr(t, "name", None) for t in (getattr(chat_config, "langchain_tools", None) or [])}
     return READ_CONTENT_RANGE in bound

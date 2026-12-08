@@ -55,6 +55,21 @@ autolangchat_plugin = add_autolangchat(
 > (Bedrock Converse rejects requests carrying both). So a value that's valid
 > for one model won't break another — it's simply ignored where unsupported.
 
+#### Model references
+
+Every model setting (`AUTOCHAT_MODEL_ID`, `AUTOCHAT_FALLBACK_MODEL`, `AUTOCHAT_AVAILABLE_MODELS`,
+`AUTOCHAT_SUMMARIZATION_MODEL_ID`, `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID`) and the `model_id` dynamic
+override accept either form:
+
+| Form                   | Example                                | Meaning                       |
+| ---------------------- | -------------------------------------- | ----------------------------- |
+| Bare model id          | `us.anthropic.claude-sonnet-5`         | Model on the default provider |
+| `provider_id:model_id` | `bedrock:us.anthropic.claude-sonnet-5` | Model on the named provider   |
+
+The text before the first `:` is a provider id only if a provider with that id exists, so Bedrock ids that
+contain a colon (`amazon.nova-pro-v1:0`) stay bare. Values are normalized to the bare id when they name the
+default provider. The only provider today is `bedrock` (the default); ids must still be in its catalog.
+
 ### Prompt Caching
 
 Bedrock [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html)

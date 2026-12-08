@@ -204,7 +204,7 @@ class TestPreprocessThroughGraph:
             received_messages.extend(lc_messages)
             return _ai_response("ok")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = capturing_invoke
 
@@ -222,7 +222,7 @@ class TestPreprocessThroughGraph:
     @pytest.mark.asyncio
     async def test_preprocessing_applied_flag_in_final_metadata(self, tight_config):
         """Graph metadata reflects whether preprocessing was triggered."""
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=_ai_response())
 

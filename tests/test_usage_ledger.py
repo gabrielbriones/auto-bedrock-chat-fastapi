@@ -122,7 +122,61 @@ def test_record_usage_metadata_ignores_missing_usage():
 
     assert ledger.record_usage_metadata(purpose="chat", model_id="m", usage_metadata=None) is None
     assert ledger.record_usage_metadata(purpose="chat", model_id="m", usage_metadata={}) is None
+    assert ledger.record_usage_metadata(purpose="chat", model_id="m", usage_metadata=None, normalized_usage={}) is None
     assert ledger.events == []
+
+
+def test_record_usage_metadata_accepts_normalized_usage_when_raw_metadata_is_absent():
+    ledger = UsageLedger("turn-1")
+
+    event = ledger.record_usage_metadata(
+        purpose="chat",
+        model_id="local:m1",
+        usage_metadata=None,
+        normalized_usage={"input_tokens": 42, "output_tokens": 17, "cache_read_tokens": 10, "cache_write_tokens": 5},
+    )
+
+    assert event is not None
+    assert (
+        event.input_tokens,
+        event.output_tokens,
+        event.cache_read_tokens,
+        event.cache_write_tokens,
+        event.cache_write_1h_tokens,
+    ) == (42, 17, 10, 5, 0)
+
+
+def test_record_usage_metadata_keeps_raw_cache_ttl_details_alongside_normalized_usage():
+    ledger = UsageLedger("turn-1")
+
+    event = ledger.record_usage_metadata(
+        purpose="chat",
+        model_id="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        usage_metadata={
+            "input_tokens": 500,
+            "output_tokens": 12,
+            "input_token_details": {
+                "cache_read": 300,
+                "ephemeral_5m_input_tokens": 50,
+                "ephemeral_1h_input_tokens": 70,
+            },
+        },
+        normalized_usage={
+            "input_tokens": 500,
+            "output_tokens": 12,
+            "cache_read_tokens": 300,
+            "cache_write_tokens": 120,
+        },
+    )
+
+    assert event is not None
+    assert (
+        event.input_tokens,
+        event.output_tokens,
+        event.cache_read_tokens,
+        event.cache_write_tokens,
+        event.cache_write_1h_tokens,
+    ) == (500, 12, 300, 120, 70)
 
 
 def test_ledger_generates_a_turn_id_when_none_given():

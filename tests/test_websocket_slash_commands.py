@@ -18,6 +18,7 @@ from autolangchat.graph.graph import build_chat_graph  # noqa: E402
 from autolangchat.graph.tools.manager import ToolManager  # noqa: E402
 from autolangchat.graph.tools.skill_tools import build_skill_tools  # noqa: E402
 from autolangchat.history import format_history_messages  # noqa: E402
+from autolangchat.providers import ModelCapabilities  # noqa: E402
 from autolangchat.skills.models import Skill, SkillCatalogEntry, SkillParameter  # noqa: E402
 from autolangchat.skills.service import SkillService  # noqa: E402
 from autolangchat.skills.slash import load_slash_command, parse_slash_command  # noqa: E402
@@ -131,7 +132,9 @@ class TestHandler:
 
     def test_model_without_tool_calling_is_refused(self, monkeypatch):
         handler = _make_handler(SkillService(lambda: _Store(_SKILL)))
-        monkeypatch.setattr(websocket_handler, "supports_tool_calling", lambda model_id: False)
+        monkeypatch.setattr(
+            websocket_handler, "capabilities_for", lambda model_id, settings=None: ModelCapabilities(tool_calling=False)
+        )
 
         frames = _send(handler, "/triage job_id=1")
 
@@ -351,7 +354,7 @@ async def _run_graph(model_replies, user_message, **configurable):
         command = parse_slash_command(user_message)
         configurable["direct_messages"] = (await load_slash_command(service, command)).messages
         del configurable["direct"]
-    with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+    with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
         graph = build_chat_graph(chat_config, tool_manager=tool_manager)
         result = await graph.ainvoke(
             {"user_message": user_message},

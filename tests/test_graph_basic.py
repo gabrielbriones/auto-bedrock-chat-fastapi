@@ -126,7 +126,7 @@ class TestGraphRoundTrip:
         """Graph returns an assistant message after a single user turn."""
         ai_response = _make_ai_message("Hello, I can help with that.")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -148,7 +148,7 @@ class TestGraphRoundTrip:
         """Token counts from AIMessage.usage_metadata appear in graph metadata."""
         ai_response = _make_ai_message("hi", usage={"input_tokens": 42, "output_tokens": 7})
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -183,7 +183,7 @@ class TestGraphRoundTrip:
             for c in chunks:
                 yield c
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.astream = _fake_astream
             # ainvoke fallback shouldn't be called when astream yields chunks
@@ -225,7 +225,7 @@ class TestGraphRoundTrip:
             return inst
 
         with patch(
-            "autolangchat.graph.nodes.llm_call.ChatBedrockConverse",
+            "langchain_aws.ChatBedrockConverse",
             side_effect=side_effect,
         ):
             graph = build_chat_graph(fake_config)
@@ -269,7 +269,7 @@ class TestGraphRoundTrip:
             return inst
 
         with patch(
-            "autolangchat.graph.nodes.llm_call.ChatBedrockConverse",
+            "langchain_aws.ChatBedrockConverse",
             side_effect=side_effect,
         ):
             graph = build_chat_graph(fake_config)
@@ -315,7 +315,7 @@ class TestTokenUsageGraphIntegration:
         token_usage_store = MagicMock()
         token_usage_store.record_turn = AsyncMock()
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -354,7 +354,7 @@ class TestTokenUsageGraphIntegration:
         token_usage_store = MagicMock()
         token_usage_store.record_turn = AsyncMock()
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -391,7 +391,7 @@ class TestTokenUsageGraphIntegration:
         # Mutable holder mimicking AutoLangChatPlugin._token_usage_store.
         holder = {"store": live_store}
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -428,7 +428,7 @@ class TestTokenUsageGraphIntegration:
         live_store.record_turn = AsyncMock()
         holder = {"store": live_store}
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -457,7 +457,7 @@ class TestTokenUsageGraphIntegration:
         live_store = MagicMock()
         live_store.record_turn = AsyncMock()
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -491,7 +491,7 @@ class TestTokenUsageGraphIntegration:
         async def _async_provider():
             return live_store
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -522,7 +522,7 @@ class TestTokenUsageGraphIntegration:
             call_count["n"] += 1
             return live_store
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -548,7 +548,7 @@ class TestTokenUsageGraphIntegration:
         def _broken_provider():
             raise RuntimeError("provider misconfigured")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -575,7 +575,7 @@ class TestTokenUsageGraphIntegration:
             call_count["n"] += 1
             raise AssertionError("provider must not be called when token_usage_enabled is False")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -606,7 +606,7 @@ class TestTokenUsageGraphIntegration:
             def __call__(self):
                 return live_store
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 
@@ -627,7 +627,7 @@ class TestTokenUsageGraphIntegration:
 
         ai_response = _make_ai_message("hi")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=ai_response)
 

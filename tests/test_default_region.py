@@ -11,7 +11,9 @@ import pytest
 from pydantic import ValidationError
 
 from autolangchat.config import ChatConfig, load_config, resolve_model_region
-from autolangchat.graph.nodes.llm_call import _retry_model_id_with_inference_profile
+from autolangchat.providers.bedrock import (
+    retry_model_id_with_inference_profile as _retry_model_id_with_inference_profile,
+)
 
 BARE_SONNET = "anthropic.claude-sonnet-5"
 # A bare id with no inference-profile variant in langchain-aws's _PROFILES.

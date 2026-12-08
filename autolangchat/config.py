@@ -37,6 +37,7 @@ from .defaults import (
     SINGLE_MSG_TRUNCATION_TARGET_FRACTION,
 )
 from .exceptions import ConfigurationError
+from .providers.registry import normalize_model_key
 
 try:
     # Source of truth for supported Bedrock model IDs and their human-readable
@@ -1649,6 +1650,26 @@ class ChatConfig(BaseSettings):
             raise ValueError(f"Temperature must be between 0.0 and 1.0, got {v}")
         return v
 
+    @field_validator(
+        "model_id",
+        "fallback_model",
+        "summarization_model_id",
+        "conversation_title_model_id",
+        "available_models",
+        "kb_embedding_model",
+    )
+    @classmethod
+    def normalize_model_refs(cls, v):
+        """Accept ``provider_id:model_id`` and store the canonical key (bare id on the default provider).
+
+        Runs before the catalog checks below, which then see the bare id.
+        """
+        if v is None:
+            return v
+        if isinstance(v, list):
+            return [normalize_model_key(item) for item in v]
+        return normalize_model_key(v)
+
     @field_validator("model_id")
     @classmethod
     def validate_model_id_is_supported(cls, v):
@@ -2116,6 +2137,13 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         if not self.enable_dynamic_overrides:
             rejection_reasons.append("Dynamic parameter overrides are disabled (enable_dynamic_overrides=False)")
             return valid_overrides, rejection_reasons
+
+        proposed_model_id = overrides.get("model_id")
+        if isinstance(proposed_model_id, str) and proposed_model_id.strip():
+            try:
+                overrides = {**overrides, "model_id": normalize_model_key(proposed_model_id)}
+            except ValueError:
+                pass  # reported by the model_id check below
 
         allowlist = set(self.allowed_dynamic_overrides) if self.allowed_dynamic_overrides is not None else None
 

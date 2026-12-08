@@ -1,0 +1,162 @@
+"""Provider registry: resolves model references to provider adapters."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from ..exceptions import ConfigurationError
+from .base import PROVIDER_ID_PATTERN, ChatModelParams, ModelCapabilities, ModelProvider, ModelRef, ProviderConfig
+
+ProviderFactory = Callable[[ProviderConfig, Any], ModelProvider]
+"""Builds an adapter from its declaration and the app settings (a ``ChatConfig``, or ``None``)."""
+
+ModelLike = str | ModelRef
+
+BEDROCK_PROVIDER_ID = "bedrock"
+
+_PROVIDER_TYPES: dict[str, ProviderFactory] = {}
+
+
+def register_provider_type(type_name: str, factory: ProviderFactory) -> None:
+    """Make ``type_name`` usable as a :attr:`ProviderConfig.type`."""
+    _PROVIDER_TYPES[type_name] = factory
+
+
+def _bedrock_factory(config: ProviderConfig, settings: Any) -> ModelProvider:
+    # Deferred: the Bedrock adapter imports config, which imports this package.
+    from .bedrock import BedrockProvider
+
+    return BedrockProvider(config, settings)
+
+
+register_provider_type("bedrock", _bedrock_factory)
+
+
+def default_provider_configs() -> list[ProviderConfig]:
+    """The provider list until XMGPLAT-12423 makes it configurable: one Bedrock entry."""
+    return [
+        ProviderConfig(
+            id=BEDROCK_PROVIDER_ID,
+            type="bedrock",
+            label="Amazon Bedrock",
+            credential_ref="ambient",
+            default=True,
+        )
+    ]
+
+
+def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
+    defaults = [config.id for config in configs if config.default]
+    if len(defaults) > 1:
+        raise ConfigurationError(f"Only one provider may be the default; got {defaults}")
+    return defaults[0] if defaults else configs[0].id
+
+
+def normalize_model_key(value: ModelLike, configs: Sequence[ProviderConfig] | None = None) -> str:
+    """Canonical key for ``value`` (see :meth:`ModelRef.key`); needs no settings or adapters."""
+    configs = configs or default_provider_configs()
+    default_id = _default_provider_id(configs)
+    ref = ModelRef.parse(value, default_provider_id=default_id, provider_ids={config.id for config in configs})
+    return ref.key(default_id)
+
+
+class ProviderRegistry:
+    """Adapters by provider id, plus the default provider for bare model ids."""
+
+    def __init__(self, providers: Sequence[ModelProvider], default_id: str | None = None):
+        if not providers:
+            raise ConfigurationError("At least one LLM provider is required")
+        self._providers: dict[str, ModelProvider] = {}
+        for provider in providers:
+            if not PROVIDER_ID_PATTERN.fullmatch(provider.id or ""):
+                raise ConfigurationError(f"Invalid provider id {provider.id!r}; expected [a-z0-9][a-z0-9_-]*")
+            if provider.id in self._providers:
+                raise ConfigurationError(f"Duplicate provider id '{provider.id}'")
+            self._providers[provider.id] = provider
+        self._default_id = default_id or providers[0].id
+        if self._default_id not in self._providers:
+            raise ConfigurationError(f"Default provider '{self._default_id}' is not registered")
+
+    @classmethod
+    def from_configs(cls, configs: Sequence[ProviderConfig], settings: Any = None) -> "ProviderRegistry":
+        """Build adapters with the factory registered for each entry's ``type``."""
+        if not configs:
+            raise ConfigurationError("At least one LLM provider is required")
+        default_id = _default_provider_id(configs)
+        providers = []
+        for config in configs:
+            factory = _PROVIDER_TYPES.get(config.type)
+            if factory is None:
+                raise ConfigurationError(
+                    f"Provider '{config.id}' has unknown type '{config.type}' (known: {sorted(_PROVIDER_TYPES)})"
+                )
+            providers.append(factory(config, settings))
+        return cls(providers, default_id)
+
+    @property
+    def default_id(self) -> str:
+        return self._default_id
+
+    @property
+    def default(self) -> ModelProvider:
+        return self._providers[self._default_id]
+
+    @property
+    def ids(self) -> list[str]:
+        return list(self._providers)
+
+    def get(self, provider_id: str) -> ModelProvider:
+        try:
+            return self._providers[provider_id]
+        except KeyError:
+            raise ConfigurationError(f"Unknown provider '{provider_id}'") from None
+
+    def describe(self) -> list[dict[str, str]]:
+        """``id`` and ``label`` of every provider: the only provider details callers outside adapters see."""
+        return [{"id": provider.id, "label": provider.label} for provider in self._providers.values()]
+
+    def resolve(self, model: ModelLike) -> ModelRef:
+        """``model`` as a :class:`ModelRef`; bare ids belong to the default provider."""
+        return ModelRef.parse(model, default_provider_id=self._default_id, provider_ids=self._providers)
+
+    def key(self, model: ModelLike) -> str:
+        """Canonical string key of ``model`` (see :meth:`ModelRef.key`)."""
+        return self.resolve(model).key(self._default_id)
+
+    def provider_for(self, model: ModelLike) -> tuple[ModelProvider, ModelRef]:
+        ref = self.resolve(model)
+        return self.get(ref.provider_id), ref
+
+    def capabilities(self, model: ModelLike) -> ModelCapabilities:
+        provider, ref = self.provider_for(model)
+        return provider.capabilities(ref)
+
+    def build_chat_model(self, model: ModelLike, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
+        provider, ref = self.provider_for(model)
+        return provider.build_chat_model(ref, params, tools)
+
+    def build_embeddings(self, model: ModelLike) -> Any:
+        provider, ref = self.provider_for(model)
+        return provider.build_embeddings(ref)
+
+    async def health(self, model: ModelLike) -> None:
+        provider, ref = self.provider_for(model)
+        await provider.health(ref)
+
+
+def get_provider_registry(settings: Any = None) -> ProviderRegistry:
+    """The registry for ``settings`` (a ``ChatConfig``, or ``None`` for capability lookups only).
+
+    Built from :func:`default_provider_configs` until XMGPLAT-12423 loads the
+    provider list from configuration. Construction is cheap, so callers build
+    it from the config they hold (which may carry per-turn overrides).
+    """
+    return ProviderRegistry.from_configs(default_provider_configs(), settings)
+
+
+def capabilities_for(model: ModelLike | None, settings: Any = None) -> ModelCapabilities:
+    """Capabilities of ``model`` from its provider; unknown-model defaults when ``model`` is empty."""
+    if not model:
+        return ModelCapabilities()
+    return get_provider_registry(settings).capabilities(model)

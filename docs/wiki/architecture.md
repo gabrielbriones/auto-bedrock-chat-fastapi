@@ -59,6 +59,7 @@ Optional RAG Components:
 | `session_manager.py`      | In-memory session lifecycle management                                      |
 | `artifacts.py`            | Scoped in-memory session artifacts with TTL, quotas and statistics          |
 | `message_preprocessor.py` | Two-stage token budget management (truncation + summarization)              |
+| `providers/`              | LLM providers: `ModelRef`, `ModelProvider` protocol, registry, adapters     |
 | `rag/`                    | Web and local file crawler, chunking, and embedding generation              |
 | `db/`                     | SQLite / Postgres stores for KB + feedback                                  |
 
@@ -71,7 +72,7 @@ Optional RAG Components:
 3. **User sends** a chat message → handler restores checkpointed history and appends the current user turn.
 4. **LangGraph** optionally performs RAG retrieval and enriches the system prompt.
 5. **preprocess node** ensures the message history fits within token budget.
-6. **llm node** calls `ChatBedrockConverse` with messages + tools.
+6. **llm node** asks the model's provider for a chat model (`ChatBedrockConverse` for Bedrock) and calls it with messages + tools.
 7. **If the model returns tool calls** → `ToolManager` executes HTTP requests to your API, results are appended, and the loop repeats (up to `max_tool_call_rounds`; individual-turn call count is unlimited by default but can be capped via `max_tool_calls`).
 8. **citation_boost / token_usage nodes** run once the turn's final answer is ready — optional, config-gated post-turn bookkeeping (KB credibility boost, per-turn token-usage recording) that runs for every graph caller, not just the WebSocket handler.
 9. **Final response** is streamed back to the client via WebSocket.
@@ -117,6 +118,52 @@ store is opened. Skills are independent of [Preset Prompts](preset-prompts), and
 loads them yet.
 
 See [Skills](skills) for the model, limits, configuration and API.
+
+---
+
+## Provider Layer
+
+Every LLM client is built by a provider adapter, never by the calling code. `autolangchat/providers/` holds:
+
+| Piece              | Role                                                                                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------- |
+| `ModelRef`         | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider |
+| `ModelProvider`    | Adapter protocol (below)                                                                                 |
+| `ProviderRegistry` | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)      |
+| `credentials.py`   | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)               |
+| `bedrock.py`       | `BedrockProvider`, the only adapter today                                                                |
+
+Callers go through the registry: the chat graph (`_build_llm`, including the summarizer), the conversation
+titler, the `/chat/health` probe, the feedback synthesizer, the KB embeddings client, model discovery and
+tool-calling/prompt-caching capability checks. `get_provider_registry(chat_config)` builds the registry from
+the config at hand; until the provider list becomes configurable it holds a single `bedrock` provider
+(`credential_ref: ambient`) derived from the current settings.
+
+### Adapter protocol
+
+| Method                                 | Contract                                                                                                          |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| `build_chat_model(ref, params, tools)` | LangChain chat model (`ainvoke`/`astream`). Drop parameters the model rejects; bind `tools` only if supported     |
+| `build_embeddings(ref)`                | Client exposing `generate_embedding` / `generate_embeddings_batch`                                                |
+| `list_models()`                        | Static catalog as `ModelProfile`s (minimal until the provider-neutral profile lands)                              |
+| `discover_models()`                    | Model ids invocable with the current credentials, or `None` when unknown (never raises)                           |
+| `capabilities(ref)`                    | `ModelCapabilities`: tool calling, temperature, max input/output tokens, prompt caching; defaults for unknown ids |
+| `health(ref)`                          | Minimal request; raise when the provider can't serve it                                                           |
+| `is_context_overflow(exc)`             | Whether `exc` means the context window was exceeded (drives emergency re-truncation and the fallback model)       |
+| `retry_ref_for_error(ref, exc)`        | Another model to retry once with, or `None` (Bedrock: cross-region inference-profile id)                          |
+| `normalize_usage(usage_metadata)`      | `input_tokens`/`output_tokens` plus optional `cache_read_tokens`/`cache_write_tokens`                             |
+
+`ChatModelParams` carries `max_tokens`, `temperature`, `top_p` and `read_timeout`; `None` omits a parameter.
+Adapters only report `prompt_caching=True` when they accept Converse `cachePoint` blocks, so other providers
+never receive them.
+
+### Adding a provider type
+
+1. Subclass `BaseModelProvider` (defaults for discovery, overflow detection, retry and usage) and implement
+   `build_chat_model`, `build_embeddings`, `list_models`, `capabilities` and `health`. Set `type`.
+2. Resolve secrets with `resolve_credential(config.credential_ref)`; never log or return them.
+3. Register the factory: `register_provider_type("<type>", lambda config, settings: MyProvider(config, settings))`.
+4. Add an entry with that `type` to the provider list. Graph, handler and synthesizer code need no changes.
 
 ---
 

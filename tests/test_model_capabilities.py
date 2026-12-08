@@ -268,7 +268,7 @@ class TestBuildBedrockKwargs:
 
 class TestBuildLLMUsesCapabilities:
     def _build(self, model_id, config):
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls:
+        with patch("langchain_aws.ChatBedrockConverse") as mock_cls:
             mock_cls.return_value = MagicMock()
             from autolangchat.graph.nodes.llm_call import _build_llm
 
@@ -279,7 +279,7 @@ class TestBuildLLMUsesCapabilities:
         import logging
 
         config = _config(aws_access_key_id="example-access-id", aws_secret_access_key="example-secret")
-        with caplog.at_level(logging.DEBUG, logger="autolangchat.graph.nodes.llm_call"):
+        with caplog.at_level(logging.DEBUG, logger="autolangchat.providers"):
             kwargs = self._build(SONNET_5, config)
 
         assert kwargs["aws_access_key_id"] == "example-access-id"
@@ -304,8 +304,8 @@ class TestBuildLLMUsesCapabilities:
         config = _config()
         config.langchain_tools = [MagicMock()]
         with (
-            patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls,
-            patch("autolangchat.graph.nodes.llm_call.supports_tool_calling", return_value=False),
+            patch("langchain_aws.ChatBedrockConverse") as mock_cls,
+            patch("autolangchat.providers.bedrock.supports_tool_calling", return_value=False),
         ):
             llm = MagicMock()
             mock_cls.return_value = llm
@@ -317,10 +317,16 @@ class TestBuildLLMUsesCapabilities:
     def test_tools_bound_when_model_supports_them(self):
         config = _config()
         config.langchain_tools = [MagicMock()]
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls:
+        with patch("langchain_aws.ChatBedrockConverse") as mock_cls:
             llm = MagicMock()
             mock_cls.return_value = llm
             from autolangchat.graph.nodes.llm_call import _build_llm
 
             _build_llm(SONNET_5, config)
         llm.bind_tools.assert_called_once()
+
+    def test_provider_prefixed_id_builds_the_bare_bedrock_model(self):
+        prefixed = self._build(f"bedrock:{LLAMA_3_3}", _config())
+        bare = self._build(LLAMA_3_3, _config())
+        assert prefixed.pop("config").read_timeout == bare.pop("config").read_timeout
+        assert prefixed == bare

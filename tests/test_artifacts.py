@@ -1166,7 +1166,7 @@ class TestArtifactMarkers:
             artifact_enabled=enabled,
             langchain_tools=[SimpleNamespace(name=n) for n in tools],
         )
-        with patch.object(artifact_tools, "supports_tool_calling", return_value=supports):
+        with patch.object(artifact_tools, "capabilities_for", return_value=SimpleNamespace(tool_calling=supports)):
             assert artifact_tools.artifact_tools_bound(config, "model") is expected
 
 

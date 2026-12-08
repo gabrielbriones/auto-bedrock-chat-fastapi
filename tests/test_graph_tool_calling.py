@@ -373,7 +373,7 @@ class TestGraphToolLoop:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(fake_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "list running jobs"},
@@ -424,7 +424,7 @@ class TestGraphToolLoop:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(fake_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "what is job 5?"},
@@ -466,7 +466,7 @@ class TestGraphToolLoop:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(fake_config, tool_manager=tm)
             await graph.ainvoke(
                 {"messages": [{"role": "user", "content": "q"}], "metadata": {}},
@@ -525,7 +525,7 @@ class TestArtifactPagingEndToEnd:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(chat_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "summarise the artifact"},
@@ -568,7 +568,7 @@ class TestArtifactPagingEndToEnd:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(chat_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "read it"}, config={"configurable": {"thread_id": "thread-no-scope"}}
@@ -809,7 +809,7 @@ class TestSpillEndToEnd:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(chat_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "how many rows?"},
@@ -915,7 +915,7 @@ class TestFileDownloadEndToEnd:
             return inst
 
         with caplog.at_level("DEBUG", logger="autolangchat"):
-            with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+            with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
                 graph = build_chat_graph(chat_config, tool_manager=tm)
                 result = await graph.ainvoke(
                     {"user_message": "analyze sim.stats"},
@@ -1038,7 +1038,7 @@ class TestLoadSkillEndToEnd:
             inst.astream = _make_empty_astream()
             return inst
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse", side_effect=llm_factory):
+        with patch("langchain_aws.ChatBedrockConverse", side_effect=llm_factory):
             graph = build_chat_graph(chat_config, tool_manager=tm)
             result = await graph.ainvoke(
                 {"user_message": "why did job j-1 fail?"}, config={"configurable": {"thread_id": "thread-skill"}}
