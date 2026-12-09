@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..exceptions import ConfigurationError
-from .base import PROVIDER_ID_PATTERN, ChatModelParams, ModelCapabilities, ModelProvider, ModelRef, ProviderConfig
+from .base import (
+    PROVIDER_ID_PATTERN,
+    BaseModelProvider,
+    ChatModelParams,
+    ModelCapabilities,
+    ModelProfile,
+    ModelProvider,
+    ModelRef,
+    ProviderConfig,
+)
+from .loader import get_configured_providers
+
+logger = logging.getLogger(__name__)
 
 ProviderFactory = Callable[[ProviderConfig, Any], ModelProvider]
 """Builds an adapter from its declaration and the app settings (a ``ChatConfig``, or ``None``)."""
@@ -33,8 +46,11 @@ def _bedrock_factory(config: ProviderConfig, settings: Any) -> ModelProvider:
 register_provider_type("bedrock", _bedrock_factory)
 
 
-def default_provider_configs() -> list[ProviderConfig]:
-    """The provider list until XMGPLAT-12423 makes it configurable: one Bedrock entry."""
+def _legacy_bedrock_configs() -> list[ProviderConfig]:
+    """Bedrock entry used for lookups (capabilities, defaults) while no provider list is configured.
+
+    It is never a usable provider: ``validate_config()`` fails startup without a configured list.
+    """
     return [
         ProviderConfig(
             id=BEDROCK_PROVIDER_ID,
@@ -46,6 +62,33 @@ def default_provider_configs() -> list[ProviderConfig]:
     ]
 
 
+def active_provider_configs() -> list[ProviderConfig]:
+    """The configured provider list (``AUTOCHAT_PROVIDERS_FILE`` / ``AUTOCHAT_PROVIDERS``), loaded once."""
+    return get_configured_providers() or _legacy_bedrock_configs()
+
+
+def default_provider_config() -> ProviderConfig:
+    """The default entry of the active provider list: the ``default: true`` entry, else the first."""
+    configs = active_provider_configs()
+    default_id = _default_provider_id(configs)
+    return next(config for config in configs if config.id == default_id)
+
+
+_warned_unavailable: set[str] = set()
+
+
+def _warn_unavailable(config: ProviderConfig) -> None:
+    """Log once per provider id: the registry is rebuilt often, the problem is not new each time."""
+    if config.id not in _warned_unavailable:
+        _warned_unavailable.add(config.id)
+        logger.warning(
+            "LLM provider '%s' (type '%s') is unavailable: no adapter for that type is installed yet. "
+            "The other providers keep working.",
+            config.id,
+            config.type,
+        )
+
+
 def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
     defaults = [config.id for config in configs if config.default]
     if len(defaults) > 1:
@@ -55,10 +98,42 @@ def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
 
 def normalize_model_key(value: ModelLike, configs: Sequence[ProviderConfig] | None = None) -> str:
     """Canonical key for ``value`` (see :meth:`ModelRef.key`); needs no settings or adapters."""
-    configs = configs or default_provider_configs()
+    configs = configs or active_provider_configs()
     default_id = _default_provider_id(configs)
     ref = ModelRef.parse(value, default_provider_id=default_id, provider_ids={config.id for config in configs})
     return ref.key(default_id)
+
+
+class UnavailableProvider(BaseModelProvider):
+    """Placeholder for an entry whose provider type has no adapter: unusable, but it does not break the others."""
+
+    available = False
+
+    def __init__(self, config: ProviderConfig, available_types: Sequence[str]):
+        super().__init__(config)
+        self.type = config.type
+        self._available_types = list(available_types)
+
+    def _unavailable(self) -> ConfigurationError:
+        return ConfigurationError(
+            f"Provider '{self.id}' (type '{self.type}') is unavailable: no adapter for that type is installed yet "
+            f"(available types: {self._available_types}). Use a model of another provider."
+        )
+
+    def build_chat_model(self, ref: ModelRef, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
+        raise self._unavailable()
+
+    def build_embeddings(self, ref: ModelRef) -> Any:
+        raise self._unavailable()
+
+    def list_models(self) -> list[ModelProfile]:
+        return []
+
+    def capabilities(self, ref: ModelRef) -> ModelCapabilities:
+        return ModelCapabilities()
+
+    async def health(self, ref: ModelRef) -> None:
+        raise self._unavailable()
 
 
 class ProviderRegistry:
@@ -80,7 +155,12 @@ class ProviderRegistry:
 
     @classmethod
     def from_configs(cls, configs: Sequence[ProviderConfig], settings: Any = None) -> "ProviderRegistry":
-        """Build adapters with the factory registered for each entry's ``type``."""
+        """Build adapters with the factory registered for each entry's ``type``.
+
+        An entry whose type has no adapter yet (e.g. ``openai`` before its adapter ships) does not break the
+        others: it is registered as unavailable, with a warning, and fails clearly only when it is used. The
+        default provider must be usable, because bare model ids belong to it.
+        """
         if not configs:
             raise ConfigurationError("At least one LLM provider is required")
         default_id = _default_provider_id(configs)
@@ -88,9 +168,14 @@ class ProviderRegistry:
         for config in configs:
             factory = _PROVIDER_TYPES.get(config.type)
             if factory is None:
-                raise ConfigurationError(
-                    f"Provider '{config.id}' has unknown type '{config.type}' (known: {sorted(_PROVIDER_TYPES)})"
-                )
+                if config.id == default_id:
+                    raise ConfigurationError(
+                        f"The default provider '{config.id}' has type '{config.type}', which has no adapter yet "
+                        f"(available: {sorted(_PROVIDER_TYPES)}). Make a provider of an available type the default."
+                    )
+                _warn_unavailable(config)
+                providers.append(UnavailableProvider(config, sorted(_PROVIDER_TYPES)))
+                continue
             providers.append(factory(config, settings))
         return cls(providers, default_id)
 
@@ -140,6 +225,17 @@ class ProviderRegistry:
         provider, ref = self.provider_for(model)
         return provider.build_embeddings(ref)
 
+    def require_embeddings(self, model: ModelLike) -> ModelRef:
+        """``model`` as a :class:`ModelRef`, or a :class:`ConfigurationError` when its provider can't serve embeddings."""
+        provider, ref = self.provider_for(model)
+        if not provider.supports_embeddings:
+            raise ConfigurationError(
+                f"KB_EMBEDDING_MODEL '{model}' resolves to provider '{provider.id}' (type '{provider.type}'), "
+                "which has no embeddings support. Embeddings are Bedrock-only for now: set KB_EMBEDDING_MODEL to "
+                "'<bedrock provider id>:<model id>' (a bare id belongs to the default provider)."
+            )
+        return ref
+
     async def health(self, model: ModelLike) -> None:
         provider, ref = self.provider_for(model)
         await provider.health(ref)
@@ -148,11 +244,11 @@ class ProviderRegistry:
 def get_provider_registry(settings: Any = None) -> ProviderRegistry:
     """The registry for ``settings`` (a ``ChatConfig``, or ``None`` for capability lookups only).
 
-    Built from :func:`default_provider_configs` until XMGPLAT-12423 loads the
-    provider list from configuration. Construction is cheap, so callers build
-    it from the config they hold (which may carry per-turn overrides).
+    Built from the configured provider list (see :mod:`autolangchat.providers.loader`).
+    Construction is cheap, so callers build it from the config they hold (which
+    may carry per-turn overrides); the list itself is loaded once.
     """
-    return ProviderRegistry.from_configs(default_provider_configs(), settings)
+    return ProviderRegistry.from_configs(active_provider_configs(), settings)
 
 
 def capabilities_for(model: ModelLike | None, settings: Any = None) -> ModelCapabilities:

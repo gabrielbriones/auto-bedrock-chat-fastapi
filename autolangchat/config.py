@@ -2,6 +2,7 @@
 
 import logging
 import os
+from contextvars import ContextVar
 from typing import Annotated, Any, Callable, Dict, List, Literal, Optional
 
 from pydantic import Field, PrivateAttr, field_validator, model_validator
@@ -37,7 +38,15 @@ from .defaults import (
     SINGLE_MSG_TRUNCATION_TARGET_FRACTION,
 )
 from .exceptions import ConfigurationError
-from .providers.registry import normalize_model_key
+from .providers.base import ModelRef
+from .providers.loader import require_configured_providers, validate_provider_credentials
+from .providers.registry import (
+    active_provider_configs,
+    capabilities_for,
+    default_provider_config,
+    get_provider_registry,
+    normalize_model_key,
+)
 
 try:
     # Source of truth for supported Bedrock model IDs and their human-readable
@@ -84,6 +93,10 @@ MODEL_ID_REGION_PREFIXES = frozenset({"us", "eu", "au", "jp", "global"})
 # host doesn't set ``AUTOCHAT_DEFAULT_REGION`` -- see
 # ``ChatConfig.default_region`` and :func:`resolve_model_region`.
 DEFAULT_MODEL_REGION = "global"
+
+# Model used while the default provider entry names none (the implicit Bedrock
+# entry that exists until a provider list is required).
+DEFAULT_MODEL_ID = f"{DEFAULT_MODEL_REGION}.anthropic.claude-sonnet-5"
 
 # Human-readable labels for the model-family segment of a Bedrock model id
 # (the model vendor, e.g. "anthropic"), used as the first level of the grouped
@@ -180,6 +193,41 @@ def _build_default_available_models() -> List[str]:
 # `AUTOCHAT_AVAILABLE_MODELS` isn't set (see `ChatConfig.get_available_models()`).
 DEFAULT_AVAILABLE_MODELS = _build_default_available_models()
 
+# ChatConfig fields derived from the default provider entry rather than read from settings.
+_DERIVED_FIELDS = frozenset({"model_id", "fallback_model", "available_models", "default_region"})
+
+# Overrides of the derived fields while ``load_config()`` validates (BaseSettings
+# drops pydantic's validation context, so a context variable carries them).
+_derived_overrides: ContextVar[Optional[Dict[str, Any]]] = ContextVar("derived_overrides", default=None)
+
+# Removed global setting -> (variable, provider-entry field that replaces it).
+_REMOVED_MODEL_SETTINGS = {
+    "removed_model_id": ("AUTOCHAT_MODEL_ID", "default_model"),
+    "removed_fallback_model": ("AUTOCHAT_FALLBACK_MODEL", "fallback_model"),
+    "removed_available_models": ("AUTOCHAT_AVAILABLE_MODELS", "available_models"),
+    "removed_default_region": ("AUTOCHAT_DEFAULT_REGION", "default_region"),
+}
+
+
+def _model_is_cataloged(model_key: str) -> bool:
+    """Whether ``model_key`` is a known model of its provider.
+
+    Only Bedrock has a catalog today (the langchain-aws ``_PROFILES``); models
+    of other provider types are accepted until their catalogs land (XMGPLAT-12420).
+    A malformed reference (e.g. ``bedrock:`` with no model id) is not cataloged.
+    """
+    configs = active_provider_configs()
+    try:
+        ref = ModelRef.parse(
+            model_key,
+            default_provider_id=default_provider_config().id,
+            provider_ids={config.id for config in configs},
+        )
+    except ValueError:
+        return False
+    provider = next(config for config in configs if config.id == ref.provider_id)
+    return provider.type != "bedrock" or not _PROFILES or ref.model_id in _PROFILES
+
 
 def _get_env_file() -> str:
     """Determine which .env file to use based on environment"""
@@ -203,25 +251,33 @@ def _get_env_file() -> str:
 class ChatConfig(BaseSettings):
     """Configuration for AutoLangChat"""
 
-    # Model Configuration
+    # Model Configuration. model_id, fallback_model, available_models and
+    # default_region are not settings: they are derived from the default
+    # provider entry (see ``derive_from_default_provider``) and can only be
+    # overridden at runtime (``model_copy(update=...)``) or through
+    # ``load_config()``.
     model_id: str = Field(
-        default=f"{DEFAULT_MODEL_REGION}.anthropic.claude-sonnet-5",
-        alias="AUTOCHAT_MODEL_ID",
+        default=DEFAULT_MODEL_ID,
         description=(
-            "Model identifier. A bare id (no region prefix) is resolved to its "
-            "default_region inference profile when one exists."
+            "Model identifier, derived from the default provider's default_model. A bare id "
+            "(no region prefix) is resolved to its default_region inference profile when one exists."
         ),
     )
 
     default_region: str = Field(
         default=DEFAULT_MODEL_REGION,
-        alias="AUTOCHAT_DEFAULT_REGION",
         description=(
             "Bedrock cross-region inference-profile prefix (us, eu, au, jp, global) "
             'applied to bare model ids -- the settings sidebar\'s "Default" region -- '
-            "so they don't fail with Bedrock's on-demand throughput error."
+            "so they don't fail with Bedrock's on-demand throughput error. Derived from the "
+            "default provider's default_region."
         ),
     )
+
+    removed_model_id: Optional[str] = Field(default=None, alias="AUTOCHAT_MODEL_ID", exclude=True)
+    removed_fallback_model: Optional[str] = Field(default=None, alias="AUTOCHAT_FALLBACK_MODEL", exclude=True)
+    removed_available_models: Optional[str] = Field(default=None, alias="AUTOCHAT_AVAILABLE_MODELS", exclude=True)
+    removed_default_region: Optional[str] = Field(default=None, alias="AUTOCHAT_DEFAULT_REGION", exclude=True)
 
     temperature: float = Field(
         default=0.7,
@@ -280,12 +336,11 @@ class ChatConfig(BaseSettings):
 
     available_models: Optional[List[str]] = Field(
         default=None,
-        alias="AUTOCHAT_AVAILABLE_MODELS",
         description=(
-            "Comma-separated list of model IDs offered in the settings sidebar's "
-            "model_id dropdown (dynamic parameter overrides). When unset, falls back "
-            "to the full tool-calling-capable langchain-aws catalog -- see "
-            "DEFAULT_AVAILABLE_MODELS in config.py and ChatConfig.get_available_models()."
+            "Model IDs offered in the settings sidebar's model_id dropdown, derived from the "
+            "default provider's available_models. When empty, falls back to the full "
+            "tool-calling-capable langchain-aws catalog -- see DEFAULT_AVAILABLE_MODELS in "
+            "config.py and ChatConfig.get_available_models()."
         ),
     )
 
@@ -303,16 +358,6 @@ class ChatConfig(BaseSettings):
             "model list is in effect (the available_models override, or the full "
             "DEFAULT_AVAILABLE_MODELS catalog). When unset, models from all families are "
             "offered."
-        ),
-    )
-
-    removed_providers: Optional[str] = Field(
-        default=None,
-        alias="AUTOCHAT_PROVIDERS",
-        exclude=True,
-        description=(
-            "Removed: AUTOCHAT_PROVIDERS was renamed to AUTOCHAT_MODEL_FAMILY. Setting it "
-            "fails startup (see validate_providers_removed()) instead of being silently ignored."
         ),
     )
 
@@ -556,19 +601,6 @@ class ChatConfig(BaseSettings):
         alias="AUTOCHAT_SESSION_TIMEOUT",
         gt=0,
         description="Session timeout in seconds",
-    )
-
-    # AWS Configuration
-    aws_region: str = Field(
-        default="us-east-1",
-        alias="AWS_REGION",
-        description="AWS region for Bedrock service",
-    )
-
-    aws_access_key_id: Optional[str] = Field(default=None, alias="AWS_ACCESS_KEY_ID", description="AWS access key ID")
-
-    aws_secret_access_key: Optional[str] = Field(
-        default=None, alias="AWS_SECRET_ACCESS_KEY", description="AWS secret access key"
     )
 
     # Endpoint Configuration
@@ -885,8 +917,7 @@ class ChatConfig(BaseSettings):
 
     fallback_model: Optional[str] = Field(
         default=None,
-        alias="AUTOCHAT_FALLBACK_MODEL",
-        description="Fallback model if primary model fails",
+        description="Fallback model if primary model fails. Derived from the default provider's fallback_model.",
     )
 
     # Knowledge Base / RAG Configuration (Hybrid Approach)
@@ -1673,16 +1704,17 @@ class ChatConfig(BaseSettings):
     @field_validator("model_id")
     @classmethod
     def validate_model_id_is_supported(cls, v):
-        """Restrict model_id to known langchain-aws model profiles.
+        """Restrict model_id to the catalog of its provider.
 
+        For Bedrock that is the known langchain-aws model profiles:
         _PROFILES (langchain_aws.data._profiles) is also the source of the
         human-readable "name" used to label the model_id dropdown in the
         settings sidebar -- only profiled model IDs are supported so a
         display name is always available. Skipped (not enforced) if
         _PROFILES failed to import, since we then have nothing to validate
-        against.
+        against. Other provider types have no catalog yet.
         """
-        if _PROFILES and v not in _PROFILES:
+        if not _model_is_cataloged(v):
             raise ValueError(
                 f"model_id '{v}' is not a recognized Bedrock model profile "
                 "(see langchain_aws.data._profiles._PROFILES for the supported set)."
@@ -1692,8 +1724,8 @@ class ChatConfig(BaseSettings):
     @field_validator("fallback_model")
     @classmethod
     def validate_fallback_model_is_supported(cls, v):
-        """Same profile restriction as model_id, when configured."""
-        if v is not None and _PROFILES and v not in _PROFILES:
+        """Same catalog restriction as model_id, when configured."""
+        if v is not None and not _model_is_cataloged(v):
             raise ValueError(
                 f"fallback_model '{v}' is not a recognized Bedrock model profile "
                 "(see langchain_aws.data._profiles._PROFILES for the supported set)."
@@ -1703,16 +1735,48 @@ class ChatConfig(BaseSettings):
     @field_validator("available_models")
     @classmethod
     def validate_available_models_are_supported(cls, v):
-        """Same profile restriction as model_id, applied to every entry."""
-        if v is None or not _PROFILES:
+        """Same catalog restriction as model_id, applied to every entry."""
+        if v is None:
             return v
-        unknown = [m for m in v if m not in _PROFILES]
+        unknown = [m for m in v if not _model_is_cataloged(m)]
         if unknown:
             raise ValueError(
                 f"available_models contains unrecognized model id(s): {unknown} "
                 "(see langchain_aws.data._profiles._PROFILES for the supported set)."
             )
         return v
+
+    @field_validator("removed_model_id", "removed_fallback_model", "removed_available_models", "removed_default_region")
+    @classmethod
+    def validate_global_model_settings_removed(cls, v, info):
+        """Fail startup when a removed global model setting is set, instead of silently ignoring it."""
+        if v is not None:
+            variable, entry_field = _REMOVED_MODEL_SETTINGS[info.field_name]
+            raise ValueError(
+                f"{variable} has been removed; set {entry_field} on the provider entry instead "
+                "(AUTOCHAT_PROVIDERS / AUTOCHAT_PROVIDERS_FILE)"
+            )
+        return v
+
+    @model_validator(mode="before")
+    @classmethod
+    def derive_from_default_provider(cls, data):
+        """Fill model_id, fallback_model, available_models and default_region from the default provider entry.
+
+        They are never read from the environment or init kwargs; the only
+        overrides are those ``load_config()`` places in ``_derived_overrides``
+        and, after construction, ``model_copy(update=...)``.
+        """
+        if not isinstance(data, dict):
+            return data
+        entry = default_provider_config()
+        data = {k: v for k, v in data.items() if k not in _DERIVED_FIELDS}
+        data["model_id"] = entry.default_model or DEFAULT_MODEL_ID
+        data["fallback_model"] = entry.fallback_model
+        data["available_models"] = list(entry.available_models) or None
+        data["default_region"] = entry.default_region or DEFAULT_MODEL_REGION
+        data.update(_derived_overrides.get() or {})
+        return data
 
     @field_validator("model_family")
     @classmethod
@@ -1743,17 +1807,6 @@ class ChatConfig(BaseSettings):
                 f"(known model families: {sorted(known)})"
             )
         return normalized
-
-    @field_validator("removed_providers")
-    @classmethod
-    def validate_providers_removed(cls, v):
-        """Fail startup when the removed ``AUTOCHAT_PROVIDERS`` variable is set."""
-        if v is not None:
-            raise ValueError(
-                "AUTOCHAT_PROVIDERS has been removed; use AUTOCHAT_MODEL_FAMILY instead "
-                "(same comma-separated allowlist of model families, e.g. AUTOCHAT_MODEL_FAMILY=Anthropic,Meta)"
-            )
-        return v
 
     @field_validator("sso_provider")
     @classmethod
@@ -1898,20 +1951,6 @@ Guidelines:
 
 Please feel free to ask me anything, and I'll do my best to help you!"""
 
-    def get_aws_config(self) -> Dict[str, Any]:
-        """Get AWS configuration for boto3"""
-        config = {"region_name": self.aws_region}
-
-        if self.aws_access_key_id and self.aws_secret_access_key:
-            config.update(
-                {
-                    "aws_access_key_id": self.aws_access_key_id,
-                    "aws_secret_access_key": self.aws_secret_access_key,
-                }
-            )
-
-        return config
-
     def get_llm_params(self) -> Dict[str, Any]:
         """Get parameters for LLM API calls."""
         return {
@@ -1930,6 +1969,11 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         unfiltered behaviour.
         """
         self._invocable_model_ids = model_ids
+
+    def embeddings_available(self) -> bool:
+        """Whether the provider of ``kb_embedding_model`` can serve embeddings (the knowledge base needs them)."""
+        provider, _ref = get_provider_registry(self).provider_for(self.kb_embedding_model)
+        return bool(provider.supports_embeddings)
 
     def get_available_models(self) -> List[str]:
         """Model IDs to offer in the settings sidebar's model_id dropdown.
@@ -2050,11 +2094,17 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         model with a smaller context window gets a proportionally smaller
         absolute char budget, and a model with a larger one gets a larger
         budget -- entirely determined by the selected model, not a
-        hardcoded default (XMGPLAT-11175). ``model_id`` is guaranteed to be
-        a key in ``_PROFILES`` with a ``max_input_tokens`` entry (enforced
-        by ``validate_model_id_is_supported``).
+        hardcoded default (XMGPLAT-11175). ``model_id`` may be provider-qualified
+        (``provider_id:model_id``), so the limit comes from the model's own
+        provider (Bedrock: ``_PROFILES``), which is guaranteed to know the model
+        and its ``max_input_tokens`` for catalogued Bedrock ids (enforced by
+        ``validate_model_id_is_supported``).
         """
-        max_input_tokens = _PROFILES[self.model_id]["max_input_tokens"]
+        max_input_tokens = capabilities_for(self.model_id, self).max_input_tokens
+        if max_input_tokens is None:
+            raise ConfigurationError(
+                f"The context window of model '{self.model_id}' is unknown, so truncation thresholds can't be derived"
+            )
         return round(fraction * max_input_tokens)
 
     @property
@@ -2173,6 +2223,11 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
                 continue
 
             error = self._validate_override_value(key, value, effective_model_id=effective_model_id)
+            if not error and key == "enable_rag" and value is True and not self.embeddings_available():
+                error = (
+                    "enable_rag can't be turned on: the provider of KB_EMBEDDING_MODEL "
+                    f"'{self.kb_embedding_model}' has no embeddings support"
+                )
             if error:
                 rejection_reasons.append(error)
                 continue
@@ -2195,7 +2250,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         if key == "model_id":
             if not isinstance(value, str) or not value.strip():
                 return "model_id must be a non-empty string"
-            if _PROFILES and value not in _PROFILES:
+            if not _model_is_cataloged(value):
                 return f"model_id '{value}' is not a recognized Bedrock model profile"
         elif key == "temperature":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -2208,7 +2263,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             if value <= 0:
                 return "max_tokens must be greater than 0"
             if effective_model_id:
-                model_cap = _PROFILES.get(effective_model_id, {}).get("max_output_tokens")
+                model_cap = capabilities_for(effective_model_id).max_output_tokens
                 if model_cap is not None and value > model_cap:
                     return f"max_tokens ({value}) exceeds model '{effective_model_id}' max_output_tokens ({model_cap})"
         elif key == "top_p":
@@ -2257,6 +2312,11 @@ def load_config(
                 "The 'providers' override has been removed; use 'model_family' instead "
                 "(same allowlist of model families, e.g. model_family=['Anthropic', 'Meta'])"
             )
+        if kwargs.get("aws_region") is not None:
+            raise ConfigurationError(
+                "The 'aws_region' override has been removed; set 'region' on the Bedrock provider entry "
+                "(AUTOCHAT_PROVIDERS / AUTOCHAT_PROVIDERS_FILE)"
+            )
         overrides.update({k: v for k, v in kwargs.items() if v is not None})
 
         if overrides:
@@ -2289,18 +2349,18 @@ def load_config(
                 if not isinstance(val, int) or val < 1 or val > 10:
                     raise ConfigurationError("max_truncation_recursion must be between 1 and 10")
 
-            # Create base config from .env. default_region is seeded up front so
-            # bare model ids read from .env resolve against the caller's region
-            # rather than the library default.
-            base_kwargs = (
-                {"AUTOCHAT_DEFAULT_REGION": overrides["default_region"]} if "default_region" in overrides else {}
-            )
-            config = ChatConfig(**base_kwargs)
-
-            # Re-create with overrides to ensure validators run.
-            # model_copy accepts field names; model_validate re-runs validators.
-            if overrides:
+            # Build the base config from the environment / .env, then re-create it
+            # with the overrides so validators run. model_copy accepts field
+            # names; model_validate re-runs validators. The derived model fields
+            # are re-derived from the default provider on every validation, so
+            # their overrides travel in the validation context instead.
+            config = ChatConfig()
+            derived_overrides = {k: overrides.pop(k) for k in list(overrides) if k in _DERIVED_FIELDS}
+            token = _derived_overrides.set(derived_overrides)
+            try:
                 config = ChatConfig.model_validate(config.model_copy(update=overrides).model_dump(by_alias=True))
+            finally:
+                _derived_overrides.reset(token)
         else:
             # No overrides, use standard .env loading
             config = ChatConfig()
@@ -2353,21 +2413,12 @@ def load_preset_config_from_yaml(path: str) -> Dict[str, Any]:
 def validate_config(config: ChatConfig) -> None:
     """Validate configuration for common issues"""
 
-    # Check AWS credentials if not using IAM roles
-    if not config.aws_access_key_id and not config.aws_secret_access_key:
-        # Check if AWS CLI is configured or IAM role is available
-        import boto3
+    # No implicit provider: the list must be configured, and ambient Bedrock credentials must resolve
+    validate_provider_credentials(require_configured_providers())
 
-        try:
-            session = boto3.Session()
-            credentials = session.get_credentials()
-            if not credentials:
-                raise ConfigurationError(
-                    "AWS credentials not found. Please configure AWS CLI, "
-                    "set environment variables, or use IAM roles."
-                )
-        except Exception as e:
-            raise ConfigurationError(f"AWS configuration error: {str(e)}")
+    # The knowledge base embeds through a provider that supports embeddings
+    if config.enable_rag:
+        get_provider_registry(config).require_embeddings(config.kb_embedding_model)
 
     # Raise errors for critical misconfigurations
     if config.feedback_max_history_context < 0:

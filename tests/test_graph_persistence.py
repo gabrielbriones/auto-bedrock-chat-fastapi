@@ -36,7 +36,6 @@ from autolangchat.graph.graph import build_chat_graph
 class _FakeChatConfig:
     model_id = "us.anthropic.claude-sonnet-5"
     fallback_model = None
-    aws_region = "us-east-1"
     temperature = 0.7
     max_tokens = 1024
     top_p = 0.9

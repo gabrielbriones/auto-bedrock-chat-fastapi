@@ -13,7 +13,13 @@ Features:
 - Error handling and reconnection logic
 
 Usage:
-    python interactive.py --url ws://localhost:8000/ws/chat --auth bearer --token YOUR_TOKEN
+    python interactive.py --url ws://localhost:8000/chat/ws --auth bearer --token YOUR_TOKEN
+
+Choosing the model and provider (needs dynamic overrides enabled on the server):
+    python interactive.py --model us.anthropic.claude-sonnet-5          # model on the default provider
+    python interactive.py --provider openai --model gpt-4o              # model on the "openai" provider
+    python interactive.py --model openai:gpt-4o                         # same, written as provider_id:model_id
+    (inside the chat: "/model openai:gpt-4o" switches, "/model" goes back to the server default)
 """
 
 import asyncio
@@ -142,6 +148,11 @@ class WebSocketChatClient:
             print(f"✍️  {message.get('message', '')}", flush=True)
         elif msg_type == "connection_established":
             print(f"✅ {message.get('message', '')}")
+        elif msg_type == "config_updated":
+            for reason in message.get("rejected_overrides") or []:
+                print(f"⚠️  Override rejected: {reason}")
+            active = message.get("active_overrides") or {}
+            print(f"⚙️  Active overrides: {active or 'none (server defaults)'}")
         else:
             # Filter out auth_configured messages from generic output
             if msg_type != "auth_configured":
@@ -239,6 +250,26 @@ class WebSocketChatClient:
                 "message": message,
             }
         )
+
+    async def set_model(self, model: str) -> bool:
+        """Override the model (and so the provider) for the rest of this session.
+
+        ``model`` is a bare model id (a model on the server's default provider)
+        or ``provider_id:model_id``. The server must have dynamic overrides
+        enabled; it answers with a ``config_updated`` message listing what it
+        applied or rejected.
+        """
+        return await self.send_message(
+            {
+                "type": "config_update",
+                "config_overrides": {"model_id": model},
+                "override_mode": "session",
+            }
+        )
+
+    async def reset_overrides(self) -> bool:
+        """Clear every session override, going back to the server's default provider and model."""
+        return await self.send_message({"type": "config_reset"})
 
     async def get_history(self) -> bool:
         """Request conversation history
@@ -345,6 +376,7 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
     print("  - Type a message to chat")
     print("  - /history - Get conversation history")
     print("  - /clear - Clear conversation history")
+    print("  - /model [provider_id:]model_id - Switch model/provider (no argument: server default)")
     print("  - /ping - Test connection")
     print("  - /logout - Logout")
     print("  - /quit - Exit")
@@ -410,6 +442,13 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
                 elif user_input.lower() == "/clear":
                     if await client.clear_history():
                         print("✅ History cleared")
+                    print()  # Add newline after command
+                    show_next_prompt[0] = True
+                    show_prompt()
+
+                elif user_input.lower() == "/model" or user_input.lower().startswith("/model "):
+                    model = user_input[len("/model") :].strip()
+                    await (client.set_model(model) if model else client.reset_overrides())
                     print()  # Add newline after command
                     show_next_prompt[0] = True
                     show_prompt()
@@ -540,6 +579,16 @@ async def main():
         help="OAuth2 scope",
     )
 
+    # Model / provider override
+    parser.add_argument(
+        "--model",
+        help="Model for this session: a bare model id (default provider) or provider_id:model_id",
+    )
+    parser.add_argument(
+        "--provider",
+        help="Provider id to run --model on (same as --model provider_id:model_id); needs --model",
+    )
+
     # Mode settings
     parser.add_argument(
         "--demo",
@@ -548,6 +597,10 @@ async def main():
     )
 
     args = parser.parse_args()
+
+    if args.provider and not args.model:
+        parser.error("--provider needs --model (the model to run on that provider)")
+    model_override = f"{args.provider}:{args.model}" if args.provider else args.model
 
     # Build authentication kwargs
     auth_kwargs = {}
@@ -608,6 +661,10 @@ async def main():
 
         # Wait a bit for connection to be established
         await asyncio.sleep(0.5)
+
+        if model_override:
+            await client.set_model(model_override)
+            await asyncio.sleep(0.5)  # let the server's config_updated (applied/rejected) print before the prompt
 
         # Run demo or interactive mode
         if args.demo:

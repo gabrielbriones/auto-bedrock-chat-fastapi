@@ -140,10 +140,9 @@ docker build -t auto-bedrock-chat-fastapi .
 docker-compose up
 
 # Environment variables for production
-docker run -e AWS_REGION=us-east-1 \
+docker run -e AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","region":"us-east-1","default_model":"us.anthropic.claude-sonnet-5"}]' \
            -e AWS_ACCESS_KEY_ID=... \
            -e AWS_SECRET_ACCESS_KEY=... \
-           -e AUTOCHAT_MODEL_ID=us.anthropic.claude-sonnet-5 \
            -p 8000:8000 \
            auto-bedrock-chat-fastapi
 ```

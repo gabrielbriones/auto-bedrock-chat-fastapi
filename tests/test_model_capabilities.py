@@ -217,29 +217,17 @@ class TestBuildBedrockKwargs:
         kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(), max_tokens=None)
         assert "max_tokens" not in kwargs
 
-    def test_region_comes_from_config_and_can_be_overridden(self):
-        config = _config(aws_region="eu-central-1")
-        assert build_bedrock_kwargs(LLAMA_3_3, config)["region_name"] == "eu-central-1"
-        assert build_bedrock_kwargs(LLAMA_3_3, config, region_name="us-east-1")["region_name"] == "us-east-1"
+    def test_region_comes_from_the_provider_entry(self):
+        assert build_bedrock_kwargs(LLAMA_3_3, _config(), region_name="eu-central-1")["region_name"] == "eu-central-1"
 
     def test_works_without_a_config(self):
         kwargs = build_bedrock_kwargs(LLAMA_3_3)
         assert kwargs == {"model": LLAMA_3_3, "region_name": "us-east-1"}
 
-    def test_explicit_credentials_included_when_both_set(self):
-        config = _config(aws_access_key_id="AKIA", aws_secret_access_key="secret")
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, config)
-        assert kwargs["aws_access_key_id"] == "AKIA"
-        assert kwargs["aws_secret_access_key"] == "secret"
-
-    def test_partial_credentials_are_ignored(self):
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(aws_access_key_id="AKIA"))
+    def test_credentials_are_never_included(self):
+        kwargs = build_bedrock_kwargs(LLAMA_3_3, _config())
         assert "aws_access_key_id" not in kwargs
-
-    def test_credentials_can_be_suppressed(self):
-        config = _config(aws_access_key_id="AKIA", aws_secret_access_key="secret")
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, config, include_credentials=False)
-        assert "aws_access_key_id" not in kwargs
+        assert "aws_secret_access_key" not in kwargs
 
     def test_read_timeout_is_floored_at_the_default(self):
         kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(), read_timeout=30)
@@ -275,17 +263,15 @@ class TestBuildLLMUsesCapabilities:
             _build_llm(model_id, config)
         return mock_cls.call_args.kwargs
 
-    def test_debug_log_does_not_include_explicit_aws_credentials(self, caplog):
+    def test_debug_log_names_the_model_and_region_only(self, caplog):
         import logging
 
-        config = _config(aws_access_key_id="example-access-id", aws_secret_access_key="example-secret")
         with caplog.at_level(logging.DEBUG, logger="autolangchat.providers"):
-            kwargs = self._build(SONNET_5, config)
+            kwargs = self._build(SONNET_5, _config())
 
-        assert kwargs["aws_access_key_id"] == "example-access-id"
-        assert kwargs["aws_secret_access_key"] == "example-secret"
-        assert "example-access-id" not in caplog.text
-        assert "example-secret" not in caplog.text
+        assert "aws_access_key_id" not in kwargs
+        assert "aws_secret_access_key" not in kwargs
+        assert "region=us-east-1" in caplog.text
 
     def test_temperature_dropped_for_models_that_reject_it(self):
         kwargs = self._build(SONNET_5, _config(temperature=0.7))

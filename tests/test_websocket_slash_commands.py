@@ -310,9 +310,14 @@ class TestCatalogOverTheSocket:
 
 
 def _chat_config():
-    from autolangchat.config import ChatConfig
+    import os
+    from unittest.mock import patch
 
-    return ChatConfig(AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5", excluded_paths=[])
+    from autolangchat.config import ChatConfig
+    from tests.provider_settings import provider_env
+
+    with patch.dict(os.environ, provider_env("us.anthropic.claude-sonnet-5")):
+        return ChatConfig(excluded_paths=[])
 
 
 def _text(content: Any) -> str:

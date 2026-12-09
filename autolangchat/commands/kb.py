@@ -149,7 +149,7 @@ async def kb_populate(
         # Import here to avoid loading heavy dependencies if RAG not enabled
         from ..config import load_config
         from ..db import create_kb_store
-        from ..providers import get_provider_registry
+        from ..providers import get_provider_registry, require_configured_providers
         from ..rag.kb_ingestion import ingest_local_source, ingest_web_source
 
         # Load configuration (use provided config or load from environment)
@@ -161,6 +161,11 @@ async def kb_populate(
             logger.error("❌ RAG is disabled (ENABLE_RAG=false)")
             logger.info("   Set ENABLE_RAG=true to enable knowledge base features")
             return False
+
+        # No implicit provider: this entry point bypasses validate_config()
+        require_configured_providers()
+        registry = get_provider_registry(config)
+        registry.require_embeddings(config.kb_embedding_model)
 
         logger.info("✅ RAG is enabled - proceeding with population")
 
@@ -213,7 +218,7 @@ async def kb_populate(
 
         # Initialize components
         logger.info("🔧 Initializing components...")
-        bedrock_client = get_provider_registry(config).build_embeddings(config.kb_embedding_model)
+        bedrock_client = registry.build_embeddings(config.kb_embedding_model)
         if db_path != config.kb_database_path and config.kb_storage_type == "sqlite":
             config.kb_database_path = db_path
         vector_db = create_kb_store(config)

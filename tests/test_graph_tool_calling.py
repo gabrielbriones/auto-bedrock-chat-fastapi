@@ -26,7 +26,6 @@ from autolangchat.graph.tools.tool_node import tools_execution_node
 class _FakeChatConfig:
     model_id = "us.anthropic.claude-sonnet-5"
     fallback_model = None
-    aws_region = "us-east-1"
     temperature = 0.7
     max_tokens = 1024
     top_p = 0.9
@@ -587,10 +586,15 @@ _LARGE_CAP_MODEL = "us.anthropic.claude-sonnet-5"
 
 
 def _chat_config(model_id: str, **overrides: Any):
-    """A real ChatConfig for ``model_id`` (its field only accepts the env alias)."""
-    from autolangchat.config import ChatConfig
+    """A real ChatConfig whose default provider entry names ``model_id``."""
+    import os
+    from unittest.mock import patch
 
-    return ChatConfig(AUTOCHAT_MODEL_ID=model_id, excluded_paths=[], **overrides)
+    from autolangchat.config import ChatConfig
+    from tests.provider_settings import provider_env
+
+    with patch.dict(os.environ, provider_env(model_id)):
+        return ChatConfig(excluded_paths=[], **overrides)
 
 
 def _big_payload(rows: int = 2500) -> Dict[str, Any]:

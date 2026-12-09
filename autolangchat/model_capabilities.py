@@ -139,6 +139,9 @@ PROMPT_CACHE_PROFILES: Dict[str, Dict[str, Any]] = {
 # max_tokens=8192).
 DEFAULT_READ_TIMEOUT = 300
 
+# Region used when a Bedrock provider entry doesn't set ``region``.
+DEFAULT_AWS_REGION = "us-east-1"
+
 # Sentinel distinguishing "caller didn't specify, take it from chat_config"
 # from "caller explicitly wants this parameter omitted" (``None``).
 _UNSET = object()
@@ -281,19 +284,19 @@ def build_bedrock_kwargs(
     temperature: Any = _UNSET,
     top_p: Any = _UNSET,
     region_name: Optional[str] = None,
-    include_credentials: bool = True,
     read_timeout: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the ``ChatBedrockConverse(**kwargs)`` payload for ``model_id``.
 
     Only parameters the model actually supports are included, and
-    ``max_tokens`` is clamped to the model's cap.
+    ``max_tokens`` is clamped to the model's cap. Credentials are never
+    included: boto3's credential chain applies (``credential_ref: ambient``).
 
     Args:
         model_id: The Bedrock model id the client will be built for.
         chat_config: A :class:`~autolangchat.config.ChatConfig` (or anything
             exposing the same attributes) used as the default source for
-            region, credentials and sampling parameters. Optional.
+            sampling parameters. Optional.
         max_tokens: Explicit output-token cap. Defaults to
             ``chat_config.max_tokens``; pass ``None`` to omit it entirely.
         temperature: Explicit sampling temperature. Defaults to
@@ -302,10 +305,8 @@ def build_bedrock_kwargs(
             ``chat_config.top_p``; pass ``None`` to omit it. Only used when
             ``temperature`` resolves to ``None``, since Bedrock Converse
             rejects requests specifying both.
-        region_name: AWS region override; defaults to
-            ``chat_config.aws_region``.
-        include_credentials: When ``True`` (default), copy explicit AWS
-            credentials from ``chat_config`` if both id and secret are set.
+        region_name: AWS region (the provider entry's ``region``); defaults to
+            :data:`DEFAULT_AWS_REGION`.
         read_timeout: When set, attach a ``botocore`` client config with this
             read timeout (floored at :data:`DEFAULT_READ_TIMEOUT`) so
             long-running generations don't trip botocore's 60s default.
@@ -316,7 +317,7 @@ def build_bedrock_kwargs(
 
     kwargs: Dict[str, Any] = {
         "model": model_id,
-        "region_name": region_name or _from_config("aws_region") or "us-east-1",
+        "region_name": region_name or DEFAULT_AWS_REGION,
     }
 
     resolved_max_tokens = _from_config("max_tokens") if max_tokens is _UNSET else max_tokens
@@ -334,13 +335,6 @@ def build_bedrock_kwargs(
             kwargs["temperature"] = resolved_temperature
         elif resolved_top_p is not None:
             kwargs["top_p"] = resolved_top_p
-
-    if include_credentials:
-        access_key = _from_config("aws_access_key_id")
-        secret_key = _from_config("aws_secret_access_key")
-        if access_key and secret_key:
-            kwargs["aws_access_key_id"] = access_key
-            kwargs["aws_secret_access_key"] = secret_key
 
     if read_timeout is not None:
         try:
@@ -380,35 +374,27 @@ def build_bedrock_kwargs(
 DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 15
 
 
-def _build_bedrock_control_client(chat_config: Any) -> Any:
-    """Create a boto3 ``bedrock`` (control-plane) client from ``chat_config``.
+def _build_bedrock_control_client(region: Optional[str]) -> Any:
+    """Create a boto3 ``bedrock`` (control-plane) client for ``region``.
 
-    Mirrors the credential/region resolution in :func:`build_bedrock_kwargs`:
-    explicit credentials are used only when both halves are present, otherwise
-    boto3's default chain (instance role, env vars, shared config) applies.
+    Credentials come from boto3's default chain (instance role, env vars,
+    shared config): ``credential_ref: ambient``.
     """
     import boto3
     from botocore.config import Config as BotocoreConfig
 
-    client_kwargs: Dict[str, Any] = {
-        "region_name": getattr(chat_config, "aws_region", None) or "us-east-1",
-        "config": BotocoreConfig(
+    return boto3.client(
+        "bedrock",
+        region_name=region or DEFAULT_AWS_REGION,
+        config=BotocoreConfig(
             connect_timeout=5,
             read_timeout=10,
             retries={"max_attempts": 2},
         ),
-    }
-
-    access_key = getattr(chat_config, "aws_access_key_id", None)
-    secret_key = getattr(chat_config, "aws_secret_access_key", None)
-    if access_key and secret_key:
-        client_kwargs["aws_access_key_id"] = access_key
-        client_kwargs["aws_secret_access_key"] = secret_key
-
-    return boto3.client("bedrock", **client_kwargs)
+    )
 
 
-def fetch_invocable_model_ids(chat_config: Any) -> set:
+def fetch_invocable_model_ids(region: Optional[str]) -> set:
     """Return every model id addressable in this account/region (blocking).
 
     Combines foundation-model ids with cross-region inference-profile ids,
@@ -424,7 +410,7 @@ def fetch_invocable_model_ids(chat_config: Any) -> set:
     with ``AccessDeniedException`` until access is requested in the Bedrock
     console. This narrows the catalog; it doesn't guarantee every entry works.
     """
-    client = _build_bedrock_control_client(chat_config)
+    client = _build_bedrock_control_client(region)
 
     model_ids: set = set()
     for summary in client.list_foundation_models().get("modelSummaries", []):
@@ -453,7 +439,7 @@ def fetch_invocable_model_ids(chat_config: Any) -> set:
 
 
 async def discover_invocable_model_ids(
-    chat_config: Any,
+    region: Optional[str],
     timeout: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
 ) -> Optional[set]:
     """Async wrapper around :func:`fetch_invocable_model_ids`.
@@ -470,7 +456,7 @@ async def discover_invocable_model_ids(
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(fetch_invocable_model_ids, chat_config),
+            asyncio.to_thread(fetch_invocable_model_ids, region),
             timeout=timeout,
         )
     except asyncio.TimeoutError:

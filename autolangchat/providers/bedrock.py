@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ..config import MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
+from ..config import DEFAULT_MODEL_REGION, MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
 from ..exceptions import ConfigurationError
 from ..model_capabilities import (
     _PROFILES,
@@ -86,19 +86,21 @@ def infer_profile_prefix_for_region(aws_region: str | None) -> str:
     return "us"
 
 
-def retry_model_id_with_inference_profile(model_id: str, settings: Any) -> str | None:
+def retry_model_id_with_inference_profile(
+    model_id: str, default_region: str | None, aws_region: str | None
+) -> str | None:
     """Region-prefixed retry id for ``model_id``, or ``None`` if it already carries a region prefix.
 
-    Prefers the configured ``default_region`` when that profile exists, else
+    Prefers the provider's ``default_region`` when that profile exists, else
     infers one from ``aws_region``.
     """
     region_prefix, _family_key = split_model_id(model_id)
     if region_prefix in MODEL_ID_REGION_PREFIXES:
         return None
-    resolved = resolve_model_region(model_id, getattr(settings, "default_region", None))
+    resolved = resolve_model_region(model_id, default_region)
     if resolved != model_id:
         return resolved
-    prefix = infer_profile_prefix_for_region(getattr(settings, "aws_region", None))
+    prefix = infer_profile_prefix_for_region(aws_region)
     return f"{prefix}.{model_id}"
 
 
@@ -156,23 +158,31 @@ class BedrockProvider(BaseModelProvider):
     """Bedrock adapter. ``settings`` is the ``ChatConfig`` supplying region and credentials (``None`` = defaults).
 
     Only ``credential_ref: ambient`` is supported: boto3's credential chain
-    applies, plus the explicit ``AWS_ACCESS_KEY_ID``/``AWS_SECRET_ACCESS_KEY``
-    settings when both are set (unchanged until XMGPLAT-12423 removes them).
+    applies (env vars, shared config, instance/task IAM role). Region comes
+    from the entry's ``region``.
     """
 
     type = "bedrock"
+    supports_embeddings = True
 
     def __init__(self, config: ProviderConfig, settings: Any = None):
         super().__init__(config)
         if resolve_credential(config.credential_ref) is not None:
             raise ConfigurationError(f"Bedrock provider '{config.id}' supports only credential_ref 'ambient'")
         self._settings = settings
+        self._region = config.region
+        self._default_region = config.default_region or DEFAULT_MODEL_REGION
+
+    @property
+    def region(self) -> str | None:
+        return self._region
 
     def chat_model_kwargs(self, ref: ModelRef, params: ChatModelParams) -> dict:
         """The ``ChatBedrockConverse(**kwargs)`` payload for ``ref``."""
         return build_bedrock_kwargs(
             ref.model_id,
             self._settings,
+            region_name=self._region,
             max_tokens=params.max_tokens,
             temperature=params.temperature,
             top_p=params.top_p,
@@ -185,6 +195,9 @@ class BedrockProvider(BaseModelProvider):
         except ImportError as exc:  # pragma: no cover - langchain-aws is a required dependency
             raise ImportError("langchain-aws is required. Install with: pip install langchain-aws") from exc
 
+        # A bare id belongs to this entry's default_region inference profile. ChatConfig only resolves
+        # the default provider's ids, so a model on another entry (e.g. a title model) is resolved here.
+        ref = ModelRef(ref.provider_id, resolve_model_region(ref.model_id, self._default_region))
         kwargs = self.chat_model_kwargs(ref, params)
         # Never log the full kwargs: explicit AWS credentials may be present here.
         logger.debug(
@@ -199,7 +212,7 @@ class BedrockProvider(BaseModelProvider):
     def build_embeddings(self, ref: ModelRef) -> Any:
         from ..rag.bedrock_embeddings import BedrockEmbeddingClient
 
-        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings), ref)
+        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings, self._region), ref)
 
     def list_models(self) -> list[ModelProfile]:
         return [
@@ -214,7 +227,7 @@ class BedrockProvider(BaseModelProvider):
     async def discover_models(self) -> set[str] | None:
         from ..model_capabilities import discover_invocable_model_ids
 
-        return await discover_invocable_model_ids(self._settings)
+        return await discover_invocable_model_ids(self._region)
 
     def capabilities(self, ref: ModelRef) -> ModelCapabilities:
         model_id = ref.model_id
@@ -237,5 +250,5 @@ class BedrockProvider(BaseModelProvider):
     def retry_ref_for_error(self, ref: ModelRef, exc: BaseException) -> ModelRef | None:
         if not requires_inference_profile(exc):
             return None
-        retry_id = retry_model_id_with_inference_profile(ref.model_id, self._settings)
+        retry_id = retry_model_id_with_inference_profile(ref.model_id, self._default_region, self._region)
         return ModelRef(self.id, retry_id) if retry_id else None

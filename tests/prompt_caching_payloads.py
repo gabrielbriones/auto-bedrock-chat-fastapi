@@ -95,9 +95,6 @@ def chat_config(model_id: str, **overrides: Any) -> ChatConfig:
         "kb_keyword_weight": 0.3,
         "langchain_tools": [get_weather],
         "fallback_model": None,
-        "aws_region": "us-west-2",
-        "aws_access_key_id": None,
-        "aws_secret_access_key": None,
         "prompt_caching_enabled": False,
         "prompt_cache_ttl": "5m",
     }
