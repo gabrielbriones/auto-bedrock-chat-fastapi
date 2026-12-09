@@ -44,7 +44,7 @@ from typing import Any, Dict, Mapping, Optional
 from langchain_core.runnables import RunnableConfig
 
 from ...context_budget import family_for_model
-from ...providers.registry import resolve_model_ref
+from ...providers.registry import get_provider_registry, resolve_model_ref
 from ...usage.ledger import UsageLedger
 from ...usage.persistence import persist_turn_usage
 from ...usage.pricing import summarize_usage
@@ -135,6 +135,7 @@ async def _persist(
         session_id=session_id,
         user_id=configurable.get("user_id"),
         model_id=model_id,
+        provider_id=get_provider_registry(chat_config).resolve(model_id).provider_id,
         estimate=estimate,
         final=final,
         timeout=getattr(chat_config, "token_usage_write_timeout", 5.0),
