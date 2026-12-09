@@ -529,24 +529,26 @@ settings) — when `token_usage_enabled=false` or the backend failed to
 open, these routes are not mounted and return a clean 404, mirroring the
 Feedback/KB route groups above.
 
-| Method | Path                      | Description                                                                                           |
-| ------ | ------------------------- | ----------------------------------------------------------------------------------------------------- |
-| GET    | `/admin/tokens/summary`   | Aggregate token usage per model. Returns `TokenSummaryResponse`.                                      |
-| GET    | `/admin/tokens/by-user`   | Per-turn token usage rows for one user. Returns `TokenByUserResponse`.                                |
-| GET    | `/admin/tokens/by-day`    | Aggregate token usage per UTC calendar day within a range. Returns `TokenByDayResponse`.              |
-| GET    | `/admin/tokens/top-users` | Top users ranked by combined (`input_tokens + output_tokens`) usage. Returns `TokenTopUsersResponse`. |
+| Method | Path                        | Description                                                                                           |
+| ------ | --------------------------- | ----------------------------------------------------------------------------------------------------- |
+| GET    | `/admin/tokens/summary`     | Aggregate token usage per provider and model. Returns `TokenSummaryResponse`.                         |
+| GET    | `/admin/tokens/by-user`     | Per-turn token usage rows for one user. Returns `TokenByUserResponse`.                                |
+| GET    | `/admin/tokens/by-day`      | Aggregate token usage per UTC calendar day within a range. Returns `TokenByDayResponse`.              |
+| GET    | `/admin/tokens/top-users`   | Top users ranked by combined (`input_tokens + output_tokens`) usage. Returns `TokenTopUsersResponse`. |
+| GET    | `/admin/tokens/by-provider` | Aggregate token usage per provider. Returns `TokenByProviderResponse`.                                |
 
 Query parameters:
 
-| Endpoint    | Param     | Type                     | Notes                                       |
-| ----------- | --------- | ------------------------ | ------------------------------------------- |
-| `by-user`   | `user_id` | string, **required**     | Exact match. 422 if omitted.                |
-| `by-user`   | `limit`   | int, default 50, max 200 | 422 on out-of-bounds.                       |
-| `by-user`   | `offset`  | int, default 0           | 422 on negative.                            |
-| `by-day`    | `start`   | ISO-8601, **required**   | Inclusive lower bound. 422 if omitted.      |
-| `by-day`    | `end`     | ISO-8601, **required**   | Exclusive upper bound. 422 if omitted.      |
-| `by-day`    | —         | —                        | 400 `invalid_date_range` if `end <= start`. |
-| `top-users` | `limit`   | int, default 10, max 100 | 422 on out-of-bounds.                       |
+| Endpoint                                    | Param         | Type                     | Notes                                       |
+| ------------------------------------------- | ------------- | ------------------------ | ------------------------------------------- |
+| `summary`, `by-user`, `by-day`, `top-users` | `provider_id` | string, optional         | Only count turns served by this provider.   |
+| `by-user`                                   | `user_id`     | string, **required**     | Exact match. 422 if omitted.                |
+| `by-user`                                   | `limit`       | int, default 50, max 200 | 422 on out-of-bounds.                       |
+| `by-user`                                   | `offset`      | int, default 0           | 422 on negative.                            |
+| `by-day`                                    | `start`       | ISO-8601, **required**   | Inclusive lower bound. 422 if omitted.      |
+| `by-day`                                    | `end`         | ISO-8601, **required**   | Exclusive upper bound. 422 if omitted.      |
+| `by-day`                                    | —             | —                        | 400 `invalid_date_range` if `end <= start`. |
+| `top-users`                                 | `limit`       | int, default 10, max 100 | 422 on out-of-bounds.                       |
 
 Day buckets in `by-day` are computed in **UTC**, enforced at query time by
 each backend regardless of DB session timezone settings; `top-users`
@@ -561,6 +563,15 @@ uncached input is `input_tokens - cache_read_tokens - cache_write_tokens`
 and the `top-users` ranking already accounts for cached tokens. Turns
 recorded before these columns existed (or by providers that report no cache
 usage) report `0`.
+
+`summary` rows are grouped by `(provider_id, model_id)` and `by-user` rows carry
+their turn's `provider_id`; both add a `provider_label`, resolved from the
+provider configuration. The stored id is kept as-is, so rows of a provider that
+has since been removed still render, with the raw id as their label. `by-provider`
+returns one row per stored `provider_id` with the same token and cost fields as the
+other aggregates (`provider_label` included). Cost fields are `null` for turns on
+an unpriced model (for example a custom model missing from the pricing table),
+never `0`; see [Token Usage Tracking](token-usage-tracking.md#pricing).
 
 ```bash
 curl -sS -b cookies.txt \

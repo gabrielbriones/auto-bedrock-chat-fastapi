@@ -96,12 +96,28 @@ def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
     return defaults[0] if defaults else configs[0].id
 
 
+def default_provider_id(configs: Sequence[ProviderConfig] | None = None) -> str:
+    """Id of the provider that bare model ids belong to; needs no settings or adapters."""
+    return _default_provider_id(configs or active_provider_configs())
+
+
+def provider_labels(configs: Sequence[ProviderConfig] | None = None) -> dict[str, str]:
+    """Display label of every configured provider by id; ids not listed here (removed providers) have no label."""
+    return {config.id: config.label or config.id for config in configs or active_provider_configs()}
+
+
+def resolve_model_ref(value: ModelLike, configs: Sequence[ProviderConfig] | None = None) -> ModelRef:
+    """``value`` as a :class:`ModelRef`; bare ids belong to the default provider. Needs no settings or adapters."""
+    configs = configs or active_provider_configs()
+    return ModelRef.parse(
+        value, default_provider_id=_default_provider_id(configs), provider_ids={config.id for config in configs}
+    )
+
+
 def normalize_model_key(value: ModelLike, configs: Sequence[ProviderConfig] | None = None) -> str:
     """Canonical key for ``value`` (see :meth:`ModelRef.key`); needs no settings or adapters."""
     configs = configs or active_provider_configs()
-    default_id = _default_provider_id(configs)
-    ref = ModelRef.parse(value, default_provider_id=default_id, provider_ids={config.id for config in configs})
-    return ref.key(default_id)
+    return resolve_model_ref(value, configs).key(_default_provider_id(configs))
 
 
 class UnavailableProvider(BaseModelProvider):

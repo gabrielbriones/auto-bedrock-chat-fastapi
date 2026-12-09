@@ -62,8 +62,12 @@ class BaseTokenUsageStore(ABC):
         currency: Optional[str] = None,
         pricing_revision: Optional[str] = None,
         final: bool = True,
+        provider_id: Optional[str] = None,
     ) -> None:
         """Insert or update one turn's token counts.
+
+        ``provider_id`` is the provider that served the turn's chat model (the
+        default provider when omitted).
 
         ``input_tokens`` is the total prompt-token count, including cache
         tokens; ``cache_read_tokens`` / ``cache_write_tokens`` are subsets of
@@ -88,8 +92,12 @@ class BaseTokenUsageStore(ABC):
         user_id: str,
         limit: int = 50,
         offset: int = 0,
+        provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return per-turn token-usage rows for ``user_id``, newest first.
+
+        ``provider_id`` restricts the rows to turns served by that provider. Every
+        row also carries its ``provider_id``.
 
         Each row is a ``dict`` with keys ``session_id``, ``model_id``,
         ``input_tokens``, ``output_tokens``, ``cache_read_tokens``,
@@ -102,8 +110,11 @@ class BaseTokenUsageStore(ABC):
         """
 
     @abstractmethod
-    async def aggregate_by_model(self) -> List[Dict[str, Any]]:
+    async def aggregate_by_model(self, provider_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return per-model aggregate token usage across all recorded turns.
+
+        Rows are grouped by ``(provider_id, model_id)`` -- the same model id can be
+        served by two providers -- and optionally restricted to one ``provider_id``.
 
         Each row is a ``dict`` with keys ``model_id``, ``input_tokens``
         (summed), ``output_tokens`` (summed), ``cache_read_tokens`` (summed),
@@ -116,12 +127,25 @@ class BaseTokenUsageStore(ABC):
         """
 
     @abstractmethod
+    async def aggregate_by_provider(self) -> List[Dict[str, Any]]:
+        """Return aggregate token usage per provider across all recorded turns.
+
+        Each row is a ``dict`` with keys ``provider_id`` (the stored id, which
+        may name a provider that is no longer configured), ``input_tokens``,
+        ``output_tokens``, ``cache_read_tokens``, ``cache_write_tokens``
+        (all summed), ``turn_count`` and the cost fields of the other aggregates.
+        """
+
+    @abstractmethod
     async def aggregate_by_day(
         self,
         start: datetime,
         end: datetime,
+        provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """Return per-day aggregate token usage within ``[start, end)``.
+
+        ``provider_id`` restricts the turns counted to that provider.
 
         Day buckets are computed in UTC. This is enforced at query time by
         each backend's ``aggregate_by_day`` implementation (independent of
@@ -136,8 +160,10 @@ class BaseTokenUsageStore(ABC):
         """
 
     @abstractmethod
-    async def aggregate_by_user(self, limit: int = 10) -> List[Dict[str, Any]]:
+    async def aggregate_by_user(self, limit: int = 10, provider_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return the top ``limit`` users ranked by combined token usage.
+
+        ``provider_id`` restricts the turns counted to that provider.
 
         Ranking key is ``input_tokens + output_tokens`` (summed across all
         turns), descending — ``input_tokens`` already includes cache tokens,

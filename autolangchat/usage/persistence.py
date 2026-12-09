@@ -9,7 +9,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Deque, Optional
 
-from .ledger import UsageLedger
+from .ledger import UsageLedger, model_ref_for
 from .pricing import CostEstimate
 
 logger = logging.getLogger(__name__)
@@ -89,6 +89,7 @@ async def persist_turn_usage(
     events = ledger.events
     summary = ledger.summary()
     turn_ts = min((event.ts for event in events), default=datetime.now(timezone.utc))
+    provider_id = model_ref_for(model_id).provider_id
 
     async def _write() -> None:
         await store.record_turn(
@@ -105,6 +106,7 @@ async def persist_turn_usage(
             currency=estimate.currency if estimate else None,
             pricing_revision=estimate.pricing_revision if estimate else None,
             final=final,
+            provider_id=provider_id,
         )
         # After the turn row, so a missing events table can't block it.
         await store.record_events(events)

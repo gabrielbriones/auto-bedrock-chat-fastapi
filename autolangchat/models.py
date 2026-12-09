@@ -91,6 +91,9 @@ class FeedbackEntry(BaseModel):
         ),
     )
     model_id: str
+    provider_id: Optional[str] = Field(
+        default=None, description="Provider that served the rated response; None only for rows not yet backfilled"
+    )
 
     # Arbitrary metadata injected by the optional enrichment endpoint
     entry_metadata: Dict[str, Any] = Field(default_factory=dict)
@@ -466,6 +469,8 @@ class ErrorResponse(BaseModel):
 _AGGREGATE_CURRENCY_DESCRIPTION = (
     "Currency of the summed cost; null when no turn is priced or priced turns use more than one currency"
 )
+_PROVIDER_ID_DESCRIPTION = "Stored provider id; may name a provider that is no longer configured"
+_PROVIDER_LABEL_DESCRIPTION = "Configured provider label; the raw provider id when the provider is no longer configured"
 
 
 class TokenSummaryItem(BaseModel):
@@ -476,6 +481,8 @@ class TokenSummaryItem(BaseModel):
 
     model_config = ConfigDict(validate_assignment=True)
 
+    provider_id: Optional[str] = Field(default=None, description=_PROVIDER_ID_DESCRIPTION)
+    provider_label: Optional[str] = Field(default=None, description=_PROVIDER_LABEL_DESCRIPTION)
     model_id: str
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)
@@ -501,6 +508,40 @@ class TokenSummaryResponse(BaseModel):
     items: List[TokenSummaryItem]
 
 
+class TokenByProviderItem(BaseModel):
+    """Aggregate token usage for a single provider, across all recorded turns.
+
+    Populated from :meth:`BaseTokenUsageStore.aggregate_by_provider`.
+    """
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    provider_id: Optional[str] = Field(default=None, description=_PROVIDER_ID_DESCRIPTION)
+    provider_label: Optional[str] = Field(default=None, description=_PROVIDER_LABEL_DESCRIPTION)
+    input_tokens: int = Field(ge=0)
+    output_tokens: int = Field(ge=0)
+    cache_read_tokens: int = Field(
+        default=0, ge=0, description="Prompt tokens served from the prompt cache (subset of input_tokens)"
+    )
+    cache_write_tokens: int = Field(
+        default=0, ge=0, description="Prompt tokens written to the prompt cache (subset of input_tokens)"
+    )
+    turn_count: int = Field(ge=0)
+    estimated_cost_micros: Optional[int] = Field(
+        default=None, ge=0, description="Summed estimated cost of priced turns, in micros of their currency"
+    )
+    unpriced_turn_count: int = Field(default=0, ge=0, description="Turns with an unknown cost estimate")
+    currency: Optional[str] = Field(default=None, description=_AGGREGATE_CURRENCY_DESCRIPTION)
+
+
+class TokenByProviderResponse(BaseModel):
+    """Envelope returned by ``GET /admin/tokens/by-provider``."""
+
+    model_config = ConfigDict(validate_assignment=True)
+
+    items: List[TokenByProviderItem]
+
+
 class TokenByUserItem(BaseModel):
     """A single per-turn token-usage row for one user.
 
@@ -510,6 +551,8 @@ class TokenByUserItem(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
 
     session_id: str
+    provider_id: Optional[str] = Field(default=None, description=_PROVIDER_ID_DESCRIPTION)
+    provider_label: Optional[str] = Field(default=None, description=_PROVIDER_LABEL_DESCRIPTION)
     model_id: str
     input_tokens: int = Field(ge=0)
     output_tokens: int = Field(ge=0)

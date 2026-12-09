@@ -63,6 +63,7 @@ class _FakeTokenUsageStore:
     def __init__(self):
         self.summary = [
             {
+                "provider_id": "bedrock",
                 "model_id": "m1",
                 "input_tokens": 10,
                 "output_tokens": 20,
@@ -77,6 +78,7 @@ class _FakeTokenUsageStore:
         self.by_user = [
             {
                 "session_id": "sess-1",
+                "provider_id": "bedrock",
                 "model_id": "m1",
                 "input_tokens": 5,
                 "output_tokens": 5,
@@ -118,22 +120,50 @@ class _FakeTokenUsageStore:
         self.list_by_user_calls = []
         self.aggregate_by_day_calls = []
         self.aggregate_by_user_calls = []
+        self.by_provider = [
+            {
+                "provider_id": "bedrock",
+                "input_tokens": 10,
+                "output_tokens": 20,
+                "turn_count": 2,
+                "estimated_cost_micros": 1_250,
+                "unpriced_turn_count": 0,
+                "currency": "USD",
+            },
+            {
+                "provider_id": "removed",
+                "input_tokens": 1,
+                "output_tokens": 2,
+                "turn_count": 1,
+                "estimated_cost_micros": None,
+                "unpriced_turn_count": 1,
+                "currency": None,
+            },
+        ]
+        self.provider_filters = []
 
-    async def aggregate_by_model(self):
+    async def aggregate_by_model(self, provider_id=None):
+        self.provider_filters.append(("summary", provider_id))
         return self.summary
 
-    async def list_by_user(self, user_id, limit=50, offset=0):
+    async def aggregate_by_provider(self):
+        return self.by_provider
+
+    async def list_by_user(self, user_id, limit=50, offset=0, provider_id=None):
         self.list_by_user_calls.append((user_id, limit, offset))
+        self.provider_filters.append(("by-user", provider_id))
         return self.by_user
 
-    async def aggregate_by_day(self, start, end):
+    async def aggregate_by_day(self, start, end, provider_id=None):
         self.aggregate_by_day_calls.append((start, end))
+        self.provider_filters.append(("by-day", provider_id))
         if end <= start:
             raise ValueError("end must be after start")
         return self.by_day
 
-    async def aggregate_by_user(self, limit=10):
+    async def aggregate_by_user(self, limit=10, provider_id=None):
         self.aggregate_by_user_calls.append(limit)
+        self.provider_filters.append(("top-users", provider_id))
         return self.top_users[:limit]
 
 
@@ -160,11 +190,15 @@ def _build_app(store=None, *, require_admin=None):
 # ---------------------------------------------------------------------------
 
 
+def _labelled(rows, label="Amazon Bedrock"):
+    return [{**row, "provider_label": label} for row in rows]
+
+
 def test_tokens_summary_returns_expected_shape():
     client = _build_app()
     resp = client.get("/bedrock-chat/admin/tokens/summary")
     assert resp.status_code == 200
-    assert resp.json() == {"items": _FakeTokenUsageStore().summary}
+    assert resp.json() == {"items": _labelled(_FakeTokenUsageStore().summary)}
 
 
 def test_tokens_by_user_returns_expected_shape():
@@ -174,9 +208,56 @@ def test_tokens_by_user_returns_expected_shape():
     assert resp.status_code == 200
     assert resp.json() == {
         "user_id": "alice",
-        "items": _FakeTokenUsageStore().by_user,
+        "items": _labelled(_FakeTokenUsageStore().by_user),
     }
     assert store.list_by_user_calls == [("alice", 50, 0)]
+
+
+def test_tokens_by_provider_resolves_labels_and_keeps_removed_provider_ids():
+    client = _build_app()
+
+    resp = client.get("/bedrock-chat/admin/tokens/by-provider")
+
+    assert resp.status_code == 200
+    items = resp.json()["items"]
+    assert [(i["provider_id"], i["provider_label"]) for i in items] == [
+        ("bedrock", "Amazon Bedrock"),
+        ("removed", "removed"),
+    ]
+    assert items[1]["estimated_cost_micros"] is None
+
+
+def test_removed_provider_rows_render_in_every_route():
+    store = _FakeTokenUsageStore()
+    store.summary[0]["provider_id"] = "removed"
+    store.by_user[0]["provider_id"] = "removed"
+    client = _build_app(store)
+
+    (summary,) = client.get("/bedrock-chat/admin/tokens/summary").json()["items"]
+    (turn,) = client.get("/bedrock-chat/admin/tokens/by-user", params={"user_id": "alice"}).json()["items"]
+
+    assert (summary["provider_id"], summary["provider_label"]) == ("removed", "removed")
+    assert (turn["provider_id"], turn["provider_label"]) == ("removed", "removed")
+
+
+def test_provider_id_filter_is_forwarded_by_every_route():
+    store = _FakeTokenUsageStore()
+    client = _build_app(store)
+    day = {"start": "2026-01-01T00:00:00Z", "end": "2026-01-31T00:00:00Z"}
+
+    client.get("/bedrock-chat/admin/tokens/summary", params={"provider_id": "openai"})
+    client.get("/bedrock-chat/admin/tokens/by-user", params={"user_id": "alice", "provider_id": "openai"})
+    client.get("/bedrock-chat/admin/tokens/by-day", params={**day, "provider_id": "openai"})
+    client.get("/bedrock-chat/admin/tokens/top-users", params={"provider_id": "openai"})
+    client.get("/bedrock-chat/admin/tokens/summary")
+
+    assert store.provider_filters == [
+        ("summary", "openai"),
+        ("by-user", "openai"),
+        ("by-day", "openai"),
+        ("top-users", "openai"),
+        ("summary", None),
+    ]
 
 
 def test_tokens_by_user_requires_user_id_query_param():
@@ -327,22 +408,33 @@ def test_openapi_documents_cache_token_fields():
 # ---------------------------------------------------------------------------
 
 
-def test_unauthenticated_request_returns_401():
+_ALL_TOKEN_ROUTES = (
+    "/bedrock-chat/admin/tokens/summary",
+    "/bedrock-chat/admin/tokens/by-provider",
+    "/bedrock-chat/admin/tokens/by-user?user_id=u1",
+    "/bedrock-chat/admin/tokens/by-day?start=2026-01-01T00:00:00Z&end=2026-01-02T00:00:00Z",
+    "/bedrock-chat/admin/tokens/top-users",
+)
+
+
+@pytest.mark.parametrize("path", _ALL_TOKEN_ROUTES)
+def test_unauthenticated_request_returns_401(path):
     async def require_admin():
         raise AdminAPIError(status_code=401, code="not_authenticated", detail="not authenticated")
 
     client = _build_app(require_admin=require_admin)
-    resp = client.get("/bedrock-chat/admin/tokens/summary")
+    resp = client.get(path)
     assert resp.status_code == 401
     assert resp.json()["code"] == "not_authenticated"
 
 
-def test_non_admin_request_returns_403():
+@pytest.mark.parametrize("path", _ALL_TOKEN_ROUTES)
+def test_non_admin_request_returns_403(path):
     async def require_admin():
         raise AdminAPIError(status_code=403, code="not_admin", detail="not admin")
 
     client = _build_app(require_admin=require_admin)
-    resp = client.get("/bedrock-chat/admin/tokens/summary")
+    resp = client.get(path)
     assert resp.status_code == 403
     assert resp.json()["code"] == "not_admin"
 
@@ -416,6 +508,7 @@ def test_routes_registered_when_store_is_configured():
     paths = sorted(p for p in _route_paths(plugin.app) if "/tokens/" in p)
     assert paths == [
         "/chat/admin/tokens/by-day",
+        "/chat/admin/tokens/by-provider",
         "/chat/admin/tokens/by-user",
         "/chat/admin/tokens/summary",
         "/chat/admin/tokens/top-users",

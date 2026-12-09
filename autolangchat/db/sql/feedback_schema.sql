@@ -122,6 +122,10 @@ ADD COLUMN IF NOT EXISTS conversation_history JSONB NOT NULL DEFAULT '[]'::jsonb
 ALTER TABLE feedback
 ADD COLUMN IF NOT EXISTS entry_metadata JSONB NOT NULL DEFAULT '{}'::jsonb;
 
+-- Migration: LLM backend that served the response. The store backfills NULLs with 'bedrock'; do it by hand if using psql.
+ALTER TABLE feedback
+ADD COLUMN IF NOT EXISTS provider_id TEXT;
+
 -- ---------------------------------------------------------------------------
 -- Indexes
 -- ---------------------------------------------------------------------------

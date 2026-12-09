@@ -11,8 +11,18 @@ from typing import Any, Dict, List, Literal, Optional
 from ..context_budget import family_for_model
 from ..exceptions import ConfigurationError
 from ..providers import find_profile_for
+from ..providers.base import ModelRef
+from ..providers.registry import default_provider_id, resolve_model_ref
 
 UsagePurpose = Literal["chat", "summarization", "retry", "title", "embedding"]
+
+
+def model_ref_for(model_id: Any) -> ModelRef:
+    """``model_id`` as a ref; an empty or non-string id counts as a bare id on the default provider."""
+    try:
+        return resolve_model_ref(model_id)
+    except ValueError:
+        return ModelRef(default_provider_id(), str(model_id or ""))
 
 
 def _token_count(value: Any) -> int:
@@ -51,6 +61,8 @@ class UsageEvent:
     purpose: UsagePurpose
     model_family: str
     model_id: str
+    # Provider that served the call; derived from ``model_id`` when left empty.
+    provider_id: str = ""
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_tokens: int = 0
@@ -63,6 +75,8 @@ class UsageEvent:
     def __post_init__(self) -> None:
         if not self.turn_id:
             raise ValueError("turn_id must not be empty")
+        if not self.provider_id:
+            object.__setattr__(self, "provider_id", model_ref_for(self.model_id).provider_id)
         if self.purpose not in {"chat", "summarization", "retry", "title", "embedding"}:
             raise ValueError(f"unsupported usage purpose: {self.purpose}")
         for field_name in (
@@ -98,6 +112,7 @@ class UsageLedger:
         purpose: UsagePurpose,
         model_family: str,
         model_id: str,
+        provider_id: str = "",
         input_tokens: int = 0,
         output_tokens: int = 0,
         cache_read_tokens: int = 0,
@@ -109,6 +124,7 @@ class UsageLedger:
             purpose=purpose,
             model_family=model_family,
             model_id=model_id,
+            provider_id=provider_id,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cache_read_tokens=cache_read_tokens,
@@ -126,8 +142,12 @@ class UsageLedger:
         model_id: str,
         usage_metadata: Any,
         normalized_usage: Optional[Dict[str, Any]] = None,
+        provider_id: str = "",
     ) -> Optional[UsageEvent]:
-        """Record LangChain ``AIMessage.usage_metadata`` and/or provider-normalized counts; ``None`` if both empty."""
+        """Record LangChain ``AIMessage.usage_metadata`` and/or provider-normalized counts; ``None`` if both empty.
+
+        ``provider_id`` defaults to the provider ``model_id`` (a bare id or ``provider_id:model_id``) belongs to.
+        """
         raw = usage_metadata if isinstance(usage_metadata, dict) and usage_metadata else None
         normalized = normalized_usage if isinstance(normalized_usage, dict) and normalized_usage else None
         if raw is None and normalized is None:
@@ -146,8 +166,10 @@ class UsageLedger:
         )
         return self.record(
             purpose=purpose,
+            # family_for_model resolves the model's own provider from the (possibly qualified) id.
             model_family=family_for_model(model_id),
             model_id=model_id,
+            provider_id=provider_id or model_ref_for(model_id).provider_id,
             input_tokens=_pick("input_tokens", raw.get("input_tokens") if raw else None),
             output_tokens=_pick("output_tokens", raw.get("output_tokens") if raw else None),
             cache_read_tokens=_pick("cache_read_tokens", cache.get("cache_read_tokens", 0)),

@@ -10,7 +10,7 @@
 --     matching the `created_at` convention used by the `feedback` table.
 --   * SQLite lacks `ADD COLUMN IF NOT EXISTS`, so `cache_read_tokens`,
 --     `cache_write_tokens`, `estimated_cost_micros`, `currency`,
---     `pricing_revision` and `final` are defined only in
+--     `pricing_revision`, `final` and `provider_id` are defined only in
 --     `token_usage_sqlite._ADDED_COLUMNS` and added (to fresh and
 --     pre-existing tables alike) by `SQLiteTokenUsageStore._migrate_columns_locked`.
 --
@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS token_usage_events (
     purpose             TEXT NOT NULL,
     model_family        TEXT NOT NULL,
     model_id            TEXT NOT NULL,
+    provider_id         TEXT,  -- LLM backend, not the model vendor
     input_tokens        INTEGER NOT NULL CHECK (input_tokens >= 0),
     output_tokens       INTEGER NOT NULL CHECK (output_tokens >= 0),
     cache_read_tokens   INTEGER NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
