@@ -27,7 +27,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ..exceptions import ConfigurationError
-from .base import PROVIDER_ID_PATTERN, ProviderConfig
+from .base import PROVIDER_ID_PATTERN, ModelRef, ProviderConfig
 from .credentials import resolve_credential
 
 logger = logging.getLogger(__name__)
@@ -178,7 +178,48 @@ def parse_provider_configs(data: Any) -> list[ProviderConfig]:
     defaults = [config.id for config in configs if config.default]
     if len(defaults) > 1:
         raise ConfigurationError(f"Only one LLM provider may set default: true; got {defaults}. {DOCS_HINT}")
+    _validate_model_catalogs(configs)
     return configs
+
+
+def _validate_model_catalogs(configs: list[ProviderConfig]) -> None:
+    """Every entry's model fields must be known to that entry's provider catalog, not just the default's.
+
+    Only Bedrock has a catalog today (the langchain-aws profiles); other types
+    are accepted until their catalogs land (XMGPLAT-12420). A model may be
+    written ``provider_id:model_id``; it is checked against the catalog of the
+    provider it names.
+    """
+    from ..model_capabilities import _PROFILES  # deferred: model_capabilities imports config
+
+    if not _PROFILES:
+        return
+    types = {config.id: config.type for config in configs}
+    ids = set(types)
+
+    def unknown(config: ProviderConfig, value: str) -> bool:
+        try:
+            ref = ModelRef.parse(value, default_provider_id=config.id, provider_ids=ids)
+        except ValueError:
+            return True
+        return types[ref.provider_id] == "bedrock" and ref.model_id not in _PROFILES
+
+    for config in configs:
+        if config.type != "bedrock":
+            continue
+        hint = "see langchain_aws.data._profiles._PROFILES for the supported set"
+        for field_name, value in (("default_model", config.default_model), ("fallback_model", config.fallback_model)):
+            if value and unknown(config, value):
+                raise ConfigurationError(
+                    f"LLM provider {config.id!r}: {field_name} '{value}' is not a recognized Bedrock model profile "
+                    f"({hint}). {DOCS_HINT}"
+                )
+        bad = [value for value in config.available_models if unknown(config, value)]
+        if bad:
+            raise ConfigurationError(
+                f"LLM provider {config.id!r}: available_models contains unrecognized model id(s): {bad} ({hint}). "
+                f"{DOCS_HINT}"
+            )
 
 
 def _setting(name: str, environ: Mapping[str, str] | None) -> str | None:

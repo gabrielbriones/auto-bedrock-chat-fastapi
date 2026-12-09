@@ -88,8 +88,11 @@ file change.
 | `organization`            | `openai`                      | no              |                                                                                                                            |
 | `timeout`, `max_retries`  | `openai`, `openai_compatible` | no              |                                                                                                                            |
 
-Unknown fields are rejected. The `openai` and `openai_compatible` entries are validated today; their adapters ship
-separately, so the app can only run models of `bedrock` entries for now.
+Unknown fields are rejected. The `openai` and `openai_compatible` entries are validated today, but their adapters ship
+separately. Until then such an entry is **unavailable**: startup logs a warning, the other providers keep working, and
+choosing a model of that provider fails with a clear message. The default provider must be of an available type
+(`bedrock` for now), because bare model ids belong to it. Every `bedrock` entry's `default_model`, `fallback_model` and
+`available_models` are checked against the Bedrock catalog at startup, not only the default entry's.
 
 **`credential_ref`** says where a provider's secret comes from; secrets are never written in the file, are held as
 `SecretStr`, and never appear in logs, `repr()`, error messages, `/chat/health` or the bootstrap payload.
@@ -113,7 +116,9 @@ still apply on top. Bare model ids belong to the default provider.
 > **Knowledge base embeddings.** `KB_EMBEDDING_MODEL` is a [model reference](#model-references). With `ENABLE_RAG=true`
 > its provider must support embeddings (only `bedrock` today), otherwise startup fails. A bare id belongs to the default
 > provider, so when the default is not Bedrock write `KB_EMBEDDING_MODEL=<bedrock provider id>:amazon.titan-embed-text-v2:0`.
-> The embedding client is only built when RAG is enabled, so a deployment without a knowledge base needs no Bedrock entry.
+> The embedding client is only built when RAG is enabled, or when a session/message `enable_rag` override could enable it
+> and the embeddings provider supports it; otherwise that override is rejected. A deployment without a knowledge base
+> therefore needs no Bedrock entry.
 
 #### Migrating from `AWS_*` and the global model variables (breaking change)
 

@@ -170,7 +170,7 @@ class TestProviderRegistry:
             ([ProviderConfig("bedrock", "bedrock"), ProviderConfig("bedrock", "bedrock")], "Duplicate"),
             ([ProviderConfig("Bad.Id", "bedrock")], "Invalid provider id"),
             ([ProviderConfig("a", "bedrock", default=True), ProviderConfig("b", "bedrock", default=True)], "Only one"),
-            ([ProviderConfig("a", "nope")], "unknown type 'nope'"),
+            ([ProviderConfig("a", "nope")], "default provider 'a' has type 'nope'"),
         ],
     )
     def test_invalid_provider_lists_fail(self, configs, message):
@@ -418,7 +418,7 @@ class TestConfigNormalization:
 
     @pytest.mark.parametrize("value", ["openai:gpt-4o", "bedrock:"])
     def test_unknown_or_empty_references_are_rejected(self, value):
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, ConfigurationError)):
             _chat_config(**provider_env(value))
 
     def test_dynamic_override_accepts_a_prefixed_model_id(self):

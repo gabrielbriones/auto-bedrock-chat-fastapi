@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from ..exceptions import ConfigurationError
-from .base import PROVIDER_ID_PATTERN, ChatModelParams, ModelCapabilities, ModelProvider, ModelRef, ProviderConfig
+from .base import (
+    PROVIDER_ID_PATTERN,
+    BaseModelProvider,
+    ChatModelParams,
+    ModelCapabilities,
+    ModelProfile,
+    ModelProvider,
+    ModelRef,
+    ProviderConfig,
+)
 from .loader import get_configured_providers
+
+logger = logging.getLogger(__name__)
 
 ProviderFactory = Callable[[ProviderConfig, Any], ModelProvider]
 """Builds an adapter from its declaration and the app settings (a ``ChatConfig``, or ``None``)."""
@@ -62,6 +74,21 @@ def default_provider_config() -> ProviderConfig:
     return next(config for config in configs if config.id == default_id)
 
 
+_warned_unavailable: set[str] = set()
+
+
+def _warn_unavailable(config: ProviderConfig) -> None:
+    """Log once per provider id: the registry is rebuilt often, the problem is not new each time."""
+    if config.id not in _warned_unavailable:
+        _warned_unavailable.add(config.id)
+        logger.warning(
+            "LLM provider '%s' (type '%s') is unavailable: no adapter for that type is installed yet. "
+            "The other providers keep working.",
+            config.id,
+            config.type,
+        )
+
+
 def _default_provider_id(configs: Sequence[ProviderConfig]) -> str:
     defaults = [config.id for config in configs if config.default]
     if len(defaults) > 1:
@@ -75,6 +102,38 @@ def normalize_model_key(value: ModelLike, configs: Sequence[ProviderConfig] | No
     default_id = _default_provider_id(configs)
     ref = ModelRef.parse(value, default_provider_id=default_id, provider_ids={config.id for config in configs})
     return ref.key(default_id)
+
+
+class UnavailableProvider(BaseModelProvider):
+    """Placeholder for an entry whose provider type has no adapter: unusable, but it does not break the others."""
+
+    available = False
+
+    def __init__(self, config: ProviderConfig, available_types: Sequence[str]):
+        super().__init__(config)
+        self.type = config.type
+        self._available_types = list(available_types)
+
+    def _unavailable(self) -> ConfigurationError:
+        return ConfigurationError(
+            f"Provider '{self.id}' (type '{self.type}') is unavailable: no adapter for that type is installed yet "
+            f"(available types: {self._available_types}). Use a model of another provider."
+        )
+
+    def build_chat_model(self, ref: ModelRef, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
+        raise self._unavailable()
+
+    def build_embeddings(self, ref: ModelRef) -> Any:
+        raise self._unavailable()
+
+    def list_models(self) -> list[ModelProfile]:
+        return []
+
+    def capabilities(self, ref: ModelRef) -> ModelCapabilities:
+        return ModelCapabilities()
+
+    async def health(self, ref: ModelRef) -> None:
+        raise self._unavailable()
 
 
 class ProviderRegistry:
@@ -96,7 +155,12 @@ class ProviderRegistry:
 
     @classmethod
     def from_configs(cls, configs: Sequence[ProviderConfig], settings: Any = None) -> "ProviderRegistry":
-        """Build adapters with the factory registered for each entry's ``type``."""
+        """Build adapters with the factory registered for each entry's ``type``.
+
+        An entry whose type has no adapter yet (e.g. ``openai`` before its adapter ships) does not break the
+        others: it is registered as unavailable, with a warning, and fails clearly only when it is used. The
+        default provider must be usable, because bare model ids belong to it.
+        """
         if not configs:
             raise ConfigurationError("At least one LLM provider is required")
         default_id = _default_provider_id(configs)
@@ -104,9 +168,14 @@ class ProviderRegistry:
         for config in configs:
             factory = _PROVIDER_TYPES.get(config.type)
             if factory is None:
-                raise ConfigurationError(
-                    f"Provider '{config.id}' has unknown type '{config.type}' (known: {sorted(_PROVIDER_TYPES)})"
-                )
+                if config.id == default_id:
+                    raise ConfigurationError(
+                        f"The default provider '{config.id}' has type '{config.type}', which has no adapter yet "
+                        f"(available: {sorted(_PROVIDER_TYPES)}). Make a provider of an available type the default."
+                    )
+                _warn_unavailable(config)
+                providers.append(UnavailableProvider(config, sorted(_PROVIDER_TYPES)))
+                continue
             providers.append(factory(config, settings))
         return cls(providers, default_id)
 

@@ -195,6 +195,9 @@ class BedrockProvider(BaseModelProvider):
         except ImportError as exc:  # pragma: no cover - langchain-aws is a required dependency
             raise ImportError("langchain-aws is required. Install with: pip install langchain-aws") from exc
 
+        # A bare id belongs to this entry's default_region inference profile. ChatConfig only resolves
+        # the default provider's ids, so a model on another entry (e.g. a title model) is resolved here.
+        ref = ModelRef(ref.provider_id, resolve_model_region(ref.model_id, self._default_region))
         kwargs = self.chat_model_kwargs(ref, params)
         # Never log the full kwargs: explicit AWS credentials may be present here.
         logger.debug(

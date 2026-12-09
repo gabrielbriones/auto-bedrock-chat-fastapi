@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
+from autolangchat.exceptions import ConfigurationError
 from tests.provider_settings import provider_env
 
 
@@ -178,7 +179,7 @@ class TestModelProfileRestriction:
     the server refuses to start (ChatConfig construction raises) otherwise."""
 
     def test_unknown_model_id_rejected_at_construction(self):
-        with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
+        with pytest.raises(ConfigurationError, match="not a recognized Bedrock model profile"):
             _load_config(**provider_env("not-a-real-model"))
 
     def test_known_model_id_accepted(self):
@@ -186,11 +187,11 @@ class TestModelProfileRestriction:
         assert config.model_id == "us.anthropic.claude-opus-4-8"
 
     def test_unknown_fallback_model_rejected_at_construction(self):
-        with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
+        with pytest.raises(ConfigurationError, match="not a recognized Bedrock model profile"):
             _load_config(**provider_env(fallback_model="not-a-real-model"))
 
     def test_unknown_available_models_entry_rejected_at_construction(self):
-        with pytest.raises(ValidationError, match="unrecognized model id"):
+        with pytest.raises(ConfigurationError, match="unrecognized model id"):
             _load_config(**provider_env(available_models=["us.anthropic.claude-sonnet-5", "not-a-real-model"]))
 
     def test_get_available_models_for_ui_includes_display_names(self):

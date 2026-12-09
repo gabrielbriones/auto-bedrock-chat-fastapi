@@ -14,7 +14,7 @@ from pydantic import ValidationError
 
 from autolangchat.config import ChatConfig, load_config, validate_config
 from autolangchat.exceptions import ConfigurationError
-from autolangchat.model_capabilities import build_bedrock_kwargs
+from autolangchat.model_capabilities import build_bedrock_kwargs, get_max_output_tokens
 from autolangchat.providers import (
     BaseModelProvider,
     ChatModelParams,
@@ -29,7 +29,9 @@ from autolangchat.providers import (
 )
 from autolangchat.providers.registry import _PROVIDER_TYPES
 
-BEDROCK = {"id": "bedrock", "type": "bedrock", "label": "Bedrock", "region": "us-east-1", "default_model": "m1"}
+SONNET = "us.anthropic.claude-sonnet-5"
+OPUS = "us.anthropic.claude-opus-4-8"
+BEDROCK = {"id": "bedrock", "type": "bedrock", "label": "Bedrock", "region": "us-east-1", "default_model": SONNET}
 REAL_BEDROCK = BEDROCK | {"default_model": "us.anthropic.claude-sonnet-5"}
 COMPAT = {
     "id": "local",
@@ -59,7 +61,7 @@ class TestParsing:
     def test_bedrock_and_openai_compatible_entries_load(self, monkeypatch):
         monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
         configs = _parse(
-            {**BEDROCK, "default_region": "EU", "available_models": ["m1", "m2"], "fallback_model": "m2"}, COMPAT
+            {**BEDROCK, "default_region": "EU", "available_models": [SONNET, OPUS], "fallback_model": OPUS}, COMPAT
         )
 
         bedrock, local = configs
@@ -69,8 +71,8 @@ class TestParsing:
             "us-east-1",
             "eu",
         )
-        assert bedrock.available_models == ("m1", "m2")
-        assert bedrock.fallback_model == "m2"
+        assert bedrock.available_models == (SONNET, OPUS)
+        assert bedrock.fallback_model == OPUS
         assert bedrock.credential is None
         assert (local.base_url, local.verify_ssl, local.credential.get_secret_value()) == (
             "http://localhost:8000/v1",
@@ -292,7 +294,7 @@ class TestChatConfigFromTheDefaultProvider:
         assert not hasattr(config, "get_aws_config")
 
     def test_bedrock_models_are_checked_against_the_catalog(self, monkeypatch):
-        with pytest.raises(ValidationError, match="not a recognized Bedrock model profile"):
+        with pytest.raises(ConfigurationError, match="not a recognized Bedrock model profile"):
             _chat_config(monkeypatch, {**BEDROCK, "default_model": "not-a-real-model"})
 
     def test_other_provider_types_have_no_catalog_yet(self, monkeypatch):
@@ -587,3 +589,129 @@ class TestEnvCredentialFromDotenv:
         assert active_provider_configs()[0].credential.get_secret_value() == "first"
         env_file.write_text(f"AUTOCHAT_PROVIDERS={json.dumps([COMPAT])}\nXMG_LOCAL_KEY=second-key\n", encoding="utf-8")
         assert active_provider_configs()[0].credential.get_secret_value() == "second-key"
+
+
+SECONDARY = {**BEDROCK, "id": "secondary", "region": "eu-west-1", "default_region": "eu", "default": False}
+
+
+class TestPullRequestReviewRound:
+    """Copilot review of PR 241: secondary providers, unavailable adapters, RAG overrides, per-entry catalogs."""
+
+    @pytest.fixture
+    def two_bedrock(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"default": True}, SECONDARY]))
+        monkeypatch.setenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES", "true")
+        return ChatConfig()
+
+    # 1: provider-qualified models resolve their limits through their own provider
+    def test_a_provider_qualified_model_has_truncation_thresholds_and_output_cap(self, two_bedrock):
+        valid, rejected = two_bedrock.validate_overrides({"model_id": f"secondary:{SONNET}"})
+        assert rejected == [] and valid["model_id"] == f"secondary:{SONNET}"
+        effective = two_bedrock.model_copy(update=valid)
+        assert effective.single_msg_length_threshold == two_bedrock.single_msg_length_threshold
+        assert effective.history_total_length_threshold > 0
+
+    def test_the_max_tokens_cap_applies_to_a_provider_qualified_model(self, two_bedrock):
+        cap = get_max_output_tokens(SONNET)
+        valid, rejected = two_bedrock.validate_overrides({"model_id": f"secondary:{SONNET}", "max_tokens": cap + 1})
+        assert "max_tokens" not in valid and any("exceeds model" in reason for reason in rejected)
+
+    # 2: an entry without an adapter doesn't break the others
+    def test_an_entry_without_an_adapter_is_unavailable_not_fatal(self, monkeypatch, caplog):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"default": True}, COMPAT]))
+        with caplog.at_level(logging.WARNING):
+            registry = get_provider_registry()
+        assert registry.ids == ["bedrock", "local"] and registry.default_id == "bedrock"
+        assert registry.capabilities(SONNET).tool_calling is True  # Bedrock keeps working
+        assert "provider 'local'" in caplog.text.lower() or "'local'" in caplog.text
+        assert registry.describe() == [{"id": "bedrock", "label": "Bedrock"}, {"id": "local", "label": "Local"}]
+        with pytest.raises(ConfigurationError, match="Provider 'local'.*unavailable"):
+            registry.build_chat_model("local:llama", ChatModelParams())
+        with pytest.raises(ConfigurationError, match="unavailable"):
+            registry.build_embeddings("local:llama")
+
+    def test_an_unavailable_default_provider_fails_startup(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([{**COMPAT, "default": True}, REAL_BEDROCK]))
+        with pytest.raises(ConfigurationError, match="default provider 'local' has type 'openai_compatible'"):
+            get_provider_registry()
+
+    # 3: an enable_rag override needs a client that can serve it
+    def test_the_embedding_client_exists_when_an_override_could_enable_rag(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        monkeypatch.setenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES", "true")
+        assert ChatConfig().embeddings_available() is True
+        valid, rejected = ChatConfig().validate_overrides({"enable_rag": True})
+        assert valid == {"enable_rag": True} and rejected == []
+
+    def test_an_enable_rag_override_is_rejected_when_embeddings_are_unavailable(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK | {"default": True}, COMPAT]))
+        monkeypatch.setenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES", "true")
+        monkeypatch.setenv("KB_EMBEDDING_MODEL", "local:embed-model")
+        config = ChatConfig()
+        valid, rejected = config.validate_overrides({"enable_rag": True})
+        assert valid == {} and any("no embeddings support" in reason for reason in rejected)
+        assert config.validate_overrides({"enable_rag": False}) == ({"enable_rag": False}, [])
+
+    def test_the_plugin_builds_the_client_for_a_possible_override_only(self, monkeypatch, tmp_path):
+        from fastapi import FastAPI
+
+        from autolangchat.plugin import AutoLangChatPlugin
+
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+
+        def client_for(**env):
+            for name, value in env.items():
+                monkeypatch.setenv(name, value)
+            with patch("autolangchat.plugin.validate_config"), patch("autolangchat.rag.bedrock_embeddings.boto3"):
+                return AutoLangChatPlugin(FastAPI(), ChatConfig()).embedding_client
+
+        assert client_for() is None  # RAG off, overrides off: nothing could use it
+        assert client_for(AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES="true") is not None
+        monkeypatch.delenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES")
+        assert (
+            client_for(ENABLE_RAG="true", KB_ALLOW_EMPTY="true", KB_DATABASE_PATH=str(tmp_path / "kb.db")) is not None
+        )
+
+    # 4: a secondary provider's default_region applies to the models it builds
+    def test_a_secondary_providers_default_region_prefixes_its_bare_models(self, two_bedrock):
+        provider = get_provider_registry(two_bedrock).get("secondary")
+        bare = "anthropic.claude-sonnet-5"
+        with patch("langchain_aws.ChatBedrockConverse") as chat_model:
+            provider.build_chat_model(ModelRef("secondary", bare), ChatModelParams(max_tokens=60))
+        assert chat_model.call_args.kwargs["model"] == f"eu.{bare}"
+        assert chat_model.call_args.kwargs["region_name"] == "eu-west-1"
+
+    def test_an_already_prefixed_or_profileless_model_is_left_alone(self, two_bedrock):
+        provider = get_provider_registry(two_bedrock).get("secondary")
+        for model_id in (f"us.{'anthropic.claude-sonnet-5'}", "meta.llama3-3-70b-instruct-v1:0"):
+            with patch("langchain_aws.ChatBedrockConverse") as chat_model:
+                provider.build_chat_model(ModelRef("secondary", model_id), ChatModelParams())
+            assert chat_model.call_args.kwargs["model"] == model_id
+
+    # 5: every entry's models are checked against its own catalog
+    @pytest.mark.parametrize(
+        "extra,message",
+        [
+            ({"default_model": "not-a-real-model"}, "'secondary': default_model 'not-a-real-model'"),
+            ({"fallback_model": "also-bad"}, "'secondary': fallback_model 'also-bad'"),
+            ({"available_models": [SONNET, "bad-one"]}, "'secondary': available_models.*bad-one"),
+            ({"default_model": "secondary:"}, "default_model"),
+        ],
+    )
+    def test_a_secondary_entrys_models_must_be_cataloged(self, extra, message):
+        with pytest.raises(ConfigurationError, match=message):
+            _parse(BEDROCK | {"default": True}, SECONDARY | extra)
+
+    def test_provider_qualified_and_non_bedrock_models_are_checked_against_the_right_catalog(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        configs = _parse(
+            BEDROCK | {"default": True, "available_models": [f"bedrock:{SONNET}", f"secondary:{OPUS}"]},
+            SECONDARY,
+            COMPAT | {"fallback_model": "whatever-the-endpoint-serves"},
+        )
+        assert [c.id for c in configs] == ["bedrock", "secondary", "local"]
+        with pytest.raises(ConfigurationError, match="available_models"):
+            _parse(BEDROCK | {"available_models": ["secondary:not-a-real-model"]}, SECONDARY)

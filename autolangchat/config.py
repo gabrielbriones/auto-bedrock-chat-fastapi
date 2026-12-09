@@ -42,6 +42,7 @@ from .providers.base import ModelRef
 from .providers.loader import require_configured_providers, validate_provider_credentials
 from .providers.registry import (
     active_provider_configs,
+    capabilities_for,
     default_provider_config,
     get_provider_registry,
     normalize_model_key,
@@ -1969,6 +1970,11 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         """
         self._invocable_model_ids = model_ids
 
+    def embeddings_available(self) -> bool:
+        """Whether the provider of ``kb_embedding_model`` can serve embeddings (the knowledge base needs them)."""
+        provider, _ref = get_provider_registry(self).provider_for(self.kb_embedding_model)
+        return bool(provider.supports_embeddings)
+
     def get_available_models(self) -> List[str]:
         """Model IDs to offer in the settings sidebar's model_id dropdown.
 
@@ -2088,11 +2094,17 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         model with a smaller context window gets a proportionally smaller
         absolute char budget, and a model with a larger one gets a larger
         budget -- entirely determined by the selected model, not a
-        hardcoded default (XMGPLAT-11175). ``model_id`` is guaranteed to be
-        a key in ``_PROFILES`` with a ``max_input_tokens`` entry (enforced
-        by ``validate_model_id_is_supported``).
+        hardcoded default (XMGPLAT-11175). ``model_id`` may be provider-qualified
+        (``provider_id:model_id``), so the limit comes from the model's own
+        provider (Bedrock: ``_PROFILES``), which is guaranteed to know the model
+        and its ``max_input_tokens`` for catalogued Bedrock ids (enforced by
+        ``validate_model_id_is_supported``).
         """
-        max_input_tokens = _PROFILES[self.model_id]["max_input_tokens"]
+        max_input_tokens = capabilities_for(self.model_id, self).max_input_tokens
+        if max_input_tokens is None:
+            raise ConfigurationError(
+                f"The context window of model '{self.model_id}' is unknown, so truncation thresholds can't be derived"
+            )
         return round(fraction * max_input_tokens)
 
     @property
@@ -2211,6 +2223,11 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
                 continue
 
             error = self._validate_override_value(key, value, effective_model_id=effective_model_id)
+            if not error and key == "enable_rag" and value is True and not self.embeddings_available():
+                error = (
+                    "enable_rag can't be turned on: the provider of KB_EMBEDDING_MODEL "
+                    f"'{self.kb_embedding_model}' has no embeddings support"
+                )
             if error:
                 rejection_reasons.append(error)
                 continue
@@ -2246,7 +2263,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             if value <= 0:
                 return "max_tokens must be greater than 0"
             if effective_model_id:
-                model_cap = _PROFILES.get(effective_model_id, {}).get("max_output_tokens")
+                model_cap = capabilities_for(effective_model_id).max_output_tokens
                 if model_cap is not None and value > model_cap:
                     return f"max_tokens ({value}) exceeds model '{effective_model_id}' max_output_tokens ({model_cap})"
         elif key == "top_p":

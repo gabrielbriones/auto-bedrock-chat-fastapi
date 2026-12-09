@@ -295,10 +295,12 @@ class AutoLangChatPlugin:
 
         # Initialize components
         self.session_manager = ChatSessionManager(self.config)
-        # The knowledge base is the only user of embeddings; validate_config() has
-        # already checked that its provider supports them when RAG is enabled.
+        # The knowledge base is the only user of embeddings; validate_config() has already checked that
+        # its provider supports them when RAG is enabled. With RAG off, the client is still built when a
+        # session/message ``enable_rag`` override could turn it on (and the provider can serve embeddings);
+        # otherwise ``ChatConfig.validate_overrides`` rejects that override.
         self.embedding_client = None
-        if self.config.enable_rag:
+        if self.config.enable_rag or (self.config.enable_dynamic_overrides and self.config.embeddings_available()):
             self.embedding_client = get_provider_registry(self.config).build_embeddings(self.config.kb_embedding_model)
 
         # Admin-managed skill store. Like the user-settings store, the backend
