@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
 from ..context_budget import family_for_model
-from ..model_capabilities import get_model_profile
+from ..exceptions import ConfigurationError
+from ..providers import find_profile_for
 
 UsagePurpose = Literal["chat", "summarization", "retry", "title", "embedding"]
 
@@ -187,7 +188,11 @@ class UsageLedger:
         if not calls:
             return None
         latest = calls[-1]
-        window = get_model_profile(latest.model_id).get("max_input_tokens")
-        if not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+        try:
+            profile = find_profile_for(latest.model_id)
+        except (ValueError, ConfigurationError):
+            profile = None
+        window = profile.max_input_tokens if profile else None
+        if window is None:
             return None
         return {"used_tokens": latest.input_tokens + latest.output_tokens, "max_tokens": window}

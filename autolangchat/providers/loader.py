@@ -182,43 +182,59 @@ def parse_provider_configs(data: Any) -> list[ProviderConfig]:
     return configs
 
 
+def _catalog_adapters(configs: list[ProviderConfig]) -> dict[str, Any]:
+    """Adapters used only to read model catalogs, by provider id; types without an adapter have no catalog."""
+    from .registry import _PROVIDER_TYPES  # deferred: the registry imports this module
+
+    adapters: dict[str, Any] = {}
+    for config in configs:
+        factory = _PROVIDER_TYPES.get(config.type)
+        if factory is None:
+            continue
+        try:
+            adapters[config.id] = factory(config, None)
+        except ConfigurationError:
+            continue  # reported, with the entry's settings, when the registry is built
+    return adapters
+
+
 def _validate_model_catalogs(configs: list[ProviderConfig]) -> None:
-    """Every entry's model fields must be known to that entry's provider catalog, not just the default's.
+    """Every entry's model fields must be in the catalog of their own provider, not just the default's.
 
-    Only Bedrock has a catalog today (the langchain-aws profiles); other types
-    are accepted until their catalogs land (XMGPLAT-12420). A model may be
-    written ``provider_id:model_id``; it is checked against the catalog of the
-    provider it names.
+    A model may be written ``provider_id:model_id``; it is checked against the
+    catalog of the provider it names. A ``fallback_model`` must belong to the
+    entry's own provider. Models of a provider type with no adapter yet are
+    accepted (that provider fails clearly when it is used).
     """
-    from ..model_capabilities import _PROFILES  # deferred: model_capabilities imports config
+    adapters = _catalog_adapters(configs)
+    ids = {config.id for config in configs}
 
-    if not _PROFILES:
-        return
-    types = {config.id: config.type for config in configs}
-    ids = set(types)
-
-    def unknown(config: ProviderConfig, value: str) -> bool:
+    def problem(config: ProviderConfig, value: str) -> str | None:
         try:
             ref = ModelRef.parse(value, default_provider_id=config.id, provider_ids=ids)
         except ValueError:
-            return True
-        return types[ref.provider_id] == "bedrock" and ref.model_id not in _PROFILES
+            return "is not a valid model reference"
+        adapter = adapters.get(ref.provider_id)
+        if adapter is None or adapter.accepts_model(ref):
+            return None
+        return f"is not a recognized {adapter.catalog_label}"
 
     for config in configs:
-        if config.type != "bedrock":
-            continue
-        hint = "see langchain_aws.data._profiles._PROFILES for the supported set"
         for field_name, value in (("default_model", config.default_model), ("fallback_model", config.fallback_model)):
-            if value and unknown(config, value):
+            reason = problem(config, value) if value else None
+            if reason:
+                raise ConfigurationError(f"LLM provider {config.id!r}: {field_name} '{value}' {reason}. {DOCS_HINT}")
+        if config.fallback_model:
+            owner = ModelRef.parse(config.fallback_model, default_provider_id=config.id, provider_ids=ids).provider_id
+            if owner != config.id:
                 raise ConfigurationError(
-                    f"LLM provider {config.id!r}: {field_name} '{value}' is not a recognized Bedrock model profile "
-                    f"({hint}). {DOCS_HINT}"
+                    f"LLM provider {config.id!r}: fallback_model '{config.fallback_model}' belongs to provider "
+                    f"{owner!r}; the fallback must be a model of the same provider. {DOCS_HINT}"
                 )
-        bad = [value for value in config.available_models if unknown(config, value)]
+        bad = [value for value in config.available_models if problem(config, value)]
         if bad:
             raise ConfigurationError(
-                f"LLM provider {config.id!r}: available_models contains unrecognized model id(s): {bad} ({hint}). "
-                f"{DOCS_HINT}"
+                f"LLM provider {config.id!r}: available_models contains unrecognized model id(s): {bad}. {DOCS_HINT}"
             )
 
 

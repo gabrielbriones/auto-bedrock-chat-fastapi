@@ -19,6 +19,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from pydantic import SecretStr
 
+from ..defaults import DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
 from ..exceptions import ConfigurationError
 
 # Provider ids are persisted next to model ids, so they are restricted to
@@ -90,16 +91,73 @@ class ModelCapabilities:
     prompt_caching: bool = False
 
 
+def _is_positive_number(value: Any, kind: type | tuple[type, ...]) -> bool:
+    return isinstance(value, kind) and not isinstance(value, bool) and value > 0
+
+
+@dataclass(frozen=True)
+class ModelPricing:
+    """Price of a model per million tokens."""
+
+    input_per_million: float
+    output_per_million: float
+    currency: str = "USD"
+
+    def __post_init__(self) -> None:
+        for name in ("input_per_million", "output_per_million"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"{name} must be a non-negative number, got {value!r}")
+
+
 @dataclass(frozen=True)
 class ModelProfile:
-    """One catalog entry returned by :meth:`ModelProvider.list_models`.
+    """Provider-neutral description of one model: what it accepts and the limits derived from it.
 
-    Minimal until XMGPLAT-12420 defines the full provider-neutral profile.
+    Returned by :meth:`ModelProvider.list_models` / :meth:`ModelProvider.get_profile`. A model its
+    provider has no profile for gets :meth:`ModelProvider.default_profile` (``is_default=True``): the
+    field defaults below plus ``max_input_tokens=DEFAULT_MAX_INPUT_TOKENS_UNKNOWN``, documented in
+    ``docs/wiki/configuration.md`` ("Model profiles").
+
+    ``family`` is the raw model-family key (``"anthropic"``) used for chars-per-token ratios;
+    ``chars_per_token`` overrides those ratios for every content kind. ``None`` token limits mean
+    unknown: the output cap is then not clamped.
     """
 
     ref: ModelRef
-    name: str
-    capabilities: ModelCapabilities
+    name: str = ""
+    family: str = ""
+    max_input_tokens: int | None = None
+    max_output_tokens: int | None = None
+    supports_temperature: bool = True
+    supports_top_p: bool = True
+    tool_calling: bool = True
+    reasoning: bool = False
+    prompt_caching: bool = False
+    chars_per_token: float | None = None
+    pricing: ModelPricing | None = None
+    is_default: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", self.ref.model_id)
+        object.__setattr__(self, "family", (self.family or "").lower())
+        for name in ("max_input_tokens", "max_output_tokens"):
+            value = getattr(self, name)
+            if value is not None and not _is_positive_number(value, int):
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if self.chars_per_token is not None and not _is_positive_number(self.chars_per_token, (int, float)):
+            raise ValueError(f"chars_per_token must be a positive number, got {self.chars_per_token!r}")
+
+    @property
+    def capabilities(self) -> ModelCapabilities:
+        return ModelCapabilities(
+            tool_calling=self.tool_calling,
+            temperature=self.supports_temperature,
+            max_input_tokens=self.max_input_tokens,
+            max_output_tokens=self.max_output_tokens,
+            prompt_caching=self.prompt_caching,
+        )
 
 
 @dataclass(frozen=True)
@@ -175,6 +233,15 @@ class ModelProvider(Protocol):
     def list_models(self) -> list[ModelProfile]:
         """The static model catalog of this provider."""
 
+    def get_profile(self, ref: ModelRef) -> ModelProfile | None:
+        """The catalog profile of ``ref``, or ``None`` when this provider has none."""
+
+    def default_profile(self, ref: ModelRef) -> ModelProfile:
+        """Conservative profile (``is_default=True``) for a model :meth:`get_profile` doesn't know."""
+
+    def accepts_model(self, ref: ModelRef) -> bool:
+        """Whether ``ref`` may be configured or selected (checked by the config validators)."""
+
     async def discover_models(self) -> set[str] | None:
         """Model ids invocable with the current credentials, or ``None`` when that can't be determined."""
 
@@ -205,6 +272,40 @@ class BaseModelProvider:
     def __init__(self, config: ProviderConfig):
         self.id = config.id
         self.label = config.label or config.id
+
+    @property
+    def catalog_label(self) -> str:
+        """How validation errors name this provider's catalog ("... is not a recognized <catalog_label>")."""
+        return f"model of provider '{self.id}'"
+
+    def list_models(self) -> list[ModelProfile]:
+        return []
+
+    def get_profile(self, ref: ModelRef) -> ModelProfile | None:
+        return next((profile for profile in self.list_models() if profile.ref.model_id == ref.model_id), None)
+
+    def default_profile(self, ref: ModelRef) -> ModelProfile:
+        # Adapters that only implement capabilities() still get their known limits.
+        caps = self.capabilities(ref)
+        return ModelProfile(
+            ref=ref,
+            max_input_tokens=caps.max_input_tokens or DEFAULT_MAX_INPUT_TOKENS_UNKNOWN,
+            max_output_tokens=caps.max_output_tokens,
+            supports_temperature=caps.temperature,
+            supports_top_p=caps.temperature,
+            tool_calling=caps.tool_calling,
+            prompt_caching=caps.prompt_caching,
+            is_default=True,
+        )
+
+    def accepts_model(self, ref: ModelRef) -> bool:
+        """Models of the catalog; any model while the provider declares none."""
+        models = self.list_models()
+        return not models or any(profile.ref.model_id == ref.model_id for profile in models)
+
+    def capabilities(self, ref: ModelRef) -> ModelCapabilities:
+        profile = self.get_profile(ref)
+        return profile.capabilities if profile else ModelCapabilities()
 
     def build_embeddings(self, ref: ModelRef) -> Any:
         raise ConfigurationError(f"Provider '{self.id}' (type '{self.type}') does not support embeddings")

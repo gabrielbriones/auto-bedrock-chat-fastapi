@@ -13,6 +13,8 @@ set fail the turn with a Bedrock ``ValidationException``.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from autolangchat.config import ChatConfig
@@ -24,6 +26,7 @@ from autolangchat.model_capabilities import (
     get_prompt_cache_max_checkpoints,
     get_prompt_cache_max_tokens,
     get_prompt_cache_min_tokens,
+    has_model_profile,
     supports_prompt_cache_ttl,
     supports_prompt_caching,
     supports_temperature,
@@ -55,6 +58,21 @@ class TestGetModelProfile:
 
     def test_unknown_model_returns_empty_dict(self):
         assert get_model_profile("nope.not-a-model") == {}
+
+    def test_has_model_profile_follows_the_region_prefix_fallback(self):
+        with patch("autolangchat.model_capabilities._PROFILES", FAKE_PROFILES):
+            assert has_model_profile("vendor.prefixed-only")
+            assert has_model_profile("us.vendor.bare-only")
+            assert not has_model_profile("vendor.unknown")
+
+    def test_only_the_bedrock_adapter_imports_the_langchain_aws_profile_table(self):
+        package = Path(__file__).resolve().parents[1] / "autolangchat"
+        importers = {
+            path.relative_to(package).as_posix()
+            for path in package.rglob("*.py")
+            if re.search(r"^\s*from langchain_aws\.data\._profiles import", path.read_text(), re.MULTILINE)
+        }
+        assert importers == {"providers/bedrock_profiles.py"}
 
     def test_prefixed_id_falls_back_to_bare_profile(self):
         # The inference-profile retry in llm_call_node builds a "us."-prefixed

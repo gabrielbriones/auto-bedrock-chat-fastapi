@@ -44,7 +44,7 @@ from .model_capabilities import (
     get_prompt_cache_min_tokens,
     supports_prompt_cache_ttl,
 )
-from .providers import capabilities_for
+from .providers import capabilities_for, get_catalog_registry
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,14 @@ logger = logging.getLogger(__name__)
 SYSTEM_PREFIX_CHARS_KEY = "cache_prefix_chars"
 
 DEFAULT_PROMPT_CACHE_TTL = "5m"
+
+
+def _provider_model_id(model_id: str) -> str:
+    """``model_id`` without its provider prefix, as the Bedrock cachePoint limit tables are keyed."""
+    try:
+        return get_catalog_registry().resolve(model_id).model_id
+    except ValueError:
+        return model_id
 
 
 def prompt_caching_active(chat_config: Any, model_id: Optional[str]) -> bool:
@@ -72,7 +80,7 @@ def cache_point_block(model_id: str, ttl: Optional[str]) -> Dict[str, Any]:
     """
     cache_point: Dict[str, Any] = {"type": "default"}
     if ttl and ttl != DEFAULT_PROMPT_CACHE_TTL:
-        if supports_prompt_cache_ttl(model_id, ttl):
+        if supports_prompt_cache_ttl(_provider_model_id(model_id), ttl):
             cache_point["ttl"] = ttl
         else:
             logger.debug("Model %s doesn't support prompt-cache ttl=%s; using the 5m default", model_id, ttl)
@@ -148,15 +156,16 @@ def apply_cache_points(
     """
     from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
-    budget = get_prompt_cache_max_checkpoints(model_id)
-    min_tokens = get_prompt_cache_min_tokens(model_id) or 0
-    max_tokens = get_prompt_cache_max_tokens(model_id)
+    bedrock_model_id = _provider_model_id(model_id)
+    budget = get_prompt_cache_max_checkpoints(bedrock_model_id)
+    min_tokens = get_prompt_cache_min_tokens(bedrock_model_id) or 0
+    max_tokens = get_prompt_cache_max_tokens(bedrock_model_id)
     if budget <= 0:
         return 0
 
     family = family_for_model(model_id)
     cache_point = cache_point_block(model_id, ttl)
-    tool_results_cacheable = bool(get_model_profile(model_id).get("prompt_cache_tool_results", True))
+    tool_results_cacheable = bool(get_model_profile(bedrock_model_id).get("prompt_cache_tool_results", True))
     bound_tools = tools if tools and capabilities_for(model_id).tool_calling else None
     prefix_tokens = estimate_tool_schema_tokens(bound_tools, family=family) if bound_tools else 0
     placed = 0

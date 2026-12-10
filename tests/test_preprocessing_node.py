@@ -559,9 +559,9 @@ class TestArchivePassToolMessages:
         sizes: Dict[str, List[int]] = {"preprocess": [], "spill": []}
 
         def spy(where):
-            def estimate(message, family=None):
+            def estimate(message, family=None, ratio=None):
                 sizes[where].append(len(str(message)))
-                return estimate_message_parts(message, family)
+                return estimate_message_parts(message, family, ratio)
 
             return estimate
 

@@ -128,11 +128,13 @@ Every LLM client is built by a provider adapter, never by the calling code. `aut
 | Piece              | Role                                                                                                               |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------ |
 | `ModelRef`         | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider           |
+| `ModelProfile`     | Provider-neutral description of one model: limits, capabilities, model family, chars/token override, pricing       |
 | `ModelProvider`    | Adapter protocol (below)                                                                                           |
 | `ProviderRegistry` | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                |
 | `loader.py`        | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s |
 | `credentials.py`   | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                         |
 | `bedrock.py`       | `BedrockProvider`, the only adapter today                                                                          |
+| `bedrock_profiles.py` | The only importer of `langchain_aws.data._profiles` (the Bedrock profile table)                                 |
 
 Callers go through the registry: the chat graph (`_build_llm`, including the summarizer), the conversation
 titler, the `/chat/health` probe, the feedback synthesizer, the KB embeddings client, model discovery and
@@ -151,7 +153,10 @@ without embeddings support (`supports_embeddings`; only Bedrock today).
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
 | `build_chat_model(ref, params, tools)` | LangChain chat model (`ainvoke`/`astream`). Drop parameters the model rejects; bind `tools` only if supported     |
 | `build_embeddings(ref)`                | Client exposing `generate_embedding` / `generate_embeddings_batch`                                                |
-| `list_models()`                        | Static catalog as `ModelProfile`s (minimal until the provider-neutral profile lands)                              |
+| `list_models()`                        | Static catalog as `ModelProfile`s                                                                                 |
+| `get_profile(ref)`                     | The catalog profile of `ref`, or `None` when the provider has none                                                |
+| `default_profile(ref)`                 | Conservative profile (`is_default=True`) for a model without one (see [Model profiles](configuration.md#model-profiles)) |
+| `accepts_model(ref)`                   | Whether `ref` may be configured or selected; checked by the config validators against the model's own provider    |
 | `discover_models()`                    | Model ids invocable with the current credentials, or `None` when unknown (never raises)                           |
 | `capabilities(ref)`                    | `ModelCapabilities`: tool calling, temperature, max input/output tokens, prompt caching; defaults for unknown ids |
 | `health(ref)`                          | Minimal request; raise when the provider can't serve it                                                           |
@@ -163,10 +168,38 @@ without embeddings support (`supports_embeddings`; only Bedrock today).
 Adapters only report `prompt_caching=True` when they accept Converse `cachePoint` blocks, so other providers
 never receive them.
 
+### Model profiles and catalogs
+
+Model metadata is read only through the model's own provider, keyed by `ModelRef`, so the same model id on two
+providers has two independent profiles:
+
+- `profile_for(model)` returns the catalog profile, or the provider's `default_profile()` for a model it has
+  none for. Used for limits: truncation thresholds (`ChatConfig._scaled_truncation_threshold`), the context
+  budget (max input/output tokens, model family, chars/token override), spill and artifact allowances.
+- `find_profile_for(model)` returns the catalog profile or `None`. Used where "unknown" must stay unknown: the
+  settings catalog (`name`, `supports_temperature`, `max_output_tokens`), the display name and the usage
+  ledger's context fill.
+- `model_is_cataloged(model)` backs the `model_id` / `fallback_model` / `available_models` validators and the
+  `model_id` override. The provider list loader runs the same check for every entry, and requires a
+  `fallback_model` to belong to the entry's own provider.
+- These lookups use `get_catalog_registry()`, which tolerates a default provider whose type has no adapter yet;
+  building models still requires a usable default (`get_provider_registry()`).
+
+The Bedrock adapter builds its profiles from the langchain-aws table plus the overrides in
+`model_capabilities.py` (`PROMPT_CACHE_PROFILES`, `CAPABILITY_OVERRIDES`). `model_capabilities.py` is part of the
+Bedrock adapter; only the adapter and the Bedrock-only `cachePoint` code in `prompt_caching.py` call it.
+Bedrock-only behaviour is skipped for other provider types: `default_region` resolution of bare ids, the
+inference-profile retry, `cachePoint` blocks and `ListFoundationModels` discovery (which never filters models of
+other providers out of the settings catalog). `validate_config()` logs a warning for each configured model whose
+provider has no profile for it.
+
 ### Adding a provider type
 
-1. Subclass `BaseModelProvider` (defaults for discovery, overflow detection, retry and usage) and implement
-   `build_chat_model`, `build_embeddings`, `list_models`, `capabilities` and `health`. Set `type`, and `supports_embeddings = True` only if `build_embeddings` works.
+1. Subclass `BaseModelProvider` (defaults for discovery, overflow detection, retry, usage, profile lookup,
+   default profiles and catalog acceptance) and implement `build_chat_model`, `build_embeddings`, `list_models`
+   and `health`; override `capabilities` only if it can't be derived from the catalog. Set `type`, and
+   `supports_embeddings = True` only if `build_embeddings` works. A provider with an empty catalog accepts any
+   model, with default limits.
 2. Resolve secrets with `resolve_credential(config.credential_ref)`; never log or return them.
 3. Register the factory: `register_provider_type("<type>", lambda config, settings: MyProvider(config, settings))`.
 4. Add the type's options to the entry schema in `loader.py` (`_ENTRY_TYPES`) if it needs any, then add an entry with that `type` to the provider list. Graph, handler and synthesizer code need no changes.

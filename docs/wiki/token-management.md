@@ -49,8 +49,8 @@ preprocess_messages(history)
 > (`AUTOCHAT_SINGLE_MSG_LENGTH_THRESHOLD`, `AUTOCHAT_SINGLE_MSG_TRUNCATION_TARGET`,
 > `AUTOCHAT_HISTORY_TOTAL_LENGTH_THRESHOLD`, `AUTOCHAT_HISTORY_MSG_LENGTH_THRESHOLD`,
 > `AUTOCHAT_HISTORY_MSG_TRUNCATION_TARGET`) are **no longer configurable**. They are
-> computed automatically from the default provider's `default_model`'s `max_input_tokens` (via
-> `langchain_aws.data._profiles`), scaled proportionally from the package's
+> computed automatically from the selected model's `max_input_tokens` (from its provider's
+> [model profile](configuration.md#model-profiles)), scaled proportionally from the package's
 > original defaults so a smaller-context model automatically gets a smaller
 > char budget instead of risking a Bedrock "Input is too long" overflow. To
 > change truncation behavior, change `default_model` (on the provider entry) instead — there is no

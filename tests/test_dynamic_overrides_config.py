@@ -142,9 +142,10 @@ class TestModelCatalog:
 
     def test_build_default_available_models_filters_and_sorts_tool_calling_profiles(self, monkeypatch):
         import autolangchat.config as config_module
+        import autolangchat.model_capabilities as bedrock_capabilities
 
         monkeypatch.setattr(
-            config_module,
+            bedrock_capabilities,
             "_PROFILES",
             {
                 "provider.zeta": {"tool_calling": True},
@@ -154,7 +155,12 @@ class TestModelCatalog:
             },
         )
 
-        assert config_module._build_default_available_models() == ["provider.alpha", "provider.zeta"]
+        # A profile without the flag counts as tool-calling, like supports_tool_calling().
+        assert config_module._build_default_available_models() == [
+            "provider.alpha",
+            "provider.unspecified",
+            "provider.zeta",
+        ]
 
     def test_grouped_models_put_current_provider_first_and_sort_models(self):
         config = _load_config(
@@ -238,10 +244,10 @@ class TestModelProfileRestriction:
         config = _load_config(
             **provider_env(available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-sonnet-4-6"])
         )
-        import autolangchat.config as cfg_mod
+        from autolangchat.providers.bedrock_profiles import BEDROCK_PROFILES
 
-        pinned = {**cfg_mod._PROFILES["us.anthropic.claude-sonnet-4-6"], "max_output_tokens": 64000}
-        with patch.dict(cfg_mod._PROFILES, {"us.anthropic.claude-sonnet-4-6": pinned}):
+        pinned = {**BEDROCK_PROFILES["us.anthropic.claude-sonnet-4-6"], "max_output_tokens": 64000}
+        with patch.dict(BEDROCK_PROFILES, {"us.anthropic.claude-sonnet-4-6": pinned}):
             ui_models = {m["id"]: m for m in config.get_available_models_for_ui()}
 
         assert ui_models["us.anthropic.claude-sonnet-5"]["max_output_tokens"] == 128000
@@ -381,10 +387,10 @@ class TestValidateOverridesValueValidation:
         to a model with a smaller cap. sonnet-4-6's real cap is pinned to 64000
         here because the catalog value drifts across langchain-aws releases."""
         config = self._enabled_config()
-        import autolangchat.config as cfg_mod
+        from autolangchat.providers.bedrock_profiles import BEDROCK_PROFILES
 
-        pinned = {**cfg_mod._PROFILES["us.anthropic.claude-sonnet-4-6"], "max_output_tokens": 64000}
-        with patch.dict(cfg_mod._PROFILES, {"us.anthropic.claude-sonnet-4-6": pinned}):
+        pinned = {**BEDROCK_PROFILES["us.anthropic.claude-sonnet-4-6"], "max_output_tokens": 64000}
+        with patch.dict(BEDROCK_PROFILES, {"us.anthropic.claude-sonnet-4-6": pinned}):
             valid, reasons = config.validate_overrides(
                 {"model_id": "us.anthropic.claude-sonnet-4-6", "max_tokens": 100000}
             )

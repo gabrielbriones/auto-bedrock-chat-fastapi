@@ -15,16 +15,18 @@ error and returns a region-prefixed id derived from the settings.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 from typing import Any
 
+from .. import model_capabilities
 from ..config import DEFAULT_MODEL_REGION, MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
 from ..exceptions import ConfigurationError
 from ..model_capabilities import (
-    _PROFILES,
     build_bedrock_kwargs,
     get_max_output_tokens,
     get_model_profile,
+    has_model_profile,
     supports_prompt_caching,
     supports_temperature,
     supports_tool_calling,
@@ -215,14 +217,41 @@ class BedrockProvider(BaseModelProvider):
         return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings, self._region), ref)
 
     def list_models(self) -> list[ModelProfile]:
-        return [
-            ModelProfile(
-                ref=ModelRef(self.id, model_id),
-                name=profile.get("name", model_id),
-                capabilities=self.capabilities(ModelRef(self.id, model_id)),
-            )
-            for model_id, profile in sorted(_PROFILES.items())
-        ]
+        return [self._profile(ModelRef(self.id, model_id)) for model_id in sorted(model_capabilities._PROFILES)]
+
+    @property
+    def catalog_label(self) -> str:
+        return "Bedrock model profile"
+
+    def get_profile(self, ref: ModelRef) -> ModelProfile | None:
+        return self._profile(ref) if has_model_profile(ref.model_id) else None
+
+    def default_profile(self, ref: ModelRef) -> ModelProfile:
+        return dataclasses.replace(super().default_profile(ref), family=split_model_id(ref.model_id)[1])
+
+    def accepts_model(self, ref: ModelRef) -> bool:
+        """Exact ids of the langchain-aws table (every id when the table is empty)."""
+        profiles = model_capabilities._PROFILES
+        return not profiles or ref.model_id in profiles
+
+    def _profile(self, ref: ModelRef) -> ModelProfile:
+        """The langchain-aws entry of ``ref`` merged with the cachePoint limits and ``CAPABILITY_OVERRIDES``."""
+        caps = self.capabilities(ref)
+        data = get_model_profile(ref.model_id)
+        return ModelProfile(
+            ref=ref,
+            # Exact id only: the other region spelling's name carries a different region suffix.
+            name=model_capabilities._PROFILES.get(ref.model_id, {}).get("name") or ref.model_id,
+            family=split_model_id(ref.model_id)[1],
+            max_input_tokens=caps.max_input_tokens,
+            max_output_tokens=caps.max_output_tokens,
+            supports_temperature=caps.temperature,
+            # The table has no top_p flag; models that reject temperature reject top_p as well.
+            supports_top_p=caps.temperature,
+            tool_calling=caps.tool_calling,
+            reasoning=bool(data.get("reasoning_output", False)),
+            prompt_caching=caps.prompt_caching,
+        )
 
     async def discover_models(self) -> set[str] | None:
         from ..model_capabilities import discover_invocable_model_ids

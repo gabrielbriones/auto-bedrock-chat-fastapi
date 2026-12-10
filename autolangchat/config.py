@@ -38,31 +38,18 @@ from .defaults import (
     SINGLE_MSG_TRUNCATION_TARGET_FRACTION,
 )
 from .exceptions import ConfigurationError
-from .providers.base import ModelRef
+from .providers.bedrock_profiles import BEDROCK_PROFILES
 from .providers.loader import require_configured_providers, validate_provider_credentials
 from .providers.registry import (
-    active_provider_configs,
+    ProviderRegistry,
     capabilities_for,
     default_provider_config,
+    get_catalog_registry,
     get_provider_registry,
+    model_is_cataloged,
     normalize_model_key,
+    profile_for,
 )
-
-try:
-    # Source of truth for supported Bedrock model IDs and their human-readable
-    # "name" (used to label the model_id dropdown in the settings sidebar).
-    # Only models present here are supported -- see ChatConfig's model_id/
-    # fallback_model/available_models validators below.
-    from langchain_aws.data._profiles import _PROFILES
-except ImportError as exc:  # pragma: no cover
-    # langchain-aws is a required dependency; without profiles we cannot
-    # enforce model allowlisting or provide stable display names, and silently
-    # degrading to "no validation" would contradict the whole point of this
-    # restriction (unrecognized model IDs should stop the server, not be
-    # silently accepted). Fail fast instead.
-    raise ConfigurationError(
-        "langchain-aws is required to validate Bedrock model profiles. " "Install with: pip install langchain-aws"
-    ) from exc
 
 logger = logging.getLogger(__name__)
 
@@ -149,8 +136,9 @@ def resolve_model_region(model_id: str, default_region: Optional[str]) -> str:
     cross-region inference profile, and only the main chat call retries that
     failure -- so a bare id (the UI's "Default" region) is resolved up front
     instead. Already-prefixed ids, and bare ids with no ``default_region``
-    variant in ``_PROFILES`` (e.g. models only offered as a foundation-model
-    id), are returned unchanged.
+    variant in the Bedrock profile table (e.g. models only offered as a
+    foundation-model id), are returned unchanged. Bedrock-only: callers skip
+    models of other provider types.
     """
     if not model_id or not default_region:
         return model_id
@@ -158,19 +146,33 @@ def resolve_model_region(model_id: str, default_region: Optional[str]) -> str:
     if region_prefix is not None:
         return model_id
     candidate = f"{default_region}.{model_id}"
-    return candidate if candidate in _PROFILES else model_id
+    return candidate if candidate in BEDROCK_PROFILES else model_id
 
 
-def get_model_family(model_id: str) -> str:
-    """Human-readable model-family label for ``model_id`` (e.g. ``"Anthropic"``)."""
-    _region, family_key = split_model_id(model_id)
+def model_family_label(family_key: str) -> str:
+    """Display label of a raw model-family key (``"anthropic"`` -> ``"Anthropic"``); ``"Other"`` when empty."""
+    if not family_key:
+        return "Other"
     return MODEL_FAMILY_DISPLAY_NAMES.get(family_key, family_key.replace("-", " ").title())
 
 
-def _build_default_available_models() -> List[str]:
-    """Full langchain-aws model catalog, for the sidebar's model_id dropdown.
+def get_model_family(model_id: str, registry: Optional[ProviderRegistry] = None) -> str:
+    """Human-readable model-family label for ``model_id`` (e.g. ``"Anthropic"``).
 
-    Derived from ``_PROFILES`` rather than hand-maintained so the dropdown
+    The family comes from the profile of the model's own provider, so a
+    provider-qualified id (``local:qwen3``) gets its declared family.
+    """
+    try:
+        family_key = (registry or get_catalog_registry()).profile(model_id).family
+    except (ValueError, ConfigurationError):
+        family_key = split_model_id(model_id)[1].lower()
+    return model_family_label(family_key)
+
+
+def _build_default_available_models() -> List[str]:
+    """Tool-calling models of the default provider's catalog, for the sidebar's model_id dropdown.
+
+    For Bedrock that is the langchain-aws profile table, so the dropdown
     tracks whatever the installed ``langchain-aws`` release supports. Models
     without ``tool_calling`` are excluded: the chat graph always binds the
     generated API tools to the LLM, so a model that can't call tools would
@@ -180,18 +182,17 @@ def _build_default_available_models() -> List[str]:
     Llama 3.3 70B Instruct) are only invokable through a cross-region
     inference profile id, not the bare id -- rather than hand-maintaining a
     denylist of which ones (Bedrock's supported set changes over time, and
-    _PROFILES doesn't expose this as a flag), ``_build_llm()`` in
-    graph/nodes/llm_call.py detects that failure at call time from Bedrock's
-    own error message and retries once with an inference-profile-prefixed id.
+    the profile table doesn't expose this as a flag), the Bedrock adapter
+    detects that failure at call time from Bedrock's own error message and
+    retries once with an inference-profile-prefixed id.
 
-    Hosts that want a narrower list still set ``AUTOCHAT_AVAILABLE_MODELS``.
+    Hosts that want a narrower list set the provider entry's ``available_models``.
     """
-    return sorted(model_id for model_id, profile in _PROFILES.items() if profile.get("tool_calling"))
+    registry = get_catalog_registry()
+    return sorted(
+        profile.ref.key(registry.default_id) for profile in registry.default.list_models() if profile.tool_calling
+    )
 
-
-# Built-in fallback for the settings sidebar's model_id dropdown, used when
-# `AUTOCHAT_AVAILABLE_MODELS` isn't set (see `ChatConfig.get_available_models()`).
-DEFAULT_AVAILABLE_MODELS = _build_default_available_models()
 
 # ChatConfig fields derived from the default provider entry rather than read from settings.
 _DERIVED_FIELDS = frozenset({"model_id", "fallback_model", "available_models", "default_region"})
@@ -209,24 +210,13 @@ _REMOVED_MODEL_SETTINGS = {
 }
 
 
-def _model_is_cataloged(model_key: str) -> bool:
-    """Whether ``model_key`` is a known model of its provider.
-
-    Only Bedrock has a catalog today (the langchain-aws ``_PROFILES``); models
-    of other provider types are accepted until their catalogs land (XMGPLAT-12420).
-    A malformed reference (e.g. ``bedrock:`` with no model id) is not cataloged.
-    """
-    configs = active_provider_configs()
+def _not_cataloged_message(field_name: str, model_key: str) -> str:
+    """``"<field> '<model>' is not a recognized <catalog of the model's provider>."``"""
     try:
-        ref = ModelRef.parse(
-            model_key,
-            default_provider_id=default_provider_config().id,
-            provider_ids={config.id for config in configs},
-        )
+        label = get_catalog_registry().catalog_label(model_key)
     except ValueError:
-        return False
-    provider = next(config for config in configs if config.id == ref.provider_id)
-    return provider.type != "bedrock" or not _PROFILES or ref.model_id in _PROFILES
+        label = "model reference"
+    return f"{field_name} '{model_key}' is not a recognized {label}."
 
 
 def _get_env_file() -> str:
@@ -338,9 +328,9 @@ class ChatConfig(BaseSettings):
         default=None,
         description=(
             "Model IDs offered in the settings sidebar's model_id dropdown, derived from the "
-            "default provider's available_models. When empty, falls back to the full "
-            "tool-calling-capable langchain-aws catalog -- see DEFAULT_AVAILABLE_MODELS in "
-            "config.py and ChatConfig.get_available_models()."
+            "default provider's available_models. When empty, falls back to the "
+            "tool-calling-capable models of the default provider's catalog -- see "
+            "_build_default_available_models() and ChatConfig.get_available_models()."
         ),
     )
 
@@ -352,11 +342,11 @@ class ChatConfig(BaseSettings):
             "AUTOCHAT_MODEL_FAMILY=Anthropic,Meta,OpenAI) to offer in the settings sidebar's "
             "model_id dropdown. When set, ChatConfig.get_available_models() is filtered to "
             "only include models whose family (see get_model_family()) matches one of "
-            "these names -- matched case-insensitively against the family labels derived "
-            "from langchain_aws.data._profiles._PROFILES. Combines with "
-            "AUTOCHAT_AVAILABLE_MODELS: the family filter is applied on top of whichever "
-            "model list is in effect (the available_models override, or the full "
-            "DEFAULT_AVAILABLE_MODELS catalog). When unset, models from all families are "
+            "these names -- matched case-insensitively against the family labels of the "
+            "providers' model catalogs. Combines with "
+            "available_models: the family filter is applied on top of whichever "
+            "model list is in effect (the provider entry's available_models, or the default "
+            "provider's full catalog). When unset, models from all families are "
             "offered."
         ),
     )
@@ -1704,32 +1694,22 @@ class ChatConfig(BaseSettings):
     @field_validator("model_id")
     @classmethod
     def validate_model_id_is_supported(cls, v):
-        """Restrict model_id to the catalog of its provider.
+        """Restrict model_id to the catalog of its own provider.
 
-        For Bedrock that is the known langchain-aws model profiles:
-        _PROFILES (langchain_aws.data._profiles) is also the source of the
-        human-readable "name" used to label the model_id dropdown in the
-        settings sidebar -- only profiled model IDs are supported so a
-        display name is always available. Skipped (not enforced) if
-        _PROFILES failed to import, since we then have nothing to validate
-        against. Other provider types have no catalog yet.
+        For Bedrock that is the langchain-aws model profile table, which also
+        supplies the display name of the model_id dropdown. A provider that
+        declares no catalog accepts any model (with default limits).
         """
-        if not _model_is_cataloged(v):
-            raise ValueError(
-                f"model_id '{v}' is not a recognized Bedrock model profile "
-                "(see langchain_aws.data._profiles._PROFILES for the supported set)."
-            )
+        if not model_is_cataloged(v):
+            raise ValueError(_not_cataloged_message("model_id", v))
         return v
 
     @field_validator("fallback_model")
     @classmethod
     def validate_fallback_model_is_supported(cls, v):
         """Same catalog restriction as model_id, when configured."""
-        if v is not None and not _model_is_cataloged(v):
-            raise ValueError(
-                f"fallback_model '{v}' is not a recognized Bedrock model profile "
-                "(see langchain_aws.data._profiles._PROFILES for the supported set)."
-            )
+        if v is not None and not model_is_cataloged(v):
+            raise ValueError(_not_cataloged_message("fallback_model", v))
         return v
 
     @field_validator("available_models")
@@ -1738,11 +1718,11 @@ class ChatConfig(BaseSettings):
         """Same catalog restriction as model_id, applied to every entry."""
         if v is None:
             return v
-        unknown = [m for m in v if not _model_is_cataloged(m)]
+        unknown = [m for m in v if not model_is_cataloged(m)]
         if unknown:
             raise ValueError(
                 f"available_models contains unrecognized model id(s): {unknown} "
-                "(see langchain_aws.data._profiles._PROFILES for the supported set)."
+                "(each must be in the model catalog of its provider)."
             )
         return v
 
@@ -1783,15 +1763,17 @@ class ChatConfig(BaseSettings):
     def validate_model_family_is_known(cls, v):
         """Validate and normalize model family names against the known catalog.
 
-        Matches each entry case-insensitively against the family labels
-        derived from ``_PROFILES`` (via ``get_model_family()``) and
+        Matches each entry case-insensitively against the family labels of
+        every provider's model catalog (via ``model_family_label()``) and
         normalizes it to that label's canonical casing, so
         ``AUTOCHAT_MODEL_FAMILY=anthropic,META`` behaves the same as
         ``AUTOCHAT_MODEL_FAMILY=Anthropic,Meta``.
         """
-        if v is None or not _PROFILES:
+        if v is None:
             return v
-        known = {get_model_family(model_id) for model_id in _PROFILES}
+        known = {model_family_label(profile.family) for profile in get_catalog_registry().list_models()}
+        if not known:
+            return v
         known_lookup = {name.lower(): name for name in known}
         normalized: List[str] = []
         unknown: List[str] = []
@@ -1833,12 +1815,20 @@ class ChatConfig(BaseSettings):
 
     @model_validator(mode="after")
     def resolve_default_region_model_ids(self) -> "ChatConfig":
-        """Resolve bare configured model ids to their ``default_region`` profile."""
+        """Resolve bare configured Bedrock model ids to their ``default_region`` profile."""
         for field in ("model_id", "fallback_model", "summarization_model_id", "conversation_title_model_id"):
             value = getattr(self, field)
             if value:
-                setattr(self, field, resolve_model_region(value, self.default_region))
+                setattr(self, field, self._resolve_default_region(value))
         return self
+
+    def _resolve_default_region(self, model_key: str) -> str:
+        """``resolve_model_region()`` for a Bedrock model; models of other provider types are returned as they are."""
+        try:
+            provider, _ref = get_catalog_registry(self).provider_for(model_key)
+        except ValueError:
+            return model_key
+        return resolve_model_region(model_key, self.default_region) if provider.type == "bedrock" else model_key
 
     @model_validator(mode="after")
     def validate_sso_config(self):
@@ -1978,10 +1968,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
     def get_available_models(self) -> List[str]:
         """Model IDs to offer in the settings sidebar's model_id dropdown.
 
-        Returns ``available_models`` when explicitly configured (via
-        ``AUTOCHAT_AVAILABLE_MODELS``), otherwise falls back to
-        ``DEFAULT_AVAILABLE_MODELS`` -- the full tool-calling-capable
-        langchain-aws catalog (see ``_build_default_available_models()``).
+        Returns ``available_models`` when configured on the default provider
+        entry, otherwise the tool-calling models of the default provider's
+        catalog (see ``_build_default_available_models()``).
 
         When ``model_family`` is configured (via ``AUTOCHAT_MODEL_FAMILY``), the
         resulting list is further filtered down to only models whose
@@ -1996,61 +1985,68 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         than an optimistic one, and it almost certainly means discovery
         returned something unexpected rather than that no model works.
         """
-        models = self.available_models or DEFAULT_AVAILABLE_MODELS
+        models = self.available_models or _build_default_available_models()
         if self.model_family:
             allowed_families = set(self.model_family)
-            models = [m for m in models if get_model_family(m) in allowed_families]
+            registry = get_catalog_registry(self)
+            models = [m for m in models if get_model_family(m, registry) in allowed_families]
 
         if self._invocable_model_ids is not None:
-            invocable = [m for m in models if m in self._invocable_model_ids]
-            if invocable:
-                models = invocable
+            # Discovery lists the default provider's ids only; models of other providers are never filtered.
+            registry = get_catalog_registry(self)
+            discoverable = [m for m in models if registry.resolve(m).provider_id == registry.default_id]
+            invocable = {m for m in discoverable if m in self._invocable_model_ids}
+            if invocable or not discoverable:
+                models = [m for m in models if m in invocable or m not in discoverable]
             else:
                 logger.warning(
                     "Bedrock model discovery matched none of the %d configured model(s); "
                     "leaving the catalog unfiltered.",
-                    len(models),
+                    len(discoverable),
                 )
         return models
 
     def get_available_models_for_ui(self) -> List[Dict[str, Any]]:
-        """``get_available_models()``, paired with each model's human-readable
-        display name, model family label and ``temperature``-support flag from
-        ``_PROFILES``, for rendering in the settings sidebar.
+        """``get_available_models()``, paired with each model's display name,
+        model family label, ``temperature``-support flag and output cap from
+        the profile of the model's own provider, for rendering in the settings
+        sidebar.
 
         The UI only ever sees ``name`` for display; the backend keeps using
         the raw ``id`` (``model_id``) for everything else. The currently
         configured ``model_id`` is always included (even if omitted from
         ``available_models``) so the dropdown never lacks the active model.
 
-        ``supports_temperature`` mirrors ``_PROFILES[id]["temperature"]`` and
-        is used by the frontend to show/hide the temperature *and* top_p
-        controls together: `_PROFILES` has no separate top_p flag, and models
-        that disable temperature sampling (e.g. some reasoning models) don't
-        accept top_p either -- Bedrock Converse only lets a request specify
-        one of the two anyway (see ``_build_llm`` in ``graph/nodes/llm_call.py``).
-        Defaults to ``True`` (show the controls) when unknown, so a missing
-        profile entry degrades to the pre-existing always-show behavior.
+        ``supports_temperature`` is used by the frontend to show/hide the
+        temperature *and* top_p controls together: models that disable
+        temperature sampling (e.g. some reasoning models) don't accept top_p
+        either -- Bedrock Converse only lets a request specify one of the two
+        anyway. Defaults to ``True`` (show the controls) when the model has no
+        profile.
 
-        ``max_output_tokens`` mirrors ``_PROFILES[id]["max_output_tokens"]`` and
-        is used by the frontend to cap the max_tokens control's upper bound (and
-        clamp its current value down) per selected model. ``None`` when unknown,
-        in which case the frontend falls back to its own static ceiling.
+        ``max_output_tokens`` is used by the frontend to cap the max_tokens
+        control's upper bound (and clamp its current value down) per selected
+        model. ``None`` when unknown, in which case the frontend falls back to
+        its own static ceiling.
         """
         model_ids = list(self.get_available_models())
         if self.model_id not in model_ids:
             model_ids = [self.model_id] + model_ids
 
-        return [
-            {
-                "id": model_id,
-                "name": _PROFILES.get(model_id, {}).get("name", model_id),
-                "model_family": get_model_family(model_id),
-                "supports_temperature": _PROFILES.get(model_id, {}).get("temperature", True),
-                "max_output_tokens": _PROFILES.get(model_id, {}).get("max_output_tokens"),
-            }
-            for model_id in model_ids
-        ]
+        registry = get_catalog_registry(self)
+        entries = []
+        for model_id in model_ids:
+            profile = registry.find_profile(model_id)
+            entries.append(
+                {
+                    "id": model_id,
+                    "name": profile.name if profile else model_id,
+                    "model_family": get_model_family(model_id, registry),
+                    "supports_temperature": profile.supports_temperature if profile else True,
+                    "max_output_tokens": profile.max_output_tokens if profile else None,
+                }
+            )
+        return entries
 
     def get_available_models_grouped_for_ui(self) -> List[Dict[str, Any]]:
         """``get_available_models_for_ui()``, grouped by model family for the
@@ -2077,34 +2073,30 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         ]
 
     def get_model_display_name(self, model_id: Optional[str] = None) -> str:
-        """Human-readable ``_PROFILES[model_id]["name"]`` for the given (or current)
-        model_id, e.g. for the "Powered by ..." chat header. Falls back to the raw
-        model_id itself when it has no profile entry (shouldn't normally happen
-        since model_id is validated against ``_PROFILES`` at construction time).
+        """Display name of the given (or current) model from its provider's profile, e.g. for the
+        "Powered by ..." chat header. Falls back to the raw model id when the model has no profile.
         """
         resolved_model_id = model_id or self.model_id
-        return _PROFILES.get(resolved_model_id, {}).get("name", resolved_model_id)
+        try:
+            profile = get_catalog_registry(self).find_profile(resolved_model_id)
+        except ValueError:
+            profile = None
+        return profile.name if profile else resolved_model_id
 
     def _scaled_truncation_threshold(self, fraction: float) -> int:
         """Compute a truncation threshold in characters as a fraction of the
         selected model's max_input_tokens.
 
-        There is no static fallback value: the threshold is purely
-        ``fraction * _PROFILES[self.model_id]["max_input_tokens"]``, so a
-        model with a smaller context window gets a proportionally smaller
-        absolute char budget, and a model with a larger one gets a larger
-        budget -- entirely determined by the selected model, not a
-        hardcoded default (XMGPLAT-11175). ``model_id`` may be provider-qualified
-        (``provider_id:model_id``), so the limit comes from the model's own
-        provider (Bedrock: ``_PROFILES``), which is guaranteed to know the model
-        and its ``max_input_tokens`` for catalogued Bedrock ids (enforced by
-        ``validate_model_id_is_supported``).
+        The threshold is ``fraction * max_input_tokens``, so a model with a
+        smaller context window gets a proportionally smaller absolute char
+        budget (XMGPLAT-11175). ``max_input_tokens`` comes from the profile of
+        the model's own provider (``model_id`` may be provider-qualified); a
+        model without a profile gets the conservative default context window
+        (see ``ModelProfile``), so thresholds always exist.
         """
-        max_input_tokens = capabilities_for(self.model_id, self).max_input_tokens
-        if max_input_tokens is None:
-            raise ConfigurationError(
-                f"The context window of model '{self.model_id}' is unknown, so truncation thresholds can't be derived"
-            )
+        from .defaults import DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
+
+        max_input_tokens = profile_for(self.model_id, self).max_input_tokens or DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
         return round(fraction * max_input_tokens)
 
     @property
@@ -2212,7 +2204,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             and (allowlist is None or "model_id" in allowlist)
             and not self._validate_override_value("model_id", proposed_model_id)
         ):
-            effective_model_id = resolve_model_region(proposed_model_id, self.default_region)
+            effective_model_id = self._resolve_default_region(proposed_model_id)
 
         for key, value in overrides.items():
             if key not in OVERRIDABLE_PARAMS:
@@ -2234,7 +2226,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
 
             # A bare model id is the UI's "Default" region: pin it to the
             # configured default_region instead of sending it to Bedrock as-is.
-            valid_overrides[key] = resolve_model_region(value, self.default_region) if key == "model_id" else value
+            valid_overrides[key] = self._resolve_default_region(value) if key == "model_id" else value
 
         return valid_overrides, rejection_reasons
 
@@ -2250,8 +2242,8 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         if key == "model_id":
             if not isinstance(value, str) or not value.strip():
                 return "model_id must be a non-empty string"
-            if not _model_is_cataloged(value):
-                return f"model_id '{value}' is not a recognized Bedrock model profile"
+            if not model_is_cataloged(value):
+                return _not_cataloged_message("model_id", value).rstrip(".")
         elif key == "temperature":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return "temperature must be a number"
@@ -2414,7 +2406,11 @@ def validate_config(config: ChatConfig) -> None:
     """Validate configuration for common issues"""
 
     # No implicit provider: the list must be configured, and ambient Bedrock credentials must resolve
-    validate_provider_credentials(require_configured_providers())
+    providers = require_configured_providers()
+    validate_provider_credentials(providers)
+
+    # Configured models without a profile work with conservative default limits; say so at startup
+    get_catalog_registry(config).warn_unprofiled_models(providers)
 
     # The knowledge base embeds through a provider that supports embeddings
     if config.enable_rag:
