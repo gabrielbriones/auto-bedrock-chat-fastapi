@@ -2094,7 +2094,10 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         model without a profile gets the conservative default context window
         (see ``ModelProfile``), so thresholds always exist.
         """
-        return round(fraction * profile_for(self.model_id, self).max_input_tokens)
+        from .defaults import DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
+
+        max_input_tokens = profile_for(self.model_id, self).max_input_tokens or DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
+        return round(fraction * max_input_tokens)
 
     @property
     def single_msg_length_threshold(self) -> int:
