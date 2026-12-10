@@ -641,6 +641,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
         usage_ledger.record_usage_metadata(
             purpose=invocation_purpose,
             model_id=response_dict["metadata"].get("model_id") or invocation_model_id,
+            provider_id=invocation_ref.provider_id,
             usage_metadata=getattr(ai_msg, "usage_metadata", None),
             normalized_usage=response_dict["metadata"].get("usage"),
         )

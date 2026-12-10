@@ -55,7 +55,13 @@ SQLiteTokenUsageStore = token_usage_sqlite_mod.SQLiteTokenUsageStore
 PostgresTokenUsageStore = token_usage_postgres_mod.PostgresTokenUsageStore
 
 # Cost/final fields of a row written without a cost estimate.
-_UNPRICED_TURN = {"estimated_cost_micros": None, "currency": None, "pricing_revision": None, "final": True}
+_UNPRICED_TURN = {
+    "estimated_cost_micros": None,
+    "currency": None,
+    "pricing_revision": None,
+    "final": True,
+    "provider_id": "bedrock",
+}
 
 
 def _unpriced(count):
@@ -277,6 +283,7 @@ async def test_open_migrates_legacy_table_missing_cache_columns(monkeypatch, ini
 
         assert await store.aggregate_by_model() == [
             {
+                "provider_id": "bedrock",
                 "model_id": "model-a",
                 "input_tokens": 170,
                 "output_tokens": 40,
@@ -383,13 +390,14 @@ async def test_record_turn_never_overwrites_a_final_row():
         await store.close()
 
 
-def _event(event_id, turn_id="t1", purpose="chat"):
+def _event(event_id, turn_id="t1", purpose="chat", provider_id="bedrock"):
     return SimpleNamespace(
         event_id=event_id,
         turn_id=turn_id,
         purpose=purpose,
         model_family="anthropic",
         model_id="model-a",
+        provider_id=provider_id,
         input_tokens=10,
         output_tokens=2,
         cache_read_tokens=3,
@@ -612,6 +620,7 @@ async def test_aggregate_by_model_sums_and_counts_per_model():
         rows = await store.aggregate_by_model()
         assert rows == [
             {
+                "provider_id": "bedrock",
                 "model_id": "model-a",
                 "input_tokens": 110,
                 "output_tokens": 220,
@@ -621,6 +630,7 @@ async def test_aggregate_by_model_sums_and_counts_per_model():
                 **_unpriced(2),
             },
             {
+                "provider_id": "bedrock",
                 "model_id": "model-b",
                 "input_tokens": 5,
                 "output_tokens": 5,
@@ -799,7 +809,7 @@ class _FakeCursor:
     ``full_row_tuple`` order matches the store's INSERT column list:
     ``(id, session_id, user_id, model_id, input_tokens, output_tokens, turn_ts,
     cache_read_tokens, cache_write_tokens, estimated_cost_micros, currency,
-    pricing_revision, final)``.
+    pricing_revision, final, provider_id)``.
 
     Supports:
 
@@ -834,13 +844,25 @@ class _FakeCursor:
             self._executed_ddl.append(sql)
             return
 
+        if sql.startswith("UPDATE token_usage_events"):
+            for key, event in list(self._events.items()):
+                if event[5] is None:
+                    self._events[key] = (*event[:5], params[0], *event[6:])
+            return
+
+        if sql.startswith("UPDATE token_usage "):
+            for key, row in list(self._rows.items()):
+                if row[13] is None:
+                    self._rows[key] = (*row[:13], params[0])
+            return
+
         if "INSERT INTO token_usage" in sql:
             turn_id = str(params[0])
             existing = self._rows.get(turn_id)
             if existing is None:
                 self._rows[turn_id] = tuple(params)
             elif not existing[12]:
-                self._rows[turn_id] = (*existing[:4], *params[4:6], existing[6], *params[7:])
+                self._rows[turn_id] = (*existing[:4], *params[4:6], existing[6], *params[7:13], existing[13])
             return
 
         values = list(self._rows.values())
@@ -852,8 +874,8 @@ class _FakeCursor:
             return [sum(priced) if priced and shared else None, len(rows) - len(priced), shared]
 
         if "WHERE user_id = %s" in sql:
-            user_id, limit, offset = params
-            matched = [v for v in values if v[2] == user_id]
+            user_id, *provider, limit, offset = params
+            matched = [v for v in values if v[2] == user_id and (not provider or v[13] == provider[0])]
             # Emulate ORDER BY turn_ts DESC, id ASC: sort by the ascending
             # secondary key first, then stable-sort by the descending
             # primary key so ties on turn_ts keep id ascending (Python's
@@ -862,24 +884,36 @@ class _FakeCursor:
             matched.sort(key=lambda v: v[0])
             matched.sort(key=lambda v: v[6], reverse=True)
             page = matched[offset : offset + limit]
-            self._result = [(v[1], v[3], v[4], v[5], v[7], v[8], v[6], v[0], v[9], v[10], v[11], v[12]) for v in page]
+            self._result = [
+                (v[1], v[3], v[4], v[5], v[7], v[8], v[6], v[0], v[9], v[10], v[11], v[12], v[13]) for v in page
+            ]
             return
 
-        if "GROUP BY model_id" in sql:
+        if "GROUP BY provider_id, model_id" in sql:
             by_model = {}
             for v in values:
-                by_model.setdefault(v[3], []).append(v)
+                if params and v[13] != params[0]:
+                    continue
+                by_model.setdefault((v[13], v[3]), []).append(v)
+            self._result = [(*key, *_sums(rows), len(rows), *_cost(rows)) for key, rows in sorted(by_model.items())]
+            return
+
+        if "GROUP BY provider_id" in sql:
+            by_provider = {}
+            for v in values:
+                by_provider.setdefault(v[13], []).append(v)
             self._result = [
-                (model_id, *_sums(rows), len(rows), *_cost(rows)) for model_id, rows in sorted(by_model.items())
+                (provider_id, *_sums(rows), len(rows), *_cost(rows))
+                for provider_id, rows in sorted(by_provider.items())
             ]
             return
 
         if "GROUP BY day" in sql:
-            start, end = params
+            start, end, *provider = params
             by_day = {}
             for v in values:
                 turn_ts = v[6]
-                if not (start <= turn_ts < end):
+                if not (start <= turn_ts < end) or (provider and v[13] != provider[0]):
                     continue
                 # Force UTC before bucketing, matching the real SQL's
                 # ``turn_ts AT TIME ZONE 'UTC'`` — otherwise a non-UTC-tz
@@ -891,10 +925,10 @@ class _FakeCursor:
             return
 
         if "GROUP BY user_id" in sql:
-            (limit,) = params
+            *provider, limit = params
             by_user = {}
             for v in values:
-                if v[2] is not None:
+                if v[2] is not None and (not provider or v[13] == provider[0]):
                     by_user.setdefault(v[2], []).append(v)
             # Emulate ORDER BY (combined) DESC, user_id ASC: sort by the
             # ascending tie-breaker first, then stable-sort by the
@@ -986,6 +1020,7 @@ async def test_postgres_record_turn_inserts_a_row():
         None,
         None,
         True,
+        "bedrock",
     )
     assert store._pool.last_connection.commits == 1
 
@@ -1208,6 +1243,7 @@ async def test_postgres_aggregate_by_model_sums_and_counts_per_model():
 
     assert rows == [
         {
+            "provider_id": "bedrock",
             "model_id": "model-a",
             "input_tokens": 110,
             "output_tokens": 220,
@@ -1217,6 +1253,7 @@ async def test_postgres_aggregate_by_model_sums_and_counts_per_model():
             **_unpriced(2),
         },
         {
+            "provider_id": "bedrock",
             "model_id": "model-b",
             "input_tokens": 5,
             "output_tokens": 5,
@@ -1390,3 +1427,176 @@ async def test_postgres_aggregate_by_user_excludes_anonymous_rows():
 
     assert all(r["user_id"] is not None for r in rows)
     assert {r["user_id"] for r in rows} == {"alice", "bob"}
+
+
+# ---------------------------------------------------------------------------
+# provider_id (XMGPLAT-12424)
+# ---------------------------------------------------------------------------
+
+_TS = datetime(2026, 7, 1, 12, tzinfo=timezone.utc)
+
+
+async def _seed_two_providers(store):
+    await store.record_turn("t1", "s1", "alice", "model-a", 10, 5, _TS, provider_id="bedrock")
+    await store.record_turn("t2", "s1", "alice", "openai:model-a", 20, 5, _TS, provider_id="openai")
+    await store.record_turn("t3", "s2", "bob", "model-a", 40, 5, _TS, provider_id="gone")
+
+
+def _by(rows, key):
+    return {row[key]: row for row in rows}
+
+
+async def test_record_turn_defaults_provider_id_to_default_provider():
+    store = await _open_sqlite_store()
+    try:
+        await store.record_turn("t1", "s", "alice", "model-a", 1, 1, _TS)
+        assert (await store.list_by_user("alice"))[0]["provider_id"] == "bedrock"
+    finally:
+        await store.close()
+
+
+async def test_record_events_persists_provider_id():
+    store = await _open_sqlite_store()
+    try:
+        await store.record_events([_event("e1", provider_id="openai"), _event("e2")])
+        rows = store._conn.execute("SELECT id, provider_id FROM token_usage_events ORDER BY id").fetchall()
+        assert rows == [("e1", "openai"), ("e2", "bedrock")]
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("init_schema", [True, False])
+async def test_open_adds_provider_id_and_backfills_legacy_rows(monkeypatch, init_schema):
+    store = await _open_legacy_sqlite_store(monkeypatch, init_schema=init_schema)
+    try:
+        assert "provider_id" in _columns(store._conn)
+        (legacy,) = await store.list_by_user("alice")
+        assert legacy["provider_id"] == "bedrock"
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize("init_schema", [True, False])
+async def test_open_adds_provider_id_to_legacy_events_and_backfills(monkeypatch, init_schema):
+    legacy_conn = sqlite3.connect(":memory:", check_same_thread=False)
+    legacy_conn.executescript(_LEGACY_EVENTS_DDL)
+    legacy_conn.commit()
+    monkeypatch.setattr(token_usage_sqlite_mod.sqlite3, "connect", lambda *args, **kwargs: legacy_conn)
+    store = SQLiteTokenUsageStore(":memory:", init_schema=init_schema)
+    await store.open()
+    try:
+        assert "provider_id" in _event_columns(store._conn)
+        assert store._conn.execute("SELECT id, provider_id FROM token_usage_events").fetchall() == [
+            ("legacy-e1", "bedrock")
+        ]
+    finally:
+        await store.close()
+
+
+async def test_provider_id_migration_is_idempotent_and_keeps_stored_ids():
+    store = await _open_sqlite_store()
+    try:
+        await store.record_turn("t1", "s", "alice", "model-a", 1, 1, _TS, provider_id="openai")
+        await store.record_events([_event("e1", provider_id="openai")])
+
+        SQLiteTokenUsageStore._migrate_columns_locked(store._conn)
+        SQLiteTokenUsageStore._migrate_events_columns_locked(store._conn)
+        SQLiteTokenUsageStore._backfill_provider_id_locked(store._conn)
+
+        assert _columns(store._conn).count("provider_id") == 1
+        assert _event_columns(store._conn).count("provider_id") == 1
+        assert (await store.list_by_user("alice"))[0]["provider_id"] == "openai"
+        assert store._conn.execute("SELECT provider_id FROM token_usage_events").fetchall() == [("openai",)]
+    finally:
+        await store.close()
+
+
+async def test_provider_backfill_skips_missing_tables():
+    store = SQLiteTokenUsageStore(":memory:", init_schema=False)
+    await store.open()
+    await store.close()
+
+
+async def test_aggregates_group_and_filter_by_provider():
+    store = await _open_sqlite_store()
+    try:
+        await _seed_two_providers(store)
+
+        by_provider = _by(await store.aggregate_by_provider(), "provider_id")
+        assert {pid: row["input_tokens"] for pid, row in by_provider.items()} == {
+            "bedrock": 10,
+            "openai": 20,
+            "gone": 40,
+        }
+        assert by_provider["gone"]["turn_count"] == 1
+
+        by_model = await store.aggregate_by_model()
+        assert [(r["provider_id"], r["model_id"]) for r in by_model] == [
+            ("bedrock", "model-a"),
+            ("gone", "model-a"),
+            ("openai", "openai:model-a"),
+        ]
+        assert [r["model_id"] for r in await store.aggregate_by_model(provider_id="openai")] == ["openai:model-a"]
+
+        day = (await store.aggregate_by_day(_TS - timedelta(days=1), _TS + timedelta(days=1), provider_id="gone"))[0]
+        assert day["input_tokens"] == 40
+        assert [r["user_id"] for r in await store.aggregate_by_user(provider_id="openai")] == ["alice"]
+        assert [r["turn_id"] for r in await store.list_by_user("alice", provider_id="openai")] == ["t2"]
+        assert await store.aggregate_by_model(provider_id="unknown") == []
+    finally:
+        await store.close()
+
+
+async def test_postgres_record_turn_defaults_and_stores_provider_id():
+    store = _make_postgres_store()
+
+    await store.record_turn("t1", "s", "alice", "model-a", 1, 1, _TS)
+    await store.record_turn("t2", "s", "alice", "model-a", 1, 1, _TS, provider_id="openai")
+    await store.record_events([_event("e1", provider_id="openai")])
+
+    assert (store._pool.rows["t1"][13], store._pool.rows["t2"][13]) == ("bedrock", "openai")
+    assert store._pool.events["e1"][5] == "openai"
+
+
+async def test_postgres_pending_upsert_keeps_provider_id():
+    store = _make_postgres_store()
+
+    await store.record_turn("t1", "s", "alice", "model-a", 1, 1, _TS, provider_id="openai", final=False)
+    await store.record_turn("t1", "s", "alice", "model-a", 2, 1, _TS, provider_id="openai", final=True)
+
+    assert store._pool.rows["t1"][13] == "openai"
+
+
+async def test_postgres_apply_schema_adds_provider_id_and_backfills_null_rows_only():
+    store = _make_postgres_store()
+    store._pool.rows["old"] = ("old", "s", "alice", "model-a", 1, 1, _TS, 0, 0, None, None, None, True, None)
+    store._pool.rows["new"] = ("new", "s", "alice", "model-a", 1, 1, _TS, 0, 0, None, None, None, True, "openai")
+    store._pool.events["e-old"] = ("e-old", "t", "chat", "anthropic", "model-a", None)
+
+    await store._apply_schema()
+
+    (ddl,) = store._pool.executed_ddl
+    normalized = " ".join(ddl.split())
+    assert "ALTER TABLE token_usage ADD COLUMN IF NOT EXISTS provider_id TEXT" in normalized
+    assert "ALTER TABLE token_usage_events ADD COLUMN IF NOT EXISTS provider_id TEXT" in normalized
+    assert (store._pool.rows["old"][13], store._pool.rows["new"][13]) == ("bedrock", "openai")
+    assert store._pool.events["e-old"][5] == "bedrock"
+
+
+async def test_postgres_aggregates_group_and_filter_by_provider():
+    store = _make_postgres_store()
+    await _seed_two_providers(store)
+
+    by_provider = _by(await store.aggregate_by_provider(), "provider_id")
+    assert {pid: row["input_tokens"] for pid, row in by_provider.items()} == {
+        "bedrock": 10,
+        "openai": 20,
+        "gone": 40,
+    }
+    assert [(r["provider_id"], r["model_id"]) for r in await store.aggregate_by_model(provider_id="openai")] == [
+        ("openai", "openai:model-a")
+    ]
+    day = await store.aggregate_by_day(_TS - timedelta(days=1), _TS + timedelta(days=1), provider_id="gone")
+    assert day[0]["input_tokens"] == 40
+    assert [r["user_id"] for r in await store.aggregate_by_user(provider_id="openai")] == ["alice"]
+    assert [r["turn_id"] for r in await store.list_by_user("alice", provider_id="openai")] == ["t2"]

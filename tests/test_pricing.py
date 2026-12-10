@@ -231,3 +231,60 @@ def test_summarize_usage_reports_cost_in_currency_units():
     assert summary["estimated_cost"] == 0.0045
     assert summary["currency"] == "USD"
     assert summary["final"] is True
+
+
+_ZERO_CACHE = {"cache_read_per_million": 0, "cache_write_per_million": 0}
+
+_PROVIDER_TABLE = {
+    "pricing_revision": "test-v1",
+    "currency": "USD",
+    "models": {"anthropic:model-a": {"input_per_million": 3, "output_per_million": 15, **_ZERO_CACHE}},
+    "providers": {
+        "openai": {
+            "models": {"anthropic:model-a": {"input_per_million": 1, "output_per_million": 2, **_ZERO_CACHE}},
+        }
+    },
+}
+
+
+def _plain_event(**overrides):
+    return _event(cache_read_tokens=0, cache_write_tokens=0, input_tokens=1_000_000, output_tokens=0, **overrides)
+
+
+def test_provider_scoped_price_takes_precedence_over_the_model_only_price():
+    scoped = estimate_cost([_plain_event(provider_id="openai")], _PROVIDER_TABLE)
+    model_only = estimate_cost([_plain_event(provider_id="bedrock")], _PROVIDER_TABLE)
+
+    assert scoped.estimated_cost_micros == 1_000_000
+    assert model_only.estimated_cost_micros == 3_000_000
+
+
+def test_provider_without_scoped_entries_falls_back_to_the_model_only_price():
+    estimate = estimate_cost([_plain_event(provider_id="removed-provider")], _PROVIDER_TABLE)
+
+    assert estimate.estimated_cost_micros == 3_000_000
+
+
+def test_provider_prefix_is_ignored_when_looking_up_the_model():
+    event = _plain_event(provider_id="openai", model_id="openai:model-a")
+
+    assert estimate_cost([event], _PROVIDER_TABLE).estimated_cost_micros == 1_000_000
+
+
+def test_unpriced_custom_model_has_null_cost_on_any_provider():
+    event = _plain_event(provider_id="openai", model_id="openai:custom-model", model_family="custom")
+
+    assert estimate_cost([event], _PROVIDER_TABLE) is None
+    ledger = UsageLedger("turn-1")
+    ledger.record(
+        purpose="chat", model_family="custom", model_id="openai:custom-model", provider_id="openai", input_tokens=5
+    )
+    summary, estimate = summarize_usage(ledger, final=True, pricing_table=_PROVIDER_TABLE)
+    assert estimate is None
+    assert summary["estimated_cost"] is None
+
+
+def test_provider_scoped_price_applies_per_event_in_a_mixed_turn():
+    events = [_plain_event(provider_id="openai"), _plain_event(provider_id="bedrock")]
+
+    assert estimate_cost(events, _PROVIDER_TABLE).estimated_cost_micros == 4_000_000

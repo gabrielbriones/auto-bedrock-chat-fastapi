@@ -54,21 +54,21 @@ def estimate_cost(
     events: Iterable[UsageEvent],
     pricing_table: Optional[Mapping[str, Any]] = None,
 ) -> Optional[CostEstimate]:
-    """Estimate event cost; return ``None`` if any model family/model is unpriced.
+    """Estimate event cost; return ``None`` if any provider/model family/model is unpriced.
 
     Cached token counts are subsets of input tokens, so they are priced at
     their cache rates and removed from the uncached input quantity. One-hour
     cache writes use ``cache_write_1h_per_million``; without it they are
-    unpriced.
+    unpriced. Entries under ``providers.<provider_id>.models`` take precedence
+    over the model-only ``models`` entries (see :func:`_lookup_model`).
     """
     table = load_pricing_table(pricing_table)
     revision = str(table.get("pricing_revision", "custom"))
-    models = table.get("models", {})
     total_micros = Decimal(0)
     currencies = set()
 
     for event in events:
-        model = _lookup_model(models, event.model_family, event.model_id)
+        model = _lookup_model(table, event)
         if model is None:
             return None
         model = _tier_for(model, event.input_tokens)
@@ -125,7 +125,21 @@ def summarize_usage(
     return summary, estimate
 
 
-def _lookup_model(models: Mapping[str, Any], model_family: str, model_id: str) -> Optional[Mapping[str, Any]]:
+def _lookup_model(table: Mapping[str, Any], event: UsageEvent) -> Optional[Mapping[str, Any]]:
+    """The provider-scoped entry (``providers.<id>.models``), else the model-only entry; keys are ``family:model_id``."""
+    model_id = event.model_id.removeprefix(f"{event.provider_id}:")
+    providers = table.get("providers")
+    provider_table = providers.get(event.provider_id) if isinstance(providers, Mapping) else None
+    provider_models = provider_table.get("models") if isinstance(provider_table, Mapping) else None
+    for models in (provider_models, table.get("models")):
+        if isinstance(models, Mapping):
+            model = _lookup_in(models, event.model_family, model_id)
+            if model is not None:
+                return model
+    return None
+
+
+def _lookup_in(models: Mapping[str, Any], model_family: str, model_id: str) -> Optional[Mapping[str, Any]]:
     """Exact ``family:model_id`` entry, else the entry for the id without its region prefix."""
     model = models.get(f"{model_family}:{model_id}")
     if model is None:

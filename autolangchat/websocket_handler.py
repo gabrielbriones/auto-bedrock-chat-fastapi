@@ -57,6 +57,7 @@ from .skills.slash import (
     parse_slash_command,
 )
 from .usage import UsageLedger, persist_turn_usage, summarize_usage
+from .usage.ledger import model_ref_for
 
 if TYPE_CHECKING:
     from .sso.sso_session_store import SSOSessionStore
@@ -908,7 +909,9 @@ class WebSocketChatHandler:
                 merged_overrides: Dict[str, Any] = {}
             else:
                 merged_overrides = {**session.metadata.get("config_overrides", {}), **valid_message_overrides}
-            effective_config = turn_config.model_copy(update=merged_overrides) if merged_overrides else turn_config
+            # ``provider`` is persisted only; it is not a ChatConfig field.
+            config_updates = {key: value for key, value in merged_overrides.items() if key != "provider"}
+            effective_config = turn_config.model_copy(update=config_updates) if config_updates else turn_config
             # NOTE: `valid_message_overrides` is only what arrived inline on *this*
             # chat message's `config_overrides` field -- it's normally empty when
             # overrides come from the settings sidebar, since those are sent as a
@@ -1907,7 +1910,7 @@ class WebSocketChatHandler:
 
         kb_sources = fb_meta.get("kb_sources", [])
         model_id_from_msg = ai_message_dict.get("metadata", {}).get("model_id")
-
+        feedback_model_id = model_id_from_msg or self.config.model_id
         # Optional pluggable metadata enrichment (no-op when URL is unset).
         entry_metadata: Dict[str, Any] = {}
         if self.config.feedback_metadata_enrichment_url is not None:
@@ -1930,7 +1933,8 @@ class WebSocketChatHandler:
                 correction_text=data.get("correction_text"),
                 user_comment=data.get("user_comment"),
                 kb_sources_used=kb_sources,
-                model_id=model_id_from_msg or self.config.model_id,
+                model_id=feedback_model_id,
+                provider_id=model_ref_for(feedback_model_id).provider_id,
                 conversation_history=conversation_history,
                 entry_metadata=entry_metadata,
             )
@@ -2342,6 +2346,8 @@ class WebSocketChatHandler:
         """
         if not self._user_settings_persistence_active(session):
             return
+        if "model_id" in settings:
+            settings = {**settings, "provider": model_ref_for(settings["model_id"]).provider_id}
         try:
             await self.user_settings_store.set_settings(session.user_id, settings)
         except Exception:
@@ -2620,6 +2626,7 @@ class WebSocketChatHandler:
                 session_id=turn_usage.session_id,
                 user_id=turn_usage.user_id,
                 model_id=turn_usage.model_id,
+                provider_id=get_provider_registry(chat_config).resolve(turn_usage.model_id).provider_id,
                 estimate=estimate,
                 final=True,
                 timeout=chat_config.token_usage_write_timeout,
@@ -2645,6 +2652,7 @@ class WebSocketChatHandler:
                     session_id=turn_usage.session_id,
                     user_id=turn_usage.user_id,
                     model_id=turn_usage.model_id,
+                    provider_id=get_provider_registry(chat_config).resolve(turn_usage.model_id).provider_id,
                     estimate=estimate,
                     final=True,
                     timeout=chat_config.token_usage_write_timeout,

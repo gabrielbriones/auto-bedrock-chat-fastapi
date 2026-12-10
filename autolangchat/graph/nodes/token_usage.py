@@ -44,6 +44,7 @@ from typing import Any, Dict, Mapping, Optional
 from langchain_core.runnables import RunnableConfig
 
 from ...context_budget import family_for_model
+from ...providers.registry import get_provider_registry, resolve_model_ref
 from ...usage.ledger import UsageLedger
 from ...usage.persistence import persist_turn_usage
 from ...usage.pricing import summarize_usage
@@ -59,10 +60,12 @@ def _ledger_from_metadata(metadata: Mapping[str, Any], turn_id: str, model_id: s
     if input_tokens is None or output_tokens is None:
         return None
     ledger = UsageLedger(turn_id)
+    ref = resolve_model_ref(model_id)
     ledger.record(
         purpose="chat",
         model_family=family_for_model(model_id),
         model_id=model_id,
+        provider_id=ref.provider_id,
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=metadata.get("cache_read_tokens") or 0,
@@ -132,6 +135,7 @@ async def _persist(
         session_id=session_id,
         user_id=configurable.get("user_id"),
         model_id=model_id,
+        provider_id=get_provider_registry(chat_config).resolve(model_id).provider_id,
         estimate=estimate,
         final=final,
         timeout=getattr(chat_config, "token_usage_write_timeout", 5.0),

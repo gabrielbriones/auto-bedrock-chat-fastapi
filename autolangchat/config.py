@@ -49,6 +49,7 @@ from .providers.registry import (
     model_is_cataloged,
     normalize_model_key,
     profile_for,
+    provider_labels,
 )
 
 logger = logging.getLogger(__name__)
@@ -60,7 +61,7 @@ logger = logging.getLogger(__name__)
 # metadata, gated by `enable_dynamic_overrides` and the `allowed_dynamic_overrides`
 # allowlist (see ChatConfig.validate_overrides()). `max_tool_calls` and
 # `preserve_system_message` are intentionally excluded for now
-OVERRIDABLE_LLM_PARAMS = frozenset({"model_id", "temperature", "max_tokens", "top_p"})
+OVERRIDABLE_LLM_PARAMS = frozenset({"model_id", "provider", "temperature", "max_tokens", "top_p"})
 OVERRIDABLE_FEATURE_TOGGLES = frozenset(
     {"enable_ai_summarization", "enable_rag", "kb_top_k_results", "kb_similarity_threshold"}
 )
@@ -2189,6 +2190,14 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
 
         allowlist = set(self.allowed_dynamic_overrides) if self.allowed_dynamic_overrides is not None else None
 
+        # An unconfigured provider also invalidates its model, which would otherwise run on the default provider.
+        if "provider" in overrides and self._validate_override_value("provider", overrides["provider"]):
+            if "model_id" in overrides:
+                overrides = {key: value for key, value in overrides.items() if key != "model_id"}
+                rejection_reasons.append(
+                    "model_id was not applied because its provider is not configured; using the default model"
+                )
+
         # Resolve the effective model_id for this batch so max_tokens can be
         # capped against the model that will actually be in effect, not just
         # the globally configured one -- a client can override both model_id
@@ -2210,7 +2219,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             if key not in OVERRIDABLE_PARAMS:
                 rejection_reasons.append(f"'{key}' is not an overridable parameter")
                 continue
-            if allowlist is not None and key not in allowlist:
+            # ``provider`` shares the model_id allowlist entry.
+            allowlist_key = "model_id" if key == "provider" else key
+            if allowlist is not None and allowlist_key not in allowlist:
                 rejection_reasons.append(f"'{key}' is not in allowed_dynamic_overrides")
                 continue
 
@@ -2244,6 +2255,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
                 return "model_id must be a non-empty string"
             if not model_is_cataloged(value):
                 return _not_cataloged_message("model_id", value).rstrip(".")
+        elif key == "provider":
+            if not isinstance(value, str) or value not in provider_labels():
+                return f"provider '{value}' is not a configured provider; using the default provider"
         elif key == "temperature":
             if isinstance(value, bool) or not isinstance(value, (int, float)):
                 return "temperature must be a number"

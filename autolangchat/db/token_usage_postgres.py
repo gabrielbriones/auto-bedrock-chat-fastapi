@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from importlib import resources
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
+from ..providers.registry import default_provider_id
 from .token_usage_base import BaseTokenUsageStore
 
 if TYPE_CHECKING:
@@ -30,6 +31,11 @@ _COST_AGGREGATES = (
     "COUNT(*) FILTER (WHERE estimated_cost_micros IS NULL), "
     "CASE WHEN MIN(currency) = MAX(currency) THEN MIN(currency) END"
 )
+
+
+def _provider_clause(provider_id: Optional[str], keyword: str) -> "Tuple[str, Tuple[Any, ...]]":
+    """``WHERE``/``AND`` clause (possibly empty) and params restricting rows to ``provider_id``."""
+    return (f"{keyword} provider_id = %s", (provider_id,)) if provider_id else ("", ())
 
 
 _MISSING_DEPS_MSG = (
@@ -109,6 +115,13 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(ddl)
+                # Pre-existing rows came from the default provider; idempotent.
+                provider_id = default_provider_id()
+                for table in ("token_usage", "token_usage_events"):
+                    await cur.execute(
+                        f"UPDATE {table} SET provider_id = %s WHERE provider_id IS NULL",  # nosec B608
+                        (provider_id,),
+                    )
             await conn.commit()
 
     # ------------------------------------------------------------------
@@ -130,13 +143,14 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
         currency: Optional[str] = None,
         pricing_revision: Optional[str] = None,
         final: bool = True,
+        provider_id: Optional[str] = None,
     ) -> None:
         sql = """
             INSERT INTO token_usage
                 (id, session_id, user_id, model_id, input_tokens, output_tokens, turn_ts,
                  cache_read_tokens, cache_write_tokens, estimated_cost_micros, currency,
-                 pricing_revision, final)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 pricing_revision, final, provider_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO UPDATE SET
                 input_tokens = EXCLUDED.input_tokens,
                 output_tokens = EXCLUDED.output_tokens,
@@ -162,6 +176,7 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
             currency,
             pricing_revision,
             final,
+            provider_id or default_provider_id(),
         )
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
@@ -173,9 +188,9 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
             return
         sql = """
             INSERT INTO token_usage_events
-                (id, turn_id, purpose, model_family, model_id, input_tokens, output_tokens,
+                (id, turn_id, purpose, model_family, model_id, provider_id, input_tokens, output_tokens,
                  cache_read_tokens, cache_write_tokens, cache_write_1h_tokens, event_ts)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
         """
         rows = [
@@ -185,6 +200,7 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
                 e.purpose,
                 e.model_family,
                 e.model_id,
+                e.provider_id,
                 e.input_tokens,
                 e.output_tokens,
                 e.cache_read_tokens,
@@ -208,23 +224,25 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
         user_id: str,
         limit: int = 50,
         offset: int = 0,
+        provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
         if offset < 0:
             raise ValueError("offset must be non-negative")
-        sql = """
+        provider_sql, provider_params = _provider_clause(provider_id, "AND")
+        sql = f"""
             SELECT session_id, model_id, input_tokens, output_tokens,
                    cache_read_tokens, cache_write_tokens, turn_ts,
-                   id, estimated_cost_micros, currency, pricing_revision, final
+                   id, estimated_cost_micros, currency, pricing_revision, final, provider_id
             FROM token_usage
-            WHERE user_id = %s
+            WHERE user_id = %s {provider_sql}
             ORDER BY turn_ts DESC, id ASC
             LIMIT %s OFFSET %s
-        """
+        """  # nosec B608 - provider_sql is a constant fragment
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(sql, (user_id, limit, offset))
+                await cur.execute(sql, (user_id, *provider_params, limit, offset))
                 rows = await cur.fetchall()
         return [
             {
@@ -245,26 +263,58 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
                 "currency": r[9],
                 "pricing_revision": r[10],
                 "final": bool(r[11]),
+                "provider_id": r[12],
             }
             for r in rows
         ]
 
-    async def aggregate_by_model(self) -> List[Dict[str, Any]]:
+    async def aggregate_by_model(self, provider_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        where, params = _provider_clause(provider_id, "WHERE")
         sql = f"""
-            SELECT model_id, SUM(input_tokens), SUM(output_tokens),
+            SELECT provider_id, model_id, SUM(input_tokens), SUM(output_tokens),
                    SUM(cache_read_tokens), SUM(cache_write_tokens), COUNT(*),
                    {_COST_AGGREGATES}
             FROM token_usage
-            GROUP BY model_id
-            ORDER BY model_id ASC
-        """
+            {where}
+            GROUP BY provider_id, model_id
+            ORDER BY provider_id ASC, model_id ASC
+        """  # nosec B608 - where is a constant fragment
+        async with self._pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(sql, params)
+                rows = await cur.fetchall()
+        return [
+            {
+                "provider_id": r[0],
+                "model_id": r[1],
+                "input_tokens": r[2],
+                "output_tokens": r[3],
+                "cache_read_tokens": r[4],
+                "cache_write_tokens": r[5],
+                "turn_count": r[6],
+                "estimated_cost_micros": r[7],
+                "unpriced_turn_count": r[8],
+                "currency": r[9],
+            }
+            for r in rows
+        ]
+
+    async def aggregate_by_provider(self) -> List[Dict[str, Any]]:
+        sql = f"""
+            SELECT provider_id, SUM(input_tokens), SUM(output_tokens),
+                   SUM(cache_read_tokens), SUM(cache_write_tokens), COUNT(*),
+                   {_COST_AGGREGATES}
+            FROM token_usage
+            GROUP BY provider_id
+            ORDER BY provider_id ASC
+        """  # nosec B608 - constant fragments only
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(sql)
                 rows = await cur.fetchall()
         return [
             {
-                "model_id": r[0],
+                "provider_id": r[0],
                 "input_tokens": r[1],
                 "output_tokens": r[2],
                 "cache_read_tokens": r[3],
@@ -281,9 +331,11 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
         self,
         start: datetime,
         end: datetime,
+        provider_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         if end <= start:
             raise ValueError("end must be after start")
+        provider_sql, provider_params = _provider_clause(provider_id, "AND")
         # Bucket by UTC calendar date regardless of the connection's session
         # timezone. This enforces the API contract that day buckets are
         # computed in UTC — record_turn does not itself normalize turn_ts to
@@ -296,13 +348,13 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
                    SUM(cache_read_tokens), SUM(cache_write_tokens), COUNT(*),
                    {_COST_AGGREGATES}
             FROM token_usage
-            WHERE turn_ts >= %s AND turn_ts < %s
+            WHERE turn_ts >= %s AND turn_ts < %s {provider_sql}
             GROUP BY day
             ORDER BY day ASC
-        """
+        """  # nosec B608 - provider_sql is a constant fragment
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(sql, (start, end))
+                await cur.execute(sql, (start, end, *provider_params))
                 rows = await cur.fetchall()
         return [
             {
@@ -319,22 +371,23 @@ class PostgresTokenUsageStore(BaseTokenUsageStore):
             for r in rows
         ]
 
-    async def aggregate_by_user(self, limit: int = 10) -> List[Dict[str, Any]]:
+    async def aggregate_by_user(self, limit: int = 10, provider_id: Optional[str] = None) -> List[Dict[str, Any]]:
         if limit <= 0:
             raise ValueError("limit must be positive")
+        provider_sql, provider_params = _provider_clause(provider_id, "AND")
         sql = f"""
             SELECT user_id, SUM(input_tokens), SUM(output_tokens),
                    SUM(cache_read_tokens), SUM(cache_write_tokens),
                    {_COST_AGGREGATES}
             FROM token_usage
-            WHERE user_id IS NOT NULL
+            WHERE user_id IS NOT NULL {provider_sql}
             GROUP BY user_id
             ORDER BY (SUM(input_tokens) + SUM(output_tokens)) DESC, user_id ASC
             LIMIT %s
-        """
+        """  # nosec B608 - provider_sql is a constant fragment
         async with self._pool.connection() as conn:
             async with conn.cursor() as cur:
-                await cur.execute(sql, (limit,))
+                await cur.execute(sql, (*provider_params, limit))
                 rows = await cur.fetchall()
         return [
             {

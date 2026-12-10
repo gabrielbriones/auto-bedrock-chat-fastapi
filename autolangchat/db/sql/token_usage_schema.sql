@@ -120,5 +120,12 @@ END $$;
 ALTER TABLE token_usage_events
 ADD COLUMN IF NOT EXISTS cache_write_1h_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cache_write_1h_tokens >= 0);
 
+-- Migration: LLM backend that served the call. The store backfills NULLs with 'bedrock'; do it by hand if using psql.
+ALTER TABLE token_usage
+ADD COLUMN IF NOT EXISTS provider_id TEXT;
+
+ALTER TABLE token_usage_events
+ADD COLUMN IF NOT EXISTS provider_id TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_token_usage_events_turn
     ON token_usage_events (turn_id);

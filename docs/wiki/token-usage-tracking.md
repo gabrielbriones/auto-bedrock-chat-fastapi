@@ -75,8 +75,12 @@ graph as `config["configurable"]["usage_ledger"]`:
 | `summarization` | `MessagePreprocessor`, once per AI summarization chunk                                                                             |
 | `title`         | The WebSocket handler's conversation auto-titling                                                                                  |
 
-Each event carries `turn_id`, `model_family`, `model_id`, `input_tokens`,
-`output_tokens`, `cache_read_tokens`, `cache_write_tokens` and a timestamp.
+Each event carries `turn_id`, `model_family`, `model_id`, `provider_id`,
+`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` and
+a timestamp. `provider_id` is the LLM backend that served the call (distinct
+from `model_family`, the model vendor) and is written for every invocation,
+including titling, summarization and retries; it defaults to the provider the
+`model_id` belongs to (`provider_id:model_id`, or the default provider for a bare id).
 Measurement happens regardless of `token_usage_enabled`; that setting only
 controls persistence. Callers that invoke the graph without a ledger get a
 single `chat` event built from the turn's accumulated metadata. Those totals
@@ -159,9 +163,43 @@ the packaged, versioned `autolangchat/usage/pricing.json`, or from
 Keys are `family:model_id`, where `family` is the lowercase model family from
 the Bedrock model id (`anthropic`, `openai`, …); a region-prefixed inference-profile id
 (`us.anthropic.…`) falls back to the bare model's entry when it has no entry of
-its own. If **any** event in a turn uses a model missing from the table, the
+its own. The same model id can be served by more than one provider, so a table
+may also scope prices to a provider under `providers.<provider_id>.models`
+(same `family:model_id` keys and rate fields). An event is priced from its
+provider's entry first and falls back to the model-only `models` entry, so
+existing tables keep working unchanged:
+
+```json
+{
+  "pricing_revision": "2026-12-08-v1",
+  "currency": "USD",
+  "models": {
+    "openai:gpt-5.5": {
+      "input_per_million": 5.0,
+      "output_per_million": 30.0,
+      "cache_read_per_million": 0.5,
+      "cache_write_per_million": 5.0
+    }
+  },
+  "providers": {
+    "azure": {
+      "models": {
+        "openai:gpt-5.5": {
+          "input_per_million": 4.0,
+          "output_per_million": 24.0,
+          "cache_read_per_million": 0.4,
+          "cache_write_per_million": 4.0
+        }
+      }
+    }
+  }
+}
+```
+
+If **any** event in a turn uses a model missing from the table, the
 estimate is unknown: `estimated_cost` is `null` (never `0`) and
-`estimated_cost_micros` is stored as `NULL`. Uncached input is priced as
+`estimated_cost_micros` is stored as `NULL`; the admin routes and dashboard
+report such turns as unpriced rather than free. Uncached input is priced as
 `input_tokens - cache_read_tokens - cache_write_tokens` (see
 [Prompt-cache tokens](#prompt-cache-tokens)). Cache writes made with the
 one-hour TTL (`prompt_cache_ttl="1h"`) are priced at
@@ -206,6 +244,7 @@ For each chat turn, one `token_usage` row is written with:
 - `id` — the stable message id also sent to the client as `ai_response.message_id`
 - `session_id`, `user_id` — turn context (`user_id` is `None` for anonymous sessions)
 - `model_id` — the model that actually produced the response (reflects fallback-model substitution, if triggered)
+- `provider_id` — the provider that served the turn's chat model; the id is stored as written, so rows of a provider that is later removed keep it
 - `input_tokens`, `output_tokens` — summed over every usage event of the turn
 - `cache_read_tokens`, `cache_write_tokens` — prompt-cache tokens for that turn (see [Prompt-cache tokens](#prompt-cache-tokens)); `0` when nothing was cached
 - `estimated_cost_micros`, `currency`, `pricing_revision` — the cost estimate in millionths of `currency`; `NULL` when any model was unpriced
@@ -213,10 +252,28 @@ For each chat turn, one `token_usage` row is written with:
 - `turn_ts` — when the turn's first AI call happened
 
 and one `token_usage_events` row per usage event (`id` is the event id,
-plus `turn_id`, `purpose`, `model_family`, `model_id`, the four token counts and
-`event_ts`). Databases created by earlier releases had this column named
-`provider`; it is renamed on startup (see the migration note in
+plus `turn_id`, `purpose`, `model_family`, `model_id`, `provider_id`, the four
+token counts and `event_ts`). Databases created by earlier releases had the
+`model_family` column named `provider`; it is renamed on startup (see the migration note in
 [Configuration](configuration.md#dynamic-parameter-overrides)).
+
+### `provider_id` migration
+
+`token_usage.provider_id` and `token_usage_events.provider_id` are added on
+startup to databases that predate them, in both SQLite and Postgres, and
+`feedback.provider_id` is added the same way. Rows written before the column
+existed are backfilled with the **default provider's id** (`bedrock`): every
+earlier call went through the one Bedrock backend, so that is the accurate
+attribution (no `legacy` marker is used). The migration is idempotent — it only
+adds a missing column and only updates rows whose `provider_id` is `NULL`, so
+re-running it, or running it on a fresh database, changes nothing. Stored ids
+are never rewritten, so rows of a provider that is later removed from the
+configuration are kept and still render (admin routes show the raw id as the
+label). If you provision Postgres separately (`init_schema=False`), re-apply
+`token_usage_schema.sql` and `feedback_schema.sql` and run the `UPDATE ... SET
+provider_id = 'bedrock' WHERE provider_id IS NULL` statements from their
+comments. Conversation metadata does not store a model id, so no conversation
+migration is needed.
 
 `record_turn` is an upsert keyed on `id`: a pending row is replaced by the
 final one, while a final row is never overwritten, so retried writes are

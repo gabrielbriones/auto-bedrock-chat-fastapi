@@ -330,3 +330,99 @@ def test_store_write_failure_does_not_break_config_update():
     # told about it.
     assert session.metadata["config_overrides"] == {"temperature": 0.4}
     assert _sent(websocket, "config_updated")[0]["active_overrides"] == {"temperature": 0.4}
+
+
+# ---------------------------------------------------------------------------
+# Provider preference (XMGPLAT-12424)
+# ---------------------------------------------------------------------------
+
+
+def _other_model():
+    config = ChatConfig()
+    return next(model for model in config.get_available_models() if model != config.model_id)
+
+
+def test_config_update_persists_the_provider_next_to_the_model():
+    model = _other_model()
+
+    async def scenario():
+        store = await _open_store()
+        handler, _ = _make_handler(store)
+
+        await handler._handle_config_update(_websocket(), {"config_overrides": {"model_id": model}})
+
+        row = await store.get_settings("alice")
+        await store.close()
+        return row
+
+    row = asyncio.run(scenario())
+
+    assert row["settings"]["provider"] == "bedrock"
+    assert row["settings"]["model_id"].endswith(model.split(".", 1)[-1])
+
+
+def test_reconnect_restores_the_persisted_provider_and_model():
+    model = _other_model()
+
+    async def scenario():
+        store = await _open_store()
+        handler, _ = _make_handler(store)
+        await handler._handle_config_update(_websocket(), {"config_overrides": {"model_id": model}})
+        stored = (await store.get_settings("alice"))["settings"]
+
+        reconnect_handler, session = _make_handler(store)
+        websocket = _websocket()
+        await reconnect_handler._hydrate_user_settings(websocket)
+        await store.close()
+        return stored, session, websocket
+
+    stored, session, websocket = asyncio.run(scenario())
+
+    assert session.metadata["config_overrides"] == stored
+    assert _sent(websocket, "config_updated")[0]["rejected_overrides"] == []
+
+
+def test_stale_provider_falls_back_to_the_defaults_and_the_user_is_told():
+    model = _other_model()
+
+    async def scenario():
+        store = await _open_store()
+        await store.set_settings("alice", {"provider": "retired", "model_id": model, "temperature": 0.3})
+        handler, session = _make_handler(store)
+        websocket = _websocket()
+
+        await handler._hydrate_user_settings(websocket)
+
+        row = await store.get_settings("alice")
+        await store.close()
+        return row, session, websocket
+
+    row, session, websocket = asyncio.run(scenario())
+
+    # Neither the provider nor its model is applied, and the stale pair is dropped for good.
+    assert session.metadata["config_overrides"] == {"temperature": 0.3}
+    assert row["settings"] == {"temperature": 0.3}
+    reasons = _sent(websocket, "config_updated")[0]["rejected_overrides"]
+    assert any("retired" in reason and "default provider" in reason for reason in reasons)
+    assert any("default model" in reason for reason in reasons)
+
+
+def test_provider_override_is_accepted_for_a_configured_provider():
+    config = ChatConfig().model_copy(update={"enable_dynamic_overrides": True})
+
+    valid, rejected = config.validate_overrides({"provider": "bedrock", "model_id": config.model_id})
+
+    assert (valid["provider"], rejected) == ("bedrock", [])
+
+
+def test_provider_follows_the_model_id_allowlist_entry():
+    allowed = ChatConfig().model_copy(
+        update={"enable_dynamic_overrides": True, "allowed_dynamic_overrides": ["model_id"]}
+    )
+    blocked = ChatConfig().model_copy(
+        update={"enable_dynamic_overrides": True, "allowed_dynamic_overrides": ["temperature"]}
+    )
+
+    assert allowed.validate_overrides({"provider": "bedrock"}) == ({"provider": "bedrock"}, [])
+    valid, rejected = blocked.validate_overrides({"provider": "bedrock"})
+    assert valid == {} and "allowed_dynamic_overrides" in rejected[0]

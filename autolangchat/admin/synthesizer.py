@@ -538,11 +538,13 @@ class FeedbackSynthesizer:
         ledger = _operation_ledger.get()
         if ledger is not None:
             usage_metadata = getattr(ai_msg, "usage_metadata", None)
+            provider, ref = registry.provider_for(model_id)
             ledger.record_usage_metadata(
                 purpose="summarization",
                 model_id=model_id,
+                provider_id=ref.provider_id,
                 usage_metadata=usage_metadata,
-                normalized_usage=registry.provider_for(model_id)[0].normalize_usage(usage_metadata),
+                normalized_usage=provider.normalize_usage(usage_metadata),
             )
         raw_content_val = ai_msg.content
         return (

@@ -181,3 +181,34 @@ def test_record_usage_metadata_keeps_raw_cache_ttl_details_alongside_normalized_
 
 def test_ledger_generates_a_turn_id_when_none_given():
     assert UsageLedger().turn_id != UsageLedger().turn_id
+
+
+def test_event_provider_id_is_derived_from_the_model_reference():
+    ledger = UsageLedger("turn-1")
+    ledger.record(purpose="chat", model_family="anthropic", model_id="model-a", input_tokens=1)
+    ledger.record(purpose="chat", model_family="anthropic", model_id="model-a", provider_id="other", input_tokens=1)
+
+    assert [event.provider_id for event in ledger.events] == ["bedrock", "other"]
+
+
+def test_record_usage_metadata_stamps_the_provider_on_every_purpose():
+    ledger = UsageLedger("turn-1")
+    usage = {"input_tokens": 3, "output_tokens": 1}
+
+    for purpose in ("chat", "retry", "summarization", "title"):
+        event = ledger.record_usage_metadata(purpose=purpose, model_id="model-a", usage_metadata=usage)
+        assert event.provider_id == "bedrock"
+    explicit = ledger.record_usage_metadata(
+        purpose="chat", model_id="model-a", provider_id="other", usage_metadata=usage
+    )
+
+    assert explicit.provider_id == "other"
+    assert explicit.to_dict()["provider_id"] == "other"
+
+
+def test_empty_model_id_counts_as_a_bare_id_on_the_default_provider():
+    ledger = UsageLedger("turn-1")
+
+    event = ledger.record(purpose="summarization", model_family="x", model_id="", input_tokens=1)
+
+    assert event.provider_id == "bedrock"

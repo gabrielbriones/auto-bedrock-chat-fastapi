@@ -77,6 +77,7 @@ async def persist_turn_usage(
     session_id: str,
     user_id: Optional[str],
     model_id: str,
+    provider_id: str,
     estimate: Optional[CostEstimate],
     final: bool,
     timeout: float,
@@ -105,6 +106,7 @@ async def persist_turn_usage(
             currency=estimate.currency if estimate else None,
             pricing_revision=estimate.pricing_revision if estimate else None,
             final=final,
+            provider_id=provider_id,
         )
         # After the turn row, so a missing events table can't block it.
         await store.record_events(events)
