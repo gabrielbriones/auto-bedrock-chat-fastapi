@@ -91,8 +91,10 @@ file change.
 Unknown fields are rejected. The `openai` and `openai_compatible` entries are validated today, but their adapters ship
 separately. Until then such an entry is **unavailable**: startup logs a warning, the other providers keep working, and
 choosing a model of that provider fails with a clear message. The default provider must be of an available type
-(`bedrock` for now), because bare model ids belong to it. Every `bedrock` entry's `default_model`, `fallback_model` and
-`available_models` are checked against the Bedrock catalog at startup, not only the default entry's.
+(`bedrock` for now), because bare model ids belong to it. Every entry's `default_model`, `fallback_model` and
+`available_models` are checked against the catalog of the provider each model belongs to (for Bedrock, the
+langchain-aws profile table) at startup, not only the default entry's. A `fallback_model` must be a model of the
+entry's own provider.
 
 **`credential_ref`** says where a provider's secret comes from; secrets are never written in the file, are held as
 `SecretStr`, and never appear in logs, `repr()`, error messages, `/chat/health` or the bootstrap payload.
@@ -162,7 +164,7 @@ AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","label":"Amazon Bedrock","
 
 > **Per-model capabilities.** `AUTOCHAT_TEMPERATURE`, `AUTOCHAT_TOP_P` and
 > `AUTOCHAT_MAX_TOKENS` are applied according to what the selected model
-> actually supports (from `langchain_aws.data._profiles`): parameters a model
+> actually supports (from its [model profile](#model-profiles)): parameters a model
 > rejects are dropped, `max_tokens` is clamped down to the model's
 > `max_output_tokens` cap, and only one of `temperature`/`top_p` is ever sent
 > (Bedrock Converse rejects requests carrying both). So a value that's valid
@@ -181,7 +183,32 @@ override accept either form:
 
 The text before the first `:` is a provider id only if a provider with that id exists, so Bedrock ids that
 contain a colon (`amazon.nova-pro-v1:0`) stay bare. Values are normalized to the bare id when they name the
-default provider. Ids of a `bedrock` provider must still be in its catalog.
+default provider. Every id must be in its provider's catalog (see [Model profiles](#model-profiles)).
+
+#### Model profiles
+
+Each provider describes its models with a `ModelProfile`; validation, the settings catalog, truncation
+thresholds, the context budget and artifact/spill limits all read it from the model's own provider. Bedrock
+profiles come from the langchain-aws profile table; other provider types declare theirs (inline in the provider
+entry once their adapters ship).
+
+| Field                  | Meaning                                                                    | Default without a profile           |
+| ---------------------- | -------------------------------------------------------------------------- | ----------------------------------- |
+| `name`                 | Display name in the model picker and chat header                           | the model id                        |
+| `family`               | Raw model-family key (`anthropic`); picks the chars/token ratios and group | none (conservative ratios, "Other") |
+| `max_input_tokens`     | Context window; truncation, context budget and artifact limits derive from it | `16384`                          |
+| `max_output_tokens`    | Output cap; `max_tokens` is clamped to it                                  | unknown (`max_tokens` not clamped)  |
+| `supports_temperature` | Whether `temperature` is sent                                              | `true`                              |
+| `supports_top_p`       | Whether `top_p` is sent                                                    | `true`                              |
+| `tool_calling`         | Whether tools are bound                                                    | `true`                              |
+| `reasoning`            | Reasoning model                                                            | `false`                             |
+| `prompt_caching`       | Accepts Converse `cachePoint` blocks (Bedrock only)                        | `false`                             |
+| `chars_per_token`      | Overrides the family's chars/token ratios for every content kind           | none                                |
+| `pricing`              | Price per million input/output tokens                                      | none                                |
+
+A provider without a catalog accepts any model; a model it has no profile for gets the defaults above, and
+startup logs a warning naming it (the context budget also warns once per model). Token limits must be positive
+integers and `chars_per_token` a positive number.
 
 ### Prompt Caching
 
@@ -292,7 +319,7 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 | `AUTOCHAT_MODEL_FAMILY`              | _(all families)_      | Comma-separated allowlist of model families (the model vendor, e.g. `Anthropic,Meta,OpenAI`) offered in the sidebar's `model_id` dropdown, matched case-insensitively against family labels |
 | `AUTOCHAT_MODEL_DISCOVERY_ENABLED`   | `true`                | Filter the dropdown to models this AWS account can actually invoke in this region, by querying the Bedrock control plane once at startup                                                    |
 
-> When the default provider's `available_models` is unset, the dropdown is derived from `langchain_aws.data._profiles._PROFILES` and includes every model profile that supports tool calling. Models are grouped by model family and labeled with each profile's human-readable `name`. Set `available_models` on the provider entry to restrict the dropdown to a comma-separated subset.
+> When the default provider's `available_models` is unset, the dropdown is the default provider's model catalog (for Bedrock, the langchain-aws profile table) and includes every model that supports tool calling. Models are grouped by model family and labeled with each profile's human-readable `name`. Set `available_models` on the provider entry to restrict the dropdown to a comma-separated subset.
 >
 > `AUTOCHAT_MODEL_FAMILY` filters whichever model list is already in effect (the provider's `available_models`, or the full built-in catalog) down to models from the given families only — e.g. `AUTOCHAT_MODEL_FAMILY=Anthropic,Meta,OpenAI` limits the sidebar to those three vendors regardless of how many models each has. Family names are matched case-insensitively against the labels produced by `get_model_family()`/`MODEL_FAMILY_DISPLAY_NAMES`, and unrecognized names are rejected at startup (server refuses to start, same as an unknown `model_id`).
 >
@@ -304,9 +331,9 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 > - The bootstrap config served to the SPA (`available_models[]` and `available_model_groups[]`) now uses `model_family` instead of `provider`. Custom frontends reading those keys must be updated; the bundled SPA already is.
 > - Python API: `get_model_provider()` → `get_model_family()`, `PROVIDER_DISPLAY_NAMES` → `MODEL_FAMILY_DISPLAY_NAMES`, `provider_for_model()` → `family_for_model()`, `ContextBudget.provider` → `ContextBudget.model_family`, and `UsageLedger.record(provider=...)` → `record(model_family=...)`. `scripts/calibrate_context_budget.py` flags are now `--families` / `--per-family`.
 >
-> `AUTOCHAT_MODEL_DISCOVERY_ENABLED` addresses a gap the profile table can't: `_PROFILES` is a **static table compiled into the installed langchain-aws release**, so it describes models that exist somewhere in AWS rather than models _this_ account can invoke in _this_ region. Selecting one of the gaps fails at call time with `ValidationException: The provided model identifier is invalid` — in `us-west-2` this affected 25 of 65 catalog entries: other regions' inference profiles (`eu.`/`jp.`/`au.` prefixes), models not offered in the account (`openai.gpt-5.4`, `openai.gpt-5.5`), and ids whose invocable form carries a version suffix the profile table omits (`openai.gpt-oss-120b` vs `openai.gpt-oss-120b-1:0`). When enabled, the plugin calls `ListFoundationModels` + `ListInferenceProfiles` once during startup and intersects the result with the catalog. Requires the `bedrock:ListFoundationModels` IAM action (and `bedrock:ListInferenceProfiles` for region-prefixed ids — if only that one is denied, foundation-model ids are still used and a warning is logged). Any failure, denial or timeout degrades to the unfiltered catalog, so discovery never blocks startup. Note that `ListFoundationModels` reports models _offered_ in the region and does not reflect per-model access grants, so a listed model can still fail with `AccessDeniedException` until access is requested in the Bedrock console.
+> `AUTOCHAT_MODEL_DISCOVERY_ENABLED` addresses a gap the Bedrock profile table can't: it is a **static table compiled into the installed langchain-aws release**, so it describes models that exist somewhere in AWS rather than models _this_ account can invoke in _this_ region. Selecting one of the gaps fails at call time with `ValidationException: The provided model identifier is invalid` — in `us-west-2` this affected 25 of 65 catalog entries: other regions' inference profiles (`eu.`/`jp.`/`au.` prefixes), models not offered in the account (`openai.gpt-5.4`, `openai.gpt-5.5`), and ids whose invocable form carries a version suffix the profile table omits (`openai.gpt-oss-120b` vs `openai.gpt-oss-120b-1:0`). When enabled, the plugin calls `ListFoundationModels` + `ListInferenceProfiles` once during startup and intersects the result with the catalog. Requires the `bedrock:ListFoundationModels` IAM action (and `bedrock:ListInferenceProfiles` for region-prefixed ids — if only that one is denied, foundation-model ids are still used and a warning is logged). Any failure, denial or timeout degrades to the unfiltered catalog, so discovery never blocks startup. Note that `ListFoundationModels` reports models _offered_ in the region and does not reflect per-model access grants, so a listed model can still fail with `AccessDeniedException` until access is requested in the Bedrock console.
 >
-> `model_id`, `fallback_model`, and every entry in `available_models` must be a model ID known to `_PROFILES` — the server refuses to start otherwise. The backend continues to use the raw `model_id` internally. The `temperature` and `top_p` sliders are shown or hidden together based on the selected model's `_PROFILES[...]["temperature"]` flag (there's no separate `top_p` flag, and models that disable temperature sampling generally don't accept `top_p` either). The `max_tokens` control's upper bound is capped to the selected model's `_PROFILES[...]["max_output_tokens"]`; switching models or resetting to defaults clamps the current value down (and persists the clamped value) if it would otherwise exceed the new model's limit. The `kb_top_k_results` and `kb_similarity_threshold` controls are only shown while `enable_rag` is on.
+> `model_id`, `fallback_model`, and every entry in `available_models` must be in the model catalog of its provider (see [Model profiles](#model-profiles)) — the server refuses to start otherwise. The backend continues to use the raw `model_id` internally. The `temperature` and `top_p` sliders are shown or hidden together based on the selected model's `supports_temperature` profile flag (models that disable temperature sampling generally don't accept `top_p` either). The `max_tokens` control's upper bound is capped to the selected model's `max_output_tokens` profile value; switching models or resetting to defaults clamps the current value down (and persists the clamped value) if it would otherwise exceed the new model's limit. The `kb_top_k_results` and `kb_similarity_threshold` controls are only shown while `enable_rag` is on.
 >
 > Overridable parameters: `model_id`, `temperature`, `max_tokens`, `top_p`, `enable_ai_summarization`, `enable_rag`, `kb_top_k_results`, `kb_similarity_threshold`. `max_tool_calls` and `preserve_system_message` are intentionally excluded for now.
 
@@ -356,7 +383,8 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 ### Token Budget / Truncation
 
 > These thresholds are **no longer configurable** via env
-> var — they are computed automatically from the default provider's `default_model` > `max_input_tokens` (via `langchain_aws.data._profiles`), scaled
+> var — they are computed automatically from the selected model's `max_input_tokens` (from its
+> [model profile](#model-profiles); `16384` for a model without one), scaled
 > proportionally from the values below (tuned for a 1,000,000-token model).
 > To change truncation behavior, change `default_model` instead. See
 > [token-management.md](token-management.md#configuration) for details.

@@ -2395,7 +2395,7 @@ class AutoLangChatPlugin:
     async def _startup_discover_models(self) -> None:
         """Filter the sidebar model catalog down to what this account can invoke.
 
-        ``DEFAULT_AVAILABLE_MODELS`` comes from langchain-aws's static profile
+        The default provider's catalog (for Bedrock, langchain-aws's static profile
         table, which lists models that may not exist in this account/region --
         selecting one fails with "The provided model identifier is invalid"
         (XMGPLAT-11193). Ask the Bedrock control plane once and intersect.

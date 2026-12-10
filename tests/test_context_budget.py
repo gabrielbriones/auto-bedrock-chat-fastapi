@@ -513,7 +513,7 @@ class TestContextBudget:
         assert len(warnings) == 1
 
     def test_profile_failure_falls_back(self):
-        with patch.object(cb, "get_model_profile", return_value={}):
+        with patch.object(cb, "profile_for", side_effect=ValueError("no profile")):
             budget = ContextBudget.for_model(CLAUDE, max_tokens=100)
         assert budget.max_input_tokens == DEFAULT_MAX_INPUT_TOKENS_UNKNOWN
 

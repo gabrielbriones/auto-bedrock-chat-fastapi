@@ -1,4 +1,4 @@
-"""Per-model Bedrock capability handling.
+"""Per-model Bedrock capability handling (part of the Bedrock adapter).
 
 ``ChatBedrockConverse`` is constructed in four places (the chat graph's
 ``_build_llm()``, the conversation-title client, the ``/chat/health`` probe
@@ -28,6 +28,11 @@ Profile data is incomplete in two ways this module papers over:
 Finally, :func:`discover_invocable_model_ids` answers the question the profile
 table can't: which of those models the *deployment's* AWS account can actually
 invoke in its region. See the "Live catalog discovery" section at the bottom.
+
+Only :class:`~autolangchat.providers.bedrock.BedrockProvider` and Bedrock-only
+code (``cachePoint`` prompt caching) should call these helpers; everything else
+reads limits and capabilities through the model's provider
+(:func:`~autolangchat.providers.registry.profile_for`).
 """
 
 from __future__ import annotations
@@ -36,11 +41,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from .config import MODEL_ID_REGION_PREFIXES, split_model_id
-
-try:
-    from langchain_aws.data._profiles import _PROFILES
-except ImportError:  # pragma: no cover - config.py already fails fast on this
-    _PROFILES = {}  # type: ignore[assignment]
+from .providers.bedrock_profiles import BEDROCK_PROFILES as _PROFILES
 
 logger = logging.getLogger(__name__)
 
@@ -170,6 +171,11 @@ def _lookup(table: Dict[str, Dict[str, Any]], model_id: str) -> Dict[str, Any]:
         if entry is not None:
             return entry
     return {}
+
+
+def has_model_profile(model_id: str) -> bool:
+    """Whether the langchain-aws table has an entry for ``model_id`` (or its other region-prefix spelling)."""
+    return bool(_lookup(_PROFILES, model_id))
 
 
 def get_model_profile(model_id: str) -> Dict[str, Any]:

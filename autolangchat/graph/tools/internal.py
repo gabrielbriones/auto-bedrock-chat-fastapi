@@ -28,7 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 from ...artifacts import ArtifactScope, ArtifactStore
-from ...context_budget import ContextBudget, chars_per_token
+from ...context_budget import ContextBudget
 from ...defaults import CONTEXT_BUDGET_KIND_JSON, CONTEXT_BUDGET_KINDS, CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS
 
 TOOL_UNAVAILABLE = "tool_unavailable"
@@ -100,7 +100,7 @@ class ToolContext:
         return CONTEXT_BUDGET_PER_MESSAGE_OVERHEAD_TOKENS + name_and_id
 
     def _chars_per_token(self) -> float:
-        return min(chars_per_token(kind, self.context_budget.model_family) for kind in CONTEXT_BUDGET_KINDS)
+        return min(self.context_budget.chars_per_token(kind) for kind in CONTEXT_BUDGET_KINDS)
 
 
 @dataclass(frozen=True)

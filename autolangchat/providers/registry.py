@@ -154,12 +154,21 @@ class ProviderRegistry:
             raise ConfigurationError(f"Default provider '{self._default_id}' is not registered")
 
     @classmethod
-    def from_configs(cls, configs: Sequence[ProviderConfig], settings: Any = None) -> "ProviderRegistry":
+    def from_configs(
+        cls,
+        configs: Sequence[ProviderConfig],
+        settings: Any = None,
+        *,
+        require_usable_default: bool = True,
+        warn_unavailable: bool = True,
+    ) -> "ProviderRegistry":
         """Build adapters with the factory registered for each entry's ``type``.
 
         An entry whose type has no adapter yet (e.g. ``openai`` before its adapter ships) does not break the
-        others: it is registered as unavailable, with a warning, and fails clearly only when it is used. The
-        default provider must be usable, because bare model ids belong to it.
+        others: it is registered as unavailable, with a warning (unless ``warn_unavailable`` is ``False``), and
+        fails clearly only when it is used. The default provider must be usable, because bare model ids belong
+        to it, unless ``require_usable_default`` is ``False`` (model metadata lookups, which only need the
+        catalogs).
         """
         if not configs:
             raise ConfigurationError("At least one LLM provider is required")
@@ -168,12 +177,13 @@ class ProviderRegistry:
         for config in configs:
             factory = _PROVIDER_TYPES.get(config.type)
             if factory is None:
-                if config.id == default_id:
+                if config.id == default_id and require_usable_default:
                     raise ConfigurationError(
                         f"The default provider '{config.id}' has type '{config.type}', which has no adapter yet "
                         f"(available: {sorted(_PROVIDER_TYPES)}). Make a provider of an available type the default."
                     )
-                _warn_unavailable(config)
+                if warn_unavailable:
+                    _warn_unavailable(config)
                 providers.append(UnavailableProvider(config, sorted(_PROVIDER_TYPES)))
                 continue
             providers.append(factory(config, settings))
@@ -217,6 +227,60 @@ class ProviderRegistry:
         provider, ref = self.provider_for(model)
         return provider.capabilities(ref)
 
+    def list_models(self) -> list[ModelProfile]:
+        """The catalogs of every provider; the same model id on two providers is two profiles."""
+        return [profile for provider in self._providers.values() for profile in provider.list_models()]
+
+    def find_profile(self, model: ModelLike) -> ModelProfile | None:
+        """The catalog profile of ``model`` from its own provider, or ``None`` when it has none."""
+        provider, ref = self.provider_for(model)
+        return provider.get_profile(ref)
+
+    def profile(self, model: ModelLike) -> ModelProfile:
+        """The profile of ``model``; its provider's conservative defaults (``is_default=True``) when it has none."""
+        provider, ref = self.provider_for(model)
+        return provider.get_profile(ref) or provider.default_profile(ref)
+
+    def accepts_model(self, model: ModelLike) -> bool:
+        """Whether ``model`` belongs to the catalog of its own provider."""
+        provider, ref = self.provider_for(model)
+        return provider.accepts_model(ref)
+
+    def catalog_label(self, model: ModelLike) -> str:
+        """How errors name the catalog ``model`` is checked against (e.g. ``"Bedrock model profile"``)."""
+        provider, _ref = self.provider_for(model)
+        return getattr(provider, "catalog_label", f"model of provider '{provider.id}'")
+
+    def warn_unprofiled_models(self, configs: Sequence[ProviderConfig]) -> list[str]:
+        """Log a warning for each configured model whose provider has no profile for it; return their keys.
+
+        Such a model still works, with the conservative defaults of :meth:`ModelProvider.default_profile`.
+        """
+        unprofiled: list[str] = []
+        for config in configs:
+            provider = self._providers.get(config.id)
+            if provider is None or not getattr(provider, "available", True):
+                continue
+            values = [config.default_model, config.fallback_model, *config.available_models]
+            for value in dict.fromkeys(value for value in values if value):
+                ref = ModelRef.parse(value, default_provider_id=config.id, provider_ids=self._providers)
+                owner = self._providers[ref.provider_id]
+                if owner.get_profile(ref) is not None:
+                    continue
+                default = owner.default_profile(ref)
+                unprofiled.append(str(ref))
+                logger.warning(
+                    "Model '%s' has no profile in the catalog of provider '%s'; using conservative defaults "
+                    "(max_input_tokens=%s, max_output_tokens=%s, tool_calling=%s). Declare a profile for it to "
+                    "get its real limits. See docs/wiki/configuration.md (Model profiles).",
+                    ref.model_id,
+                    ref.provider_id,
+                    default.max_input_tokens,
+                    default.max_output_tokens,
+                    default.tool_calling,
+                )
+        return unprofiled
+
     def build_chat_model(self, model: ModelLike, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
         provider, ref = self.provider_for(model)
         return provider.build_chat_model(ref, params, tools)
@@ -251,8 +315,35 @@ def get_provider_registry(settings: Any = None) -> ProviderRegistry:
     return ProviderRegistry.from_configs(active_provider_configs(), settings)
 
 
+def get_catalog_registry(settings: Any = None) -> ProviderRegistry:
+    """Like :func:`get_provider_registry`, for model metadata only: an unusable default provider is tolerated."""
+    return ProviderRegistry.from_configs(
+        active_provider_configs(), settings, require_usable_default=False, warn_unavailable=False
+    )
+
+
 def capabilities_for(model: ModelLike | None, settings: Any = None) -> ModelCapabilities:
     """Capabilities of ``model`` from its provider; unknown-model defaults when ``model`` is empty."""
     if not model:
         return ModelCapabilities()
     return get_provider_registry(settings).capabilities(model)
+
+
+def profile_for(model: ModelLike, settings: Any = None) -> ModelProfile:
+    """Profile of ``model`` from its own provider, or that provider's conservative defaults."""
+    return get_catalog_registry(settings).profile(model)
+
+
+def find_profile_for(model: ModelLike | None, settings: Any = None) -> ModelProfile | None:
+    """Catalog profile of ``model`` from its own provider; ``None`` when unknown or ``model`` is empty."""
+    if not model:
+        return None
+    return get_catalog_registry(settings).find_profile(model)
+
+
+def model_is_cataloged(model: ModelLike) -> bool:
+    """Whether ``model`` is accepted by its own provider's catalog; ``False`` for a malformed reference."""
+    try:
+        return get_catalog_registry().accepts_model(model)
+    except ValueError:
+        return False
