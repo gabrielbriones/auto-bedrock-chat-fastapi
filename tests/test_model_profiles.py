@@ -97,6 +97,9 @@ def _isolated(monkeypatch, tmp_path):
     for name in ("AUTOCHAT_PROVIDERS", "AUTOCHAT_PROVIDERS_FILE"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+    # validate_config requires resolvable ambient AWS credentials for the Bedrock provider; CI has none
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.chdir(tmp_path)  # keeps the repo's .env.test out of the way
     original = dict(_PROVIDER_TYPES)
     clear_provider_config_cache()
