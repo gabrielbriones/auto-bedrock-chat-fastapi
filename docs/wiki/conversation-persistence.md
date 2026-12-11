@@ -39,14 +39,15 @@ unset, the SQLite backend reuses `AUTOCHAT_FEEDBACK_DATABASE_PATH`, then
 
 ### Configuration reference
 
-| Setting                            | Env var                                     | Default  | Notes                                                                                      |
-| ---------------------------------- | ------------------------------------------- | -------- | ------------------------------------------------------------------------------------------ |
-| `conversation_persistence_enabled` | `AUTOCHAT_CONVERSATION_PERSISTENCE_ENABLED` | `false`  | Master switch                                                                              |
-| `conversation_storage_type`        | `AUTOCHAT_CONVERSATION_STORAGE_TYPE`        | `sqlite` | `sqlite` (zero-config) or `postgres`                                                       |
-| `conversation_db_path`             | `AUTOCHAT_CONVERSATION_DB_PATH`             | `None`   | SQLite file path; falls back to `AUTOCHAT_FEEDBACK_DATABASE_PATH`, then `KB_DATABASE_PATH` |
-| `conversation_postgres_url`        | `AUTOCHAT_CONVERSATION_POSTGRES_URL`        | `None`   | Falls back to `AUTOCHAT_FEEDBACK_POSTGRES_URL`, then `AUTOCHAT_KB_POSTGRES_URL`            |
-| `max_conversations_per_user`       | `AUTOCHAT_MAX_CONVERSATIONS_PER_USER`       | `100`    | Oldest (by `updated_at`) conversations beyond this cap are pruned on creation              |
-| `conversation_title_model_id`      | `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID`      | `None`   | Bedrock model used to auto-generate titles; falls back to the main chat `model_id`         |
+| Setting                            | Env var                                     | Default  | Notes                                                                                                       |
+| ---------------------------------- | ------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------- |
+| `conversation_persistence_enabled` | `AUTOCHAT_CONVERSATION_PERSISTENCE_ENABLED` | `false`  | Master switch                                                                                               |
+| `conversation_storage_type`        | `AUTOCHAT_CONVERSATION_STORAGE_TYPE`        | `sqlite` | `sqlite` (zero-config) or `postgres`                                                                        |
+| `conversation_db_path`             | `AUTOCHAT_CONVERSATION_DB_PATH`             | `None`   | SQLite file path; falls back to `AUTOCHAT_FEEDBACK_DATABASE_PATH`, then `KB_DATABASE_PATH`                  |
+| `conversation_postgres_url`        | `AUTOCHAT_CONVERSATION_POSTGRES_URL`        | `None`   | Falls back to `AUTOCHAT_FEEDBACK_POSTGRES_URL`, then `AUTOCHAT_KB_POSTGRES_URL`                             |
+| `max_conversations_per_user`       | `AUTOCHAT_MAX_CONVERSATIONS_PER_USER`       | `100`    | Oldest (by `updated_at`) conversations beyond this cap are pruned on creation                               |
+| `conversation_title_model_id`      | `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID`      | `None`   | Model (`[provider_id:]model_id`) used to auto-generate titles; when unset, the model that answered the turn |
+| `conversation_title_enabled`       | `AUTOCHAT_CONVERSATION_TITLE_ENABLED`       | `true`   | `false` calls no model for titles: a new conversation gets the first 50 characters of its first message     |
 
 The optional `[postgres]` extra is required for the Postgres backend:
 
@@ -394,10 +395,13 @@ described above apply regardless of what the client renders.
 
 The first time a connection creates a new conversation, the plugin
 generates a short title (5–8 words) from the first user message + assistant
-reply in the background, using `conversation_title_model_id` (or the main
-`model_id`). This never delays the `ai_response` — the title arrives later
+reply in the background, using `conversation_title_model_id`, or else the model
+that answered that turn (so a session on another provider titles with that
+provider). This never delays the `ai_response` — the title arrives later
 via `conversation_titled`. If the LLM call fails or isn't configured, the
-title falls back to a truncated prefix of the first user message.
+title falls back to a truncated prefix of the first user message. With
+`AUTOCHAT_CONVERSATION_TITLE_ENABLED=false` no model is called and that prefix is
+always the title.
 
 A manual rename always wins over auto-titling. A `conversation_rename` on
 the same connection cancels the in-flight title generation. Regardless of

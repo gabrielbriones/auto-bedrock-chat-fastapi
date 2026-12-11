@@ -16,7 +16,7 @@ Also covers ``WebSocketChatHandler._build_title_llm_client``, which builds the
 client through the provider registry (XMGPLAT-11854).
 """
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from autolangchat.conversation_titler import _TITLE_SYSTEM_PROMPT, generate_conversation_title
 from autolangchat.usage.ledger import UsageLedger
@@ -150,3 +150,37 @@ def test_title_client_falls_back_to_none_when_construction_fails():
 
     with patch("langchain_aws.ChatBedrockConverse", side_effect=RuntimeError("no credentials")):
         assert handler._build_title_llm_client() is None
+
+
+def test_the_title_uses_the_model_of_the_turn_unless_one_is_configured():
+    handler = _title_client_handler()
+    assert handler._title_model_id("token_factory:glm-5.3-flash") == "token_factory:glm-5.3-flash"
+    assert handler._title_model_id() == handler.config.model_id
+
+    configured = _title_client_handler(conversation_title_model_id="meta.llama3-3-70b-instruct-v1:0")
+    assert configured._title_model_id("token_factory:glm-5.3-flash") == "meta.llama3-3-70b-instruct-v1:0"
+
+
+def test_the_title_client_is_built_for_the_given_model():
+    handler = _title_client_handler()
+    registry = MagicMock()
+
+    with patch("autolangchat.websocket_handler.get_provider_registry", return_value=registry):
+        client = handler._build_title_llm_client("token_factory:glm-5.3-flash")
+
+    assert client is registry.build_chat_model.return_value
+    assert registry.build_chat_model.call_args.args[0] == "token_factory:glm-5.3-flash"
+
+
+def test_titles_can_be_turned_off_without_calling_any_model():
+    handler = _title_client_handler(conversation_title_enabled=False)
+
+    with patch("autolangchat.websocket_handler.get_provider_registry") as registry:
+        assert handler._build_title_llm_client("anything") is None
+
+    registry.assert_not_called()
+
+
+async def test_a_turned_off_title_is_the_start_of_the_first_message():
+    title = await generate_conversation_title(None, [{"role": "user", "content": "hello there"}])
+    assert title == "hello there"

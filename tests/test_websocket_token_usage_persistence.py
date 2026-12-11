@@ -254,7 +254,7 @@ def _title_handler(token_usage_store=None):
     handler.conversation_store = MagicMock()
     handler.conversation_store.get_conversation = AsyncMock(return_value={"title": None})
     handler.conversation_store.set_title_if_unset = AsyncMock(return_value=True)
-    handler._build_title_llm_client = lambda: _TitleLLM()
+    handler._build_title_llm_client = lambda model_id=None: _TitleLLM()
     return handler
 
 
@@ -295,6 +295,20 @@ def test_title_call_is_added_to_the_turn_and_sent_as_final_usage_updated():
     assert (kwargs["turn_id"], kwargs["input_tokens"], kwargs["final"]) == ("msg-abc", 550, True)
     (events,) = store.record_events.await_args.args
     assert len(events) == 6
+
+
+def test_the_title_is_generated_with_the_model_of_the_turn():
+    handler = _title_handler()
+    handler.config.conversation_title_model_id = None
+    built = []
+    handler._build_title_llm_client = lambda model_id=None: built.append(model_id) or _TitleLLM()
+    turn_usage = _turn_usage(_ledger_with_chat_and_summaries(), enabled=False)
+    turn_usage.chat_config.model_id = "token_factory:glm-5.3-flash"
+
+    asyncio.run(_run_title(handler, turn_usage))
+
+    assert built == ["token_factory:glm-5.3-flash"]
+    assert turn_usage.ledger.events[-1].model_id == "token_factory:glm-5.3-flash"
 
 
 def test_usage_updated_is_sent_without_writing_when_persistence_is_disabled():

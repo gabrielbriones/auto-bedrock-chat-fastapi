@@ -1,3 +1,5 @@
+import autolangchat.usage.pricing as pricing_module
+from autolangchat.providers.base import ModelPricing, ModelProfile, ModelRef, ProviderConfig
 from autolangchat.usage.ledger import UsageEvent, UsageLedger
 from autolangchat.usage.pricing import estimate_cost, summarize_usage
 
@@ -288,3 +290,69 @@ def test_provider_scoped_price_applies_per_event_in_a_mixed_turn():
     events = [_plain_event(provider_id="openai"), _plain_event(provider_id="bedrock")]
 
     assert estimate_cost(events, _PROVIDER_TABLE).estimated_cost_micros == 4_000_000
+
+
+def _declare_prices(monkeypatch, **pricing):
+    config = ProviderConfig(
+        id="local",
+        type="openai_compatible",
+        models=(
+            ModelProfile(
+                ref=ModelRef("local", "model-a"),
+                family="anthropic",
+                pricing=ModelPricing(**{"input_per_million": 2.0, "output_per_million": 8.0, **pricing}),
+            ),
+            ModelProfile(ref=ModelRef("local", "unpriced"), family="anthropic"),
+        ),
+    )
+    monkeypatch.setattr(pricing_module, "active_provider_configs", lambda: [config])
+
+
+def test_prices_declared_on_a_provider_model_are_used(monkeypatch):
+    _declare_prices(monkeypatch)
+    event = _event(
+        provider_id="local",
+        model_id="local:model-a",
+        input_tokens=1_000_000,
+        output_tokens=500_000,
+        cache_read_tokens=0,
+        cache_write_tokens=0,
+    )
+
+    assert estimate_cost([event]).estimated_cost_micros == 6_000_000
+
+
+def test_cached_tokens_of_a_declared_price_default_to_the_input_rate(monkeypatch):
+    _declare_prices(monkeypatch)
+    event = _event(provider_id="local", model_id="local:model-a", output_tokens=0)
+
+    # 1M input tokens, 200k read and 100k written from the cache, all at 2.0 per million
+    assert estimate_cost([event]).estimated_cost_micros == 2_000_000
+
+
+def test_declared_cache_rates_are_used(monkeypatch):
+    _declare_prices(monkeypatch, cache_read_per_million=0.5, cache_write_per_million=4.0)
+    event = _event(provider_id="local", model_id="local:model-a", output_tokens=0)
+
+    # 700k uncached * 2.0 + 200k * 0.5 + 100k * 4.0
+    assert estimate_cost([event]).estimated_cost_micros == 1_900_000
+
+
+def test_a_declared_model_without_pricing_stays_unpriced(monkeypatch):
+    _declare_prices(monkeypatch)
+
+    assert estimate_cost([_plain_event(provider_id="local", model_id="local:unpriced")]) is None
+
+
+def test_the_runtime_pricing_table_wins_over_declared_prices(monkeypatch):
+    _declare_prices(monkeypatch)
+    event = _plain_event(provider_id="local", model_id="local:model-a")
+    scoped = {"models": {}, "providers": {"local": {"models": {"anthropic:model-a": _PROVIDER_TABLE_RATES}}}}
+    model_only = {"models": {"anthropic:model-a": _PROVIDER_TABLE_RATES}}
+
+    assert estimate_cost([event], scoped).estimated_cost_micros == 7_000_000
+    assert estimate_cost([event], model_only).estimated_cost_micros == 7_000_000
+    assert estimate_cost([event], {"models": {}}).estimated_cost_micros == 2_000_000
+
+
+_PROVIDER_TABLE_RATES = {"input_per_million": 7, "output_per_million": 7, **_ZERO_CACHE}

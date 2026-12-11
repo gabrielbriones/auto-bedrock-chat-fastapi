@@ -10,6 +10,8 @@ from importlib import resources
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 from ..config import split_model_id
+from ..providers.base import ProviderConfig
+from ..providers.registry import active_provider_configs
 from .ledger import UsageEvent, UsageLedger
 
 _PRICING_RESOURCE = ("autolangchat.usage", "pricing.json")
@@ -39,10 +41,64 @@ class CostEstimate:
 
 
 def load_pricing_table(pricing_table: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Load packaged prices, or use a runtime-provided table verbatim."""
-    if pricing_table is not None:
-        return dict(pricing_table)
-    return _packaged_pricing_table()
+    """Packaged prices, or the runtime-provided table, plus the prices declared in the provider list.
+
+    Prices declared on a provider's models are added under ``providers.<provider_id>.models``. A runtime-provided
+    table wins on conflict (an entry for the same model, provider-scoped or not); the packaged table does not,
+    since a declaration is more specific than a packaged default.
+    """
+    explicit = pricing_table is not None
+    table = dict(pricing_table) if explicit else dict(_packaged_pricing_table())
+    return _with_declared_prices(table, declared_pricing_table(active_provider_configs()), explicit=explicit)
+
+
+def declared_pricing_table(configs: Iterable[ProviderConfig]) -> Dict[str, Dict[str, Any]]:
+    """``{provider_id: {"models": {"family:model_id": rates}}}`` for the priced models declared in ``configs``.
+
+    Cached tokens are priced at the input rate unless the model declares cache rates, because a table entry
+    without them leaves the whole turn's cost unknown.
+    """
+    declared: Dict[str, Dict[str, Any]] = {}
+    for config in configs:
+        for profile in config.models:
+            pricing = profile.pricing
+            if pricing is None:
+                continue
+            declared.setdefault(config.id, {"models": {}})["models"][f"{profile.family}:{profile.ref.model_id}"] = {
+                "input_per_million": pricing.input_per_million,
+                "output_per_million": pricing.output_per_million,
+                "cache_read_per_million": (
+                    pricing.input_per_million
+                    if pricing.cache_read_per_million is None
+                    else pricing.cache_read_per_million
+                ),
+                "cache_write_per_million": (
+                    pricing.input_per_million
+                    if pricing.cache_write_per_million is None
+                    else pricing.cache_write_per_million
+                ),
+                "currency": pricing.currency,
+            }
+    return declared
+
+
+def _with_declared_prices(
+    table: Dict[str, Any], declared: Mapping[str, Mapping[str, Any]], *, explicit: bool
+) -> Dict[str, Any]:
+    if not declared:
+        return table
+    model_level = table.get("models") if explicit else None
+    model_level = model_level if isinstance(model_level, Mapping) else {}
+    existing = table.get("providers")
+    providers = dict(existing) if isinstance(existing, Mapping) else {}
+    for provider_id, scope in declared.items():
+        current = providers.get(provider_id)
+        current = dict(current) if isinstance(current, Mapping) else {}
+        models = current.get("models")
+        own = {key: rates for key, rates in scope["models"].items() if key not in model_level}
+        merged = {**own, **(models if isinstance(models, Mapping) else {})}
+        providers[provider_id] = {**current, "models": merged}
+    return {**table, "providers": providers}
 
 
 @lru_cache(maxsize=1)
