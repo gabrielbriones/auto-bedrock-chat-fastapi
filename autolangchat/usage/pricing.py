@@ -53,7 +53,10 @@ def load_pricing_table(pricing_table: Optional[Mapping[str, Any]] = None) -> Dic
 
 
 def declared_pricing_table(configs: Iterable[ProviderConfig]) -> Dict[str, Dict[str, Any]]:
-    """``{provider_id: {"models": {"family:model_id": rates}}}`` for the priced models declared in ``configs``.
+    """``{provider_id: {"models": {"family:model_id": rates}}}`` for the models declared in ``configs``.
+
+    A model declared without pricing gets an empty entry: it is found by the lookup, has no rates, and so leaves the
+    cost unknown instead of falling through to the packaged rates of a model with the same id.
 
     Cached tokens are priced at the input rate unless the model declares cache rates, because a table entry
     without them leaves the whole turn's cost unknown.
@@ -62,9 +65,11 @@ def declared_pricing_table(configs: Iterable[ProviderConfig]) -> Dict[str, Dict[
     for config in configs:
         for profile in config.models:
             pricing = profile.pricing
+            key = f"{profile.family}:{profile.ref.model_id}"
             if pricing is None:
+                declared.setdefault(config.id, {"models": {}})["models"][key] = {}
                 continue
-            declared.setdefault(config.id, {"models": {}})["models"][f"{profile.family}:{profile.ref.model_id}"] = {
+            declared.setdefault(config.id, {"models": {}})["models"][key] = {
                 "input_per_million": pricing.input_per_million,
                 "output_per_million": pricing.output_per_million,
                 "cache_read_per_million": (
@@ -89,14 +94,25 @@ def _with_declared_prices(
         return table
     model_level = table.get("models") if explicit else None
     model_level = model_level if isinstance(model_level, Mapping) else {}
+
+    def priced_by(models: Mapping[str, Any], key: str) -> bool:
+        """Whether ``models`` prices ``key`` the way the lookup would, region prefix included."""
+        family, _, model_id = key.partition(":")
+        return _lookup_in(models, family, model_id) is not None
+
     existing = table.get("providers")
     providers = dict(existing) if isinstance(existing, Mapping) else {}
     for provider_id, scope in declared.items():
         current = providers.get(provider_id)
         current = dict(current) if isinstance(current, Mapping) else {}
         models = current.get("models")
-        own = {key: rates for key, rates in scope["models"].items() if key not in model_level}
-        merged = {**own, **(models if isinstance(models, Mapping) else {})}
+        scoped = models if isinstance(models, Mapping) else {}
+        own = {
+            key: rates
+            for key, rates in scope["models"].items()
+            if not priced_by(model_level, key) and not priced_by(scoped, key)
+        }
+        merged = {**own, **scoped}
         providers[provider_id] = {**current, "models": merged}
     return {**table, "providers": providers}
 
@@ -167,7 +183,7 @@ def summarize_usage(
     pricing_table: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Dict[str, Any], Optional[CostEstimate]]:
     """Client-facing ``usage`` summary for a turn plus its cost estimate."""
-    estimate = estimate_cost(ledger.events, pricing_table)
+    estimate = None if ledger.incomplete else estimate_cost(ledger.events, pricing_table)
     summary: Dict[str, Any] = {
         **ledger.summary(),
         "by_purpose": ledger.purpose_summary(),

@@ -2580,9 +2580,7 @@ class WebSocketChatHandler:
             conversation = await self.conversation_store.get_conversation(conversation_id)
             if conversation is None or conversation.get("title"):
                 return
-            title_model = self._title_model_id(
-                getattr(turn_usage.chat_config, "model_id", None) if turn_usage else None
-            )
+            title_model = self._title_model_id(turn_usage.model_id if turn_usage else None)
             llm_client = self._build_title_llm_client(title_model)
             title = await generate_conversation_title(
                 llm_client,

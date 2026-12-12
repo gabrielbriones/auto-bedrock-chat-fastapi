@@ -152,7 +152,8 @@ How these providers behave:
   `max_output_tokens` (sent as `max_completion_tokens`, which current vLLM, LiteLLM and Ollama accept). Streaming asks for
   usage (`stream_options.include_usage`). No `cachePoint` blocks are sent and there is no inference-profile retry.
 - **Usage and cost.** Input, output and cached token counts are recorded from the backend's `usage`. If a backend still
-  omits usage on a stream, that call's usage is unknown (not zero) and the turn's cost is `null`. Per-model `pricing` is
+  omits usage on a stream, or reports only the input or the output count, that call's usage is unknown (not zero)
+  and the turn's cost is `null`, even when other calls of the turn report theirs. Per-model `pricing` is
   merged into the pricing table under `providers.<id>.models` (see [Token Usage Tracking](token-usage-tracking));
   entries of an explicit `AUTOCHAT_PRICING_TABLE` win over it. Cached tokens are priced at the input rate unless the
   pricing sets `cache_read_per_million` / `cache_write_per_million`.
@@ -176,7 +177,8 @@ Which certificate authorities are trusted is a property of the environment, not 
 environment that starts the app, as you would for `requests` or `pip`. Python's httpx does not read that variable by
 itself, so the OpenAI adapter honors it (for requests and for model discovery). `SSL_CERT_FILE` / `SSL_CERT_DIR`, which
 httpx reads natively, take precedence when set. A `REQUESTS_CA_BUNDLE` naming a missing file fails startup. If the
-gateway host is reached through a proxy that re-signs TLS, add the host to `NO_PROXY` instead (or as well).
+gateway host is reached through a proxy that re-signs TLS, add the host to `NO_PROXY` instead (or as well); entries are matched with the destination port, so
+`gateway.internal` and `gateway.internal:8000` both work.
 
 **`credential_ref`** says where a provider's secret comes from; secrets are never written in the file, are held as
 `SecretStr`, and never appear in logs, `repr()`, error messages, `/chat/health` or the bootstrap payload.

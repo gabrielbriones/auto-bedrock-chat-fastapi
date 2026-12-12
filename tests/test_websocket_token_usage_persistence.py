@@ -303,7 +303,9 @@ def test_the_title_is_generated_with_the_model_of_the_turn():
     built = []
     handler._build_title_llm_client = lambda model_id=None: built.append(model_id) or _TitleLLM()
     turn_usage = _turn_usage(_ledger_with_chat_and_summaries(), enabled=False)
-    turn_usage.chat_config.model_id = "token_factory:glm-5.3-flash"
+    turn_usage.chat_config.model_id = "token_factory:the-requested-model"
+    # The model that answered (after a fallback, not the requested one) is the one that titles.
+    turn_usage = turn_usage._replace(model_id="token_factory:glm-5.3-flash")
 
     asyncio.run(_run_title(handler, turn_usage))
 

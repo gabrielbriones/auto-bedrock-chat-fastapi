@@ -16,7 +16,7 @@ from langchain_core.tools import StructuredTool
 
 from autolangchat.config import ChatConfig
 from autolangchat.conversation_titler import generate_conversation_title
-from autolangchat.exceptions import LLMClientError, ModelInvocationError
+from autolangchat.exceptions import LLMClientError, ModelInvocationError, ProviderCallError
 from autolangchat.graph.graph import build_chat_graph
 from autolangchat.graph.nodes.llm_call import _build_llm
 from autolangchat.message_preprocessor import MessagePreprocessor
@@ -293,6 +293,68 @@ class TestAuxiliaryCalls:
         assert text == "  synthesized article  "
         (request,) = server.chat_requests()
         assert request["body"]["model"] == "llama-big" and request["body"]["temperature"] == 0.0
+
+
+class TestAuxiliaryFailuresDoNotLeakSecrets:
+    """The gateway below echoes the key it was sent (as some do); no caller may log or return it."""
+
+    @pytest.fixture
+    def rejecting(self, server):
+        server.require_key = "another-key"
+        return server
+
+    @pytest.mark.asyncio
+    async def test_the_titler_neither_logs_nor_returns_the_key(self, rejecting, config, caplog):
+        client = get_provider_registry(config).build_chat_model("llama", ChatModelParams(max_tokens=60))
+        with caplog.at_level(logging.DEBUG):
+            title = await generate_conversation_title(client, [{"role": "user", "content": "hello there"}])
+
+        assert title == "hello there"  # the fallback
+        assert "title generation failed" in caplog.text
+        assert KEY not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_the_summarizer_failure_carries_no_key_and_no_chain(self, rejecting, config):
+        processor = MessagePreprocessor(config=config, llm_client=_build_llm("llama", config))
+
+        with pytest.raises(ProviderCallError) as excinfo:
+            await processor._summarize_with_llm("x" * 400, 40)
+
+        assert KEY not in str(excinfo.value)
+        assert excinfo.value.__cause__ is None and excinfo.value.__suppress_context__ is True
+        assert excinfo.value.status_code == 401
+
+    @pytest.mark.asyncio
+    async def test_the_synthesizer_failure_carries_no_key(self, rejecting, config):
+        from autolangchat.admin.synthesizer import FeedbackSynthesizer, _usage_scope
+
+        synthesizer = FeedbackSynthesizer(model_id="llama-big", chat_config=config)
+        async with _usage_scope("test"):
+            with pytest.raises(ProviderCallError) as excinfo:
+                await synthesizer._invoke_llm([{"role": "user", "content": "summarize this"}])
+
+        assert KEY not in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_a_streaming_failure_carries_no_key_and_no_chain(self, rejecting, config):
+        client = get_provider_registry(config).build_chat_model("llama", ChatModelParams())
+
+        with pytest.raises(ProviderCallError) as excinfo:
+            async for _chunk in client.astream("hi"):
+                pass
+
+        assert KEY not in str(excinfo.value) and excinfo.value.__cause__ is None
+
+    @pytest.mark.asyncio
+    async def test_the_error_code_survives_for_overflow_detection(self, server, config):
+        server.script(overflow())
+        client = get_provider_registry(config).build_chat_model("llama", ChatModelParams())
+
+        with pytest.raises(ProviderCallError) as excinfo:
+            await client.ainvoke("hi")
+
+        assert excinfo.value.code == "context_length_exceeded"
+        assert get_provider_registry(config).get("local").is_context_overflow(excinfo.value)
 
 
 class TestErrorsAndDiscovery:

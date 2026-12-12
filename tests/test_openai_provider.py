@@ -157,20 +157,25 @@ class TestChatModelKwargs:
 
 class TestHttpClients:
     def test_redirects_are_never_followed_because_secret_headers_travel_with_them(self):
-        sync, async_client = openai_module._shared_clients(False, None, None, (("api-key", "s3cret"),))
+        sync, async_client = openai_module._shared_clients("local", False, None, None, (("api-key", "s3cret"),))
         assert sync.follow_redirects is False and async_client.follow_redirects is False
 
-    def test_a_rotated_secret_header_replaces_the_old_clients_in_the_cache(self):
-        first = openai_module._shared_clients(True, None, None, (("api-key", "old"),))
-        second = openai_module._shared_clients(True, None, None, (("api-key", "new"),))
-        other_setup = openai_module._shared_clients(False, None, None, (("api-key", "new"),))
+    def test_a_rotated_secret_header_replaces_that_providers_clients(self):
+        first = openai_module._shared_clients("local", True, None, None, (("api-key", "old"),))
+        second = openai_module._shared_clients("local", True, None, None, (("api-key", "new"),))
 
         assert first[0] is not second[0]
-        assert set(openai_module._clients) == {
-            (True, None, None, (("api-key", "new"),)),
-            (False, None, None, (("api-key", "new"),)),
-        }
-        assert other_setup[0] is not second[0]
+        assert list(openai_module._clients) == [("local", True, None, None)]
+        assert openai_module._clients[("local", True, None, None)][0] == (("api-key", "new"),)
+
+    def test_providers_sharing_tls_settings_keep_their_own_clients(self):
+        one = openai_module._shared_clients("one", True, None, None, (("api-key", "k1"),))
+        two = openai_module._shared_clients("two", True, None, None, (("api-key", "k2"),))
+        again = openai_module._shared_clients("one", True, None, None, (("api-key", "k1"),))
+
+        assert one[0] is not two[0]
+        assert again == one  # alternating calls reuse each provider's pool
+        assert len(openai_module._clients) == 2
 
     def test_defaults_use_the_sdk_clients(self):
         assert _provider()._http_clients() == {}
@@ -178,8 +183,8 @@ class TestHttpClients:
     def test_tls_and_proxy_settings_share_clients(self, monkeypatch):
         created = []
 
-        def fake_clients(verify_ssl, ca_bundle, proxy, headers):
-            created.append((verify_ssl, ca_bundle, proxy))
+        def fake_clients(owner, verify_ssl, ca_bundle, proxy, headers):
+            created.append((owner, verify_ssl, ca_bundle, proxy))
             return "sync", "async"
 
         monkeypatch.setattr(openai_module, "_shared_clients", fake_clients)
@@ -189,7 +194,7 @@ class TestHttpClients:
             "http_socket_options": (),
         }
         _provider(proxy="http://proxy.internal:911")._http_clients()
-        assert created == [(False, None, None), (True, None, "http://proxy.internal:911")]
+        assert created == [("local", False, None, None), ("local", True, None, "http://proxy.internal:911")]
 
     def test_requests_ca_bundle_is_honored_because_httpx_ignores_it(self, tmp_path, monkeypatch):
         bundle = tmp_path / "ca.pem"
@@ -199,7 +204,7 @@ class TestHttpClients:
         monkeypatch.setenv("REQUESTS_CA_BUNDLE", str(bundle))
 
         assert _provider()._http_clients()["http_client"] == "s"
-        assert seen == [(True, str(bundle), None, ())]
+        assert seen == [("local", True, str(bundle), None, ())]
 
     def test_httpxs_own_variables_take_precedence(self, tmp_path, monkeypatch):
         bundle = tmp_path / "ca.pem"
@@ -212,12 +217,32 @@ class TestHttpClients:
         provider = _provider(proxy="http://proxy.internal:911")
         assert provider._proxy == "http://proxy.internal:911"
         monkeypatch.setenv("NO_PROXY", "gateway.internal")
+        monkeypatch.setenv("no_proxy", "gateway.internal")
         assert provider._proxy is None and provider._http_clients() == {}
 
+    @pytest.mark.parametrize(
+        "base_url,no_proxy,bypassed",
+        [
+            ("http://gateway.internal:8000/v1", "gateway.internal:8000", True),
+            ("http://gateway.internal:8000/v1", "gateway.internal:9000", False),
+            ("http://gateway.internal:8000/v1", "gateway.internal", True),
+            ("http://gateway.internal:8000/v1", ".internal", True),
+            ("https://gateway.internal/v1", "gateway.internal:443", True),
+            ("https://gateway.internal/v1", "gateway.internal:8443", False),
+            ("http://gateway.internal/v1", "gateway.internal:80", True),
+            ("http://gateway.internal/v1", "other.internal", False),
+        ],
+    )
+    def test_no_proxy_entries_are_matched_with_the_destination_port(self, base_url, no_proxy, bypassed, monkeypatch):
+        monkeypatch.setenv("NO_PROXY", no_proxy)
+        monkeypatch.setenv("no_proxy", no_proxy)  # urllib prefers the lower-case spelling
+        provider = _provider(base_url=base_url, proxy="http://proxy.internal:911")
+        assert (provider._proxy is None) is bypassed
+
     def test_clients_are_reused_and_configured(self):
-        first = openai_module._shared_clients(False, None, "http://proxy.internal:911")
-        second = openai_module._shared_clients(False, None, "http://proxy.internal:911")
-        other = openai_module._shared_clients(True, None, None)
+        first = openai_module._shared_clients("local", False, None, "http://proxy.internal:911")
+        second = openai_module._shared_clients("local", False, None, "http://proxy.internal:911")
+        other = openai_module._shared_clients("local", True, None, None)
         assert first == second and first[0] is not other[0]
         assert isinstance(first[0], httpx.Client) and isinstance(first[1], httpx.AsyncClient)
 

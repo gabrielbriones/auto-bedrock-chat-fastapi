@@ -104,6 +104,7 @@ class UsageLedger:
     def __init__(self, turn_id: Optional[str] = None) -> None:
         self.turn_id = turn_id or str(uuid.uuid4())
         self._events: List[UsageEvent] = []
+        self._unreported = 0
         self._lock = threading.Lock()
 
     def record(
@@ -147,11 +148,20 @@ class UsageLedger:
         """Record LangChain ``AIMessage.usage_metadata`` and/or provider-normalized counts; ``None`` if both empty.
 
         ``provider_id`` defaults to the provider ``model_id`` (a bare id or ``provider_id:model_id``) belongs to.
+        A call that reports no usage, or only one of the input and output counts, makes the ledger
+        :attr:`incomplete`: the call happened, so a cost computed from the other events would be too low.
         """
         raw = usage_metadata if isinstance(usage_metadata, dict) and usage_metadata else None
         normalized = normalized_usage if isinstance(normalized_usage, dict) and normalized_usage else None
         if raw is None and normalized is None:
+            self.mark_incomplete()
             return None
+
+        def _reported(key: str) -> bool:
+            return any(isinstance(source, dict) and source.get(key) is not None for source in (normalized, raw))
+
+        if not (_reported("input_tokens") and _reported("output_tokens")):
+            self.mark_incomplete()
         cache = cache_token_counts(raw) if raw is not None else {}
 
         def _pick(key: str, raw_value: Any) -> int:
@@ -176,6 +186,17 @@ class UsageLedger:
             cache_write_tokens=cache_write_tokens,
             cache_write_1h_tokens=cache_write_1h_tokens,
         )
+
+    def mark_incomplete(self) -> None:
+        """Note a successful call whose usage is unknown or partial."""
+        with self._lock:
+            self._unreported += 1
+
+    @property
+    def incomplete(self) -> bool:
+        """Whether some call of the turn is missing from (or only partly in) the events, so no cost can be derived."""
+        with self._lock:
+            return self._unreported > 0
 
     @property
     def events(self) -> List[UsageEvent]:

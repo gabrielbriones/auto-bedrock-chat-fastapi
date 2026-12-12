@@ -14,6 +14,7 @@ The API key (``credential_ref``) and proxy URL never appear in ``repr``, logs or
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.util
 import logging
 import os
@@ -27,9 +28,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 
-from ..exceptions import ConfigurationError, LLMClientError
+from ..exceptions import ConfigurationError, LLMClientError, ProviderCallError
 from .base import (
     CONTEXT_OVERFLOW_PHRASES,
     OPENAI_CONTEXT_OVERFLOW_PHRASES,
@@ -82,22 +83,32 @@ def _tls_verify(verify_ssl: bool, ca_bundle: str | None) -> Any:
 
 
 def _bypasses_proxy(url: str) -> bool:
-    """Whether ``NO_PROXY`` exempts the host of ``url`` from the configured proxy."""
-    host = urlsplit(url).hostname
-    return bool(host and urllib.request.proxy_bypass_environment(host))
+    """Whether ``NO_PROXY`` exempts the destination of ``url`` from the configured proxy.
+
+    The destination is matched with its effective port, so both ``gateway.internal`` and ``gateway.internal:8000``
+    entries apply.
+    """
+    parts = urlsplit(url)
+    if not parts.hostname:
+        return False
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return bool(urllib.request.proxy_bypass_environment(f"{parts.hostname}:{port}"))
 
 
-# (verify_ssl, ca_bundle, proxy, secret headers) -> (sync client, async client, loop the async client was made in)
-_clients: dict[tuple, tuple[httpx.Client, httpx.AsyncClient, Any]] = {}
+# (provider id, verify_ssl, ca_bundle, proxy) -> (secret headers, sync client, async client, loop of the async client)
+_clients: dict[tuple, tuple[tuple[tuple[str, str], ...], httpx.Client, httpx.AsyncClient, Any]] = {}
 _clients_lock = threading.Lock()
 
 
 def _shared_clients(
-    verify_ssl: bool, ca_bundle: str | None, proxy: str | None, headers: tuple[tuple[str, str], ...] = ()
+    owner: str, verify_ssl: bool, ca_bundle: str | None, proxy: str | None, headers: tuple[tuple[str, str], ...] = ()
 ) -> tuple[httpx.Client, httpx.AsyncClient]:
-    """httpx clients for one TLS/proxy/secret-header setup, reused across the chat models built for it.
+    """httpx clients of provider ``owner``, reused across the chat models built for it.
 
-    The async client is bound to the event loop it first runs in, so it is replaced when the running loop changes.
+    Each provider keeps its own clients (and connection pools), whatever TLS/proxy settings it shares with others.
+    They are replaced when the provider's secret ``headers`` change (a rotated key), so the old secret is not kept;
+    the old clients are not closed because chat models built earlier may still be using them. The async client is
+    bound to the event loop it first runs in, so it is replaced when the running loop changes.
     """
     from openai import DEFAULT_TIMEOUT
 
@@ -105,7 +116,7 @@ def _shared_clients(
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    key = (verify_ssl, ca_bundle, proxy, headers)
+    key = (owner, verify_ssl, ca_bundle, proxy)
 
     def options() -> dict[str, Any]:
         return {
@@ -119,16 +130,63 @@ def _shared_clients(
 
     with _clients_lock:
         entry = _clients.get(key)
-        if entry is None:
-            # The same TLS/proxy setup with other secret headers is a rotated key: forget its clients (without
-            # closing them: chat models built earlier may still be using them) so the old secret is not kept.
-            for stale in [other for other in _clients if other[:3] == key[:3]]:
-                del _clients[stale]
-            entry = (httpx.Client(**options()), httpx.AsyncClient(**options()), loop)
-        elif loop is not None and entry[2] is not loop:
-            entry = (entry[0], httpx.AsyncClient(**options()), loop)
+        if entry is None or entry[0] != headers:
+            entry = (headers, httpx.Client(**options()), httpx.AsyncClient(**options()), loop)
+        elif loop is not None and entry[3] is not loop:
+            entry = (headers, entry[1], httpx.AsyncClient(**options()), loop)
         _clients[key] = entry
-        return entry[0], entry[1]
+        return entry[1], entry[2]
+
+
+@functools.lru_cache(maxsize=1)
+def _redacting_chat_class() -> type:
+    """``ChatOpenAI`` whose failures are raised as :class:`ProviderCallError`, without credentials or chain.
+
+    Every caller of the model (the graph, the titler, the summarizer, the feedback synthesizer) then sees only the
+    redacted error, whether it logs or returns it.
+    """
+    from langchain_openai import ChatOpenAI
+
+    class RedactingChatOpenAI(ChatOpenAI):
+        error_redactor: Any = Field(default=None, exclude=True, repr=False)
+
+        def _redacted(self, exc: Exception) -> Exception:
+            if isinstance(exc, ProviderCallError) or self.error_redactor is None:
+                return exc
+            code = getattr(exc, "code", None)
+            status = getattr(exc, "status_code", None)
+            return ProviderCallError(
+                self.error_redactor(exc),
+                code=code if isinstance(code, str) else None,
+                status_code=status if isinstance(status, int) else None,
+            )
+
+        def _generate(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return super()._generate(*args, **kwargs)
+            except Exception as exc:
+                raise self._redacted(exc) from None
+
+        async def _agenerate(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return await super()._agenerate(*args, **kwargs)
+            except Exception as exc:
+                raise self._redacted(exc) from None
+
+        def _stream(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                yield from super()._stream(*args, **kwargs)
+            except Exception as exc:
+                raise self._redacted(exc) from None
+
+        async def _astream(self, *args: Any, **kwargs: Any) -> Any:
+            try:
+                async for chunk in super()._astream(*args, **kwargs):
+                    yield chunk
+            except Exception as exc:
+                raise self._redacted(exc) from None
+
+    return RedactingChatOpenAI
 
 
 class OpenAIProvider(BaseModelProvider):
@@ -203,7 +261,7 @@ class OpenAIProvider(BaseModelProvider):
         if not self._custom_clients_needed():
             return {}
         headers = tuple(sorted(self._secret_headers().items()))
-        client, async_client = _shared_clients(self._config.verify_ssl, self._ca_bundle, self._proxy, headers)
+        client, async_client = _shared_clients(self.id, self._config.verify_ssl, self._ca_bundle, self._proxy, headers)
         # Our clients are user-owned: no socket-option transport on top (it would also warn about shadowing proxies).
         return {"http_client": client, "http_async_client": async_client, "http_socket_options": ()}
 
@@ -246,14 +304,14 @@ class OpenAIProvider(BaseModelProvider):
         return kwargs
 
     def build_chat_model(self, ref: ModelRef, params: ChatModelParams, tools: list[Any] | None = None) -> Any:
-        from langchain_openai import ChatOpenAI
-
         kwargs = self.chat_model_kwargs(ref, params)
         # Never log the full kwargs next to the key.
         logger.debug(
             "Building ChatOpenAI: provider=%s model=%s max_tokens=%s", self.id, ref.model_id, kwargs.get("max_tokens")
         )
-        llm = ChatOpenAI(api_key=self._api_key, **self._http_clients(), **kwargs)
+        llm = _redacting_chat_class()(
+            api_key=self._api_key, error_redactor=self.redact_error, **self._http_clients(), **kwargs
+        )
         return bind_tools(llm, ref.model_id, tools, self.capabilities(ref).tool_calling, logger)
 
     # -- catalog ------------------------------------------------------------------------------------------------
@@ -335,6 +393,8 @@ class OpenAIProvider(BaseModelProvider):
 
     def redact_error(self, exc: BaseException) -> str:
         """``exc`` and its causes as one line, without the API key, bearer tokens or the proxy URL."""
+        if isinstance(exc, ProviderCallError):
+            return str(exc)  # already redacted where the call failed
         parts: list[str] = []
         current: BaseException | None = exc
         while current is not None and len(parts) < 3:
