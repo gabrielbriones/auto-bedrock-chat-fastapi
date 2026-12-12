@@ -125,16 +125,17 @@ See [Skills](skills) for the model, limits, configuration and API.
 
 Every LLM client is built by a provider adapter, never by the calling code. `autolangchat/providers/` holds:
 
-| Piece              | Role                                                                                                               |
-| ------------------ | ------------------------------------------------------------------------------------------------------------------ |
-| `ModelRef`         | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider           |
-| `ModelProfile`     | Provider-neutral description of one model: limits, capabilities, model family, chars/token override, pricing       |
-| `ModelProvider`    | Adapter protocol (below)                                                                                           |
-| `ProviderRegistry` | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                |
-| `loader.py`        | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s |
-| `credentials.py`   | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                         |
-| `bedrock.py`       | `BedrockProvider`, the only adapter today                                                                          |
-| `bedrock_profiles.py` | The only importer of `langchain_aws.data._profiles` (the Bedrock profile table)                                 |
+| Piece                 | Role                                                                                                               |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `ModelRef`            | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider           |
+| `ModelProfile`        | Provider-neutral description of one model: limits, capabilities, model family, chars/token override, pricing       |
+| `ModelProvider`       | Adapter protocol (below)                                                                                           |
+| `ProviderRegistry`    | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                |
+| `loader.py`           | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s |
+| `credentials.py`      | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                         |
+| `bedrock.py`          | `BedrockProvider`: Amazon Bedrock through `ChatBedrockConverse`; supports embeddings                               |
+| `openai.py`           | `OpenAIProvider` for the `openai` and `openai_compatible` types, on `langchain-openai` (optional `openai` extra)   |
+| `bedrock_profiles.py` | The only importer of `langchain_aws.data._profiles` (the Bedrock profile table)                                    |
 
 Callers go through the registry: the chat graph (`_build_llm`, including the summarizer), the conversation
 titler, the `/chat/health` probe, the feedback synthesizer, the KB embeddings client, model discovery and
@@ -145,28 +146,43 @@ from its `ProviderConfig`. The default provider's `default_model`, `fallback_mod
 `default_region` become the matching `ChatConfig` values. The list is deployment-controlled and never stored in
 the database. `validate_config()` fails startup when no provider is configured, when an ambient Bedrock provider
 finds no AWS credentials, or (with RAG enabled) when the knowledge base's embedding model belongs to a provider
-without embeddings support (`supports_embeddings`; only Bedrock today).
+without embeddings support (`supports_embeddings`; only Bedrock today). A provider of an OpenAI type without the
+`langchain-openai` extra installed also fails startup.
 
 ### Adapter protocol
 
-| Method                                 | Contract                                                                                                          |
-| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `build_chat_model(ref, params, tools)` | LangChain chat model (`ainvoke`/`astream`). Drop parameters the model rejects; bind `tools` only if supported     |
-| `build_embeddings(ref)`                | Client exposing `generate_embedding` / `generate_embeddings_batch`                                                |
-| `list_models()`                        | Static catalog as `ModelProfile`s                                                                                 |
-| `get_profile(ref)`                     | The catalog profile of `ref`, or `None` when the provider has none                                                |
-| `default_profile(ref)`                 | Conservative profile (`is_default=True`) for a model without one (see [Model profiles](configuration.md#model-profiles)) |
-| `accepts_model(ref)`                   | Whether `ref` may be configured or selected; checked by the config validators against the model's own provider    |
-| `discover_models()`                    | Model ids invocable with the current credentials, or `None` when unknown (never raises)                           |
-| `capabilities(ref)`                    | `ModelCapabilities`: tool calling, temperature, max input/output tokens, prompt caching; defaults for unknown ids |
-| `health(ref)`                          | Minimal request; raise when the provider can't serve it                                                           |
-| `is_context_overflow(exc)`             | Whether `exc` means the context window was exceeded (drives emergency re-truncation and the fallback model)       |
-| `retry_ref_for_error(ref, exc)`        | Another model to retry once with, or `None` (Bedrock: cross-region inference-profile id)                          |
-| `normalize_usage(usage_metadata)`      | `input_tokens`/`output_tokens` plus optional `cache_read_tokens`/`cache_write_tokens`                             |
+| Method                                  | Contract                                                                                                                   |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `build_chat_model(ref, params, tools)`  | LangChain chat model (`ainvoke`/`astream`). Drop parameters the model rejects; bind `tools` only if supported              |
+| `build_embeddings(ref)`                 | Client exposing `generate_embedding` / `generate_embeddings_batch`                                                         |
+| `list_models()`                         | Static catalog as `ModelProfile`s                                                                                          |
+| `get_profile(ref)`                      | The catalog profile of `ref`, or `None` when the provider has none                                                         |
+| `default_profile(ref)`                  | Conservative profile (`is_default=True`) for a model without one (see [Model profiles](configuration.md#model-profiles))   |
+| `accepts_model(ref)`                    | Whether `ref` may be configured or selected; checked by the config validators against the model's own provider             |
+| `discover_models()`                     | Model ids invocable with the current credentials, or `None` when unknown (never raises)                                    |
+| `capabilities(ref)`                     | `ModelCapabilities`: tool calling, temperature, max input/output tokens, prompt caching; defaults for unknown ids          |
+| `health(ref)`                           | Minimal request; raise when the provider can't serve it                                                                    |
+| `is_context_overflow(exc)`              | Whether `exc` means the context window was exceeded (drives emergency re-truncation and the fallback model)                |
+| `retry_ref_for_error(ref, exc)`         | Another model to retry once with, or `None` (Bedrock: cross-region inference-profile id)                                   |
+| `normalize_usage(usage_metadata)`       | `input_tokens`/`output_tokens` plus optional `cache_read_tokens`/`cache_write_tokens`; `{}` when the backend reported none |
+| `response_info(ref, response_metadata)` | `ResponseInfo`: the response's model id and stop reason in Converse's vocabulary (`end_turn`, `tool_use`, `max_tokens`)    |
+| `redact_error(exc)`                     | The error as text without credentials; used for logs, `ModelInvocationError` reasons and `/chat/health`                    |
 
 `ChatModelParams` carries `max_tokens`, `temperature`, `top_p` and `read_timeout`; `None` omits a parameter.
 Adapters only report `prompt_caching=True` when they accept Converse `cachePoint` blocks, so other providers
 never receive them.
+
+### The OpenAI adapter
+
+`OpenAIProvider` builds `ChatOpenAI` clients for both OpenAI types; the types differ only in configuration
+(`base_url` is required for `openai_compatible`). Its model catalog is the entry's inline `models` list. It sends only the
+parameters a model's profile accepts, clamps `max_tokens`, requests usage on streams, and maps `finish_reason` to the
+stop reasons the graph keys on. Context-overflow errors are recognized by code and by the usual OpenAI, vLLM and LiteLLM
+wordings, so the emergency re-truncation and the same-provider fallback model work as for Bedrock. TLS, proxy, header,
+timeout and retry options come from the entry; httpx clients are shared per TLS/proxy setup. See
+[OpenAI-compatible providers](configuration.md#openai-compatible-providers) and the
+[gateway guide](openai-compatible-gateway.md). Startup discovery runs per provider (`discover_models()`), and
+`ChatConfig` keeps one set of discovered ids per provider.
 
 ### Model profiles and catalogs
 

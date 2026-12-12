@@ -62,52 +62,141 @@ file change.
   available_models: [us.anthropic.claude-sonnet-5, us.anthropic.claude-haiku-4-5-20251001-v1:0]
   default_region: global # inference-profile prefix applied to bare model ids
 - id: local
-  type: openai_compatible
+  type: openai_compatible # needs `pip install autolangchat[openai]`
   label: Local vLLM
   base_url: http://vllm.internal:8000/v1
   credential_ref: env:VLLM_API_KEY
   default_model: llama-3.3-70b
+  models: # the model catalog is declared inline; see "OpenAI-compatible providers" below
+    - id: llama-3.3-70b
+      max_input_tokens: 131072
+      max_output_tokens: 8192
 ```
 
-| Field                     | Types                         | Required        | Description                                                                                                                |
-| ------------------------- | ----------------------------- | --------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `id`                      | all                           | yes             | Unique slug. Never rename it: it is persisted, so renaming orphans data                                                    |
-| `type`                    | all                           | yes             | `bedrock`, `openai` or `openai_compatible`                                                                                 |
-| `label`                   | all                           | no              | Name shown to users (defaults to `id`)                                                                                     |
-| `default`                 | all                           | no              | At most one entry may set `true`                                                                                           |
-| `credential_ref`          | all                           | no              | `ambient` (default) or `env:<VAR_NAME>`; see below                                                                         |
-| `default_model`           | all                           | yes             | Model used by default (replaces `AUTOCHAT_MODEL_ID`)                                                                       |
-| `fallback_model`          | all                           | no              | Model retried when the primary fails (replaces `AUTOCHAT_FALLBACK_MODEL`)                                                  |
-| `available_models`        | all                           | no              | Models offered in the settings sidebar (replaces `AUTOCHAT_AVAILABLE_MODELS`); empty = the provider's full catalog         |
-| `region`                  | `bedrock`                     | yes             | AWS region of the Bedrock endpoint (replaces `AWS_REGION`)                                                                 |
-| `default_region`          | `bedrock`                     | no              | Inference-profile prefix (`us`, `eu`, `au`, `jp`, `global`) applied to bare model ids (replaces `AUTOCHAT_DEFAULT_REGION`) |
-| `discovery`               | `bedrock`                     | no              | Reserved flag for catalog discovery (default `true`)                                                                       |
-| `base_url`                | `openai_compatible`, `openai` | compatible: yes | `http(s)` endpoint; optional for `openai`                                                                                  |
-| `headers`                 | `openai_compatible`           | no              | Extra request headers (never put secrets here; use `credential_ref`)                                                       |
-| `ca_bundle`, `verify_ssl` | `openai_compatible`           | no              | TLS settings                                                                                                               |
-| `organization`            | `openai`                      | no              |                                                                                                                            |
-| `timeout`, `max_retries`  | `openai`, `openai_compatible` | no              |                                                                                                                            |
+| Field                                                             | Types                         | Required        | Description                                                                                                                                                                                                                                    |
+| ----------------------------------------------------------------- | ----------------------------- | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                                                              | all                           | yes             | Unique slug. Never rename it: it is persisted, so renaming orphans data                                                                                                                                                                        |
+| `type`                                                            | all                           | yes             | `bedrock`, `openai` or `openai_compatible`                                                                                                                                                                                                     |
+| `label`                                                           | all                           | no              | Name shown to users (defaults to `id`)                                                                                                                                                                                                         |
+| `default`                                                         | all                           | no              | At most one entry may set `true`                                                                                                                                                                                                               |
+| `credential_ref`                                                  | all                           | no              | `ambient` (default) or `env:<VAR_NAME>`; see below                                                                                                                                                                                             |
+| `default_model`                                                   | all                           | yes             | Model used by default (replaces `AUTOCHAT_MODEL_ID`)                                                                                                                                                                                           |
+| `fallback_model`                                                  | all                           | no              | Model retried when the primary fails (replaces `AUTOCHAT_FALLBACK_MODEL`)                                                                                                                                                                      |
+| `available_models`                                                | all                           | no              | Models offered in the settings sidebar (replaces `AUTOCHAT_AVAILABLE_MODELS`); empty = the provider's full catalog                                                                                                                             |
+| `region`                                                          | `bedrock`                     | yes             | AWS region of the Bedrock endpoint (replaces `AWS_REGION`)                                                                                                                                                                                     |
+| `default_region`                                                  | `bedrock`                     | no              | Inference-profile prefix (`us`, `eu`, `au`, `jp`, `global`) applied to bare model ids (replaces `AUTOCHAT_DEFAULT_REGION`)                                                                                                                     |
+| `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token` | `bedrock`                     | no              | `env:<VAR>` references (never the keys themselves) to AWS keys held in variables not named `AWS_*`; the key and secret go together, the token is optional                                                                                      |
+| `discovery`                                                       | all                           | no              | Ask the provider at startup which model ids it serves and offer only those. Default `true` for `bedrock` (which also needs `AUTOCHAT_MODEL_DISCOVERY_ENABLED`), `false` for `openai` / `openai_compatible`                                     |
+| `base_url`                                                        | `openai_compatible`, `openai` | compatible: yes | `http(s)` endpoint; optional for `openai` (defaults to the OpenAI API)                                                                                                                                                                         |
+| `headers`                                                         | `openai_compatible`           | no              | Extra request headers. A value written `env:<VAR>` is read from the environment at startup (use it for a key a gateway wants in its own header, e.g. `api-key: env:GATEWAY_API_KEY`); other values are sent as written, so never paste secrets |
+| `verify_ssl`                                                      | `openai_compatible`           | no              | `false` skips TLS verification (not recommended). Which CAs are trusted is the environment's: see [TLS trust](#tls-trust)                                                                                                                      |
+| `proxy`                                                           | `openai`, `openai_compatible` | no              | `http(s)` proxy URL without credentials; `NO_PROXY` exempts the gateway host                                                                                                                                                                   |
+| `organization`                                                    | `openai`                      | no              |                                                                                                                                                                                                                                                |
+| `timeout`, `max_retries`                                          | `openai`, `openai_compatible` | no              | Request timeout in seconds (overrides the generation read timeout) and SDK retry count                                                                                                                                                         |
+| `models`                                                          | `openai`, `openai_compatible` | no              | Inline model catalog: a list of [model profiles](#model-profiles) (see below)                                                                                                                                                                  |
 
-Unknown fields are rejected. The `openai` and `openai_compatible` entries are validated today, but their adapters ship
-separately. Until then such an entry is **unavailable**: startup logs a warning, the other providers keep working, and
-choosing a model of that provider fails with a clear message. The default provider must be of an available type
-(`bedrock` for now), because bare model ids belong to it. Every entry's `default_model`, `fallback_model` and
-`available_models` are checked against the catalog of the provider each model belongs to (for Bedrock, the
-langchain-aws profile table) at startup, not only the default entry's. A `fallback_model` must be a model of the
-entry's own provider.
+Unknown fields are rejected. Every entry's `default_model`, `fallback_model` and `available_models` are checked against
+the catalog of the provider each model belongs to (for Bedrock, the langchain-aws profile table; for the OpenAI types,
+the entry's own `models` list) at startup, not only the default entry's. A `fallback_model` must be a model of the
+entry's own provider. An entry whose type has no registered adapter is **unavailable**: startup logs a warning, the
+other providers keep working, and choosing one of its models fails with a clear message.
+
+#### OpenAI-compatible providers
+
+`openai_compatible` (internal gateways, vLLM, LiteLLM, Ollama, ...) and `openai` use one adapter built on
+`langchain-openai`'s `ChatOpenAI`. They differ only in configuration: `openai_compatible` requires `base_url`, `openai`
+defaults it to `https://api.openai.com/v1`. Install the optional extra; startup fails with an install hint when an entry
+of either type is configured without it:
+
+```bash
+pip install autolangchat[openai]
+```
+
+A complete entry (see also the [gateway guide](openai-compatible-gateway)):
+
+```yaml
+- id: gateway
+  type: openai_compatible
+  label: Internal gateway
+  base_url: https://llm-gateway.example.com/v1
+  credential_ref: env:GATEWAY_API_KEY # sent as the bearer token; `ambient` sends a placeholder for backends that need none
+  headers: { X-Team: platform, api-key: "env:GATEWAY_API_KEY" } # extra headers; env: values are secrets read at startup
+  proxy: http://proxy.example.com:3128
+  timeout: 120
+  max_retries: 2
+  discovery: true # GET {base_url}/models once at startup; failure keeps the declared list
+  default_model: llama-3.3-70b
+  fallback_model: llama-3.3-70b-long # tried when the context window overflows
+  available_models: [llama-3.3-70b, llama-3.3-70b-long] # default: every declared model
+  models:
+    - id: llama-3.3-70b
+      name: Llama 3.3 70B
+      family: meta # picks the chars/token ratios and the picker group
+      max_input_tokens: 131072 # the context window: truncation, summarization and artifact limits derive from it
+      max_output_tokens: 8192 # max_tokens is clamped to it
+      supports_top_p: false # parameters the model rejects are dropped from the request
+      pricing: # per million tokens; without it the cost is null
+        input_per_million: 0.6
+        output_per_million: 0.8
+    - id: llama-3.3-70b-long
+      max_input_tokens: 1000000
+```
+
+How these providers behave:
+
+- **Model catalog.** Models are declared inline with the [profile fields](#model-profiles) (`prompt_caching` must stay
+  `false`). When `models` is non-empty, `default_model`, `fallback_model` and `available_models` must all be declared in
+  it. Without `models`, any model id works with the conservative default profile and startup logs a warning naming each
+  undeclared model.
+- **Requests.** Sampling parameters the profile says the model rejects are dropped and `max_tokens` is clamped to
+  `max_output_tokens` (sent as `max_completion_tokens`, which current vLLM, LiteLLM and Ollama accept). Streaming asks for
+  usage (`stream_options.include_usage`). No `cachePoint` blocks are sent and there is no inference-profile retry.
+- **Usage and cost.** Input, output and cached token counts are recorded from the backend's `usage`. If a backend still
+  omits usage on a stream, or reports only the input or the output count, that call's usage is unknown (not zero)
+  and the turn's cost is `null`, even when other calls of the turn report theirs. Per-model `pricing` is
+  merged into the pricing table under `providers.<id>.models` (see [Token Usage Tracking](token-usage-tracking));
+  entries of an explicit `AUTOCHAT_PRICING_TABLE` win over it. Cached tokens are priced at the input rate unless the
+  pricing sets `cache_read_per_million` / `cache_write_per_million`.
+- **Stop reason.** `finish_reason` is reported as `end_turn` (`stop`), `tool_use` (`tool_calls`) or `max_tokens`
+  (`length`). A response's `model` name is used for usage and pricing only when it is one of the declared models;
+  otherwise the requested id is kept.
+- **Context overflow.** The usual wordings (`context_length_exceeded`, "maximum context length", "reduce the length of
+  the messages", vLLM and LiteLLM variants) trigger the emergency re-truncation and then the provider's
+  `fallback_model`.
+- **Errors never leak secrets.** The API key, bearer tokens and the proxy URL are removed from error messages, logs,
+  `/chat/health` and `repr`. An unreachable backend or a rejected key is reported at call time and in `/chat/health`;
+  startup only checks configuration and the optional dependency.
+- **Not supported.** Embeddings (`KB_EMBEDDING_MODEL` must belong to a Bedrock provider).
+- **Discovery.** With `discovery: true`, the ids from `GET {base_url}/models` filter the offered models of that provider;
+  an empty intersection or any failure leaves the declared list.
+
+##### TLS trust
+
+Which certificate authorities are trusted is a property of the environment, not of a provider entry, so there is no
+`ca_bundle` option. For a gateway signed by a private or corporate CA, set `REQUESTS_CA_BUNDLE` to the CA file in the
+environment that starts the app, as you would for `requests` or `pip`. Python's httpx does not read that variable by
+itself, so the OpenAI adapter honors it (for requests and for model discovery). `SSL_CERT_FILE` / `SSL_CERT_DIR`, which
+httpx reads natively, take precedence when set. A `REQUESTS_CA_BUNDLE` naming a missing file fails startup. If the
+gateway host is reached through a proxy that re-signs TLS, add the host to `NO_PROXY` instead (or as well); entries are matched with the destination port, so
+`gateway.internal` and `gateway.internal:8000` both work.
 
 **`credential_ref`** says where a provider's secret comes from; secrets are never written in the file, are held as
 `SecretStr`, and never appear in logs, `repr()`, error messages, `/chat/health` or the bootstrap payload.
 
-- `ambient`: no static secret. For Bedrock this is boto3's credential chain (environment, shared config, instance/task IAM
-  role), so an IAM role works with no static keys. Startup fails if the chain finds no credentials.
+- `ambient`: no secret in the provider entry. For Bedrock the AWS credentials are found in this order: the entry's
+  `aws_access_key_id` / `aws_secret_access_key` (and `aws_session_token`) references, if set; then
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and `AWS_SESSION_TOKEN`) from the process environment; then the same
+  variables from the `.env` file in the working directory (skipped when `AWS_PROFILE` is set in the process environment:
+  an explicit profile is not overridden); then boto3's chain (`AWS_PROFILE`, shared config
+  `~/.aws`, instance/task IAM role), so an IAM role works with no static keys. Startup fails if none finds credentials.
 - `env:<VAR_NAME>`: the value of that variable in the process environment, else in the `.env` file in the working
   directory (the process environment wins); startup fails if it is unset or empty in both. (A `secret_ref` for
   secret managers is planned.) Bedrock accepts only `ambient`.
 
 **Startup validation.** The app fails to start for: no provider, duplicate ids, more than one `default: true`, an unknown
 `type`, a missing required field (e.g. `base_url` for `openai_compatible`, `region` or `default_model` for `bedrock`),
-an unresolved `env:` secret, both settings set (the `kb:populate` command and the maintenance scripts apply the same
+a model outside the entry's declared `models` list, an invalid `proxy`, a `REQUESTS_CA_BUNDLE` file that does not exist, a provider
+of an OpenAI type without the `langchain-openai` extra installed, an unresolved `env:` secret, both settings set (the `kb:populate` command and the maintenance scripts apply the same
 "no provider" check), an unreadable or malformed file, a removed global setting (below), and
 RAG enabled with an embeddings provider that has none (below). Error messages name the provider and field, never a value.
 
@@ -124,21 +213,22 @@ still apply on top. Bare model ids belong to the default provider.
 
 #### Migrating from `AWS_*` and the global model variables (breaking change)
 
-| Removed                                                                                   | Replacement                                                                  |
-| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `AWS_REGION`                                                                              | `region` on the Bedrock entry                                                |
-| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`                                              | `credential_ref: ambient` (IAM role, shared config, or boto3's own env vars) |
-| `AUTOCHAT_MODEL_ID`                                                                       | `default_model`                                                              |
-| `AUTOCHAT_FALLBACK_MODEL`                                                                 | `fallback_model`                                                             |
-| `AUTOCHAT_AVAILABLE_MODELS`                                                               | `available_models`                                                           |
-| `AUTOCHAT_DEFAULT_REGION`                                                                 | `default_region`                                                             |
-| `add_autolangchat(aws_region=...)`, `load_config(aws_region=...)`                         | `region` on the Bedrock entry                                                |
-| `ChatConfig.aws_region`, `aws_access_key_id`, `aws_secret_access_key`, `get_aws_config()` | the provider entry                                                           |
+| Removed                                                                                   | Replacement                                                                                    |
+| ----------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `AWS_REGION`                                                                              | `region` on the Bedrock entry                                                                  |
+| `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`                                              | unchanged in the process environment or `.env`; or `aws_access_key_id: env:<VAR>` on the entry |
+| `AUTOCHAT_MODEL_ID`                                                                       | `default_model`                                                                                |
+| `AUTOCHAT_FALLBACK_MODEL`                                                                 | `fallback_model`                                                                               |
+| `AUTOCHAT_AVAILABLE_MODELS`                                                               | `available_models`                                                                             |
+| `AUTOCHAT_DEFAULT_REGION`                                                                 | `default_region`                                                                               |
+| `add_autolangchat(aws_region=...)`, `load_config(aws_region=...)`                         | `region` on the Bedrock entry                                                                  |
+| `ChatConfig.aws_region`, `aws_access_key_id`, `aws_secret_access_key`, `get_aws_config()` | the provider entry                                                                             |
 
 Setting any removed `AUTOCHAT_*` variable, or the `aws_region` override, fails startup with a message naming the
-replacement. `AWS_REGION` / `AWS_*` no longer configure anything in the app. Note that with `credential_ref: ambient`
-boto3 itself still reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (and `AWS_PROFILE`) from the process environment;
-that is the AWS SDK's own behaviour, not application configuration, and the Bedrock `region` must still be set on the entry.
+replacement. `AWS_REGION` no longer configures anything in the app (set `region` on the Bedrock entry). The AWS keys
+still work as described under `credential_ref: ambient` above: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in the
+`.env` file are used when the process environment has none, and an entry can name other variables with
+`aws_access_key_id: env:MY_ACCESS_KEY_VAR` (also `aws_secret_access_key`, `aws_session_token`).
 `AUTOCHAT_PROVIDERS` used to be the model-family allowlist (see the `AUTOCHAT_MODEL_FAMILY` migration note below); it now
 holds the provider list.
 
@@ -189,22 +279,23 @@ default provider. Every id must be in its provider's catalog (see [Model profile
 
 Each provider describes its models with a `ModelProfile`; validation, the settings catalog, truncation
 thresholds, the context budget and artifact/spill limits all read it from the model's own provider. Bedrock
-profiles come from the langchain-aws profile table; other provider types declare theirs (inline in the provider
-entry once their adapters ship).
+profiles come from the langchain-aws profile table; the OpenAI types declare theirs inline in the provider entry's
+`models:` list (see [OpenAI-compatible providers](#openai-compatible-providers)), using the field names below plus
+`id`.
 
-| Field                  | Meaning                                                                    | Default without a profile           |
-| ---------------------- | -------------------------------------------------------------------------- | ----------------------------------- |
-| `name`                 | Display name in the model picker and chat header                           | the model id                        |
-| `family`               | Raw model-family key (`anthropic`); picks the chars/token ratios and group | none (conservative ratios, "Other") |
-| `max_input_tokens`     | Context window; truncation, context budget and artifact limits derive from it | `16384`                          |
-| `max_output_tokens`    | Output cap; `max_tokens` is clamped to it                                  | unknown (`max_tokens` not clamped)  |
-| `supports_temperature` | Whether `temperature` is sent                                              | `true`                              |
-| `supports_top_p`       | Whether `top_p` is sent                                                    | `true`                              |
-| `tool_calling`         | Whether tools are bound                                                    | `true`                              |
-| `reasoning`            | Reasoning model                                                            | `false`                             |
-| `prompt_caching`       | Accepts Converse `cachePoint` blocks (Bedrock only)                        | `false`                             |
-| `chars_per_token`      | Overrides the family's chars/token ratios for every content kind           | none                                |
-| `pricing`              | Price per million input/output tokens                                      | none                                |
+| Field                  | Meaning                                                                       | Default without a profile           |
+| ---------------------- | ----------------------------------------------------------------------------- | ----------------------------------- |
+| `name`                 | Display name in the model picker and chat header                              | the model id                        |
+| `family`               | Raw model-family key (`anthropic`); picks the chars/token ratios and group    | none (conservative ratios, "Other") |
+| `max_input_tokens`     | Context window; truncation, context budget and artifact limits derive from it | `16384`                             |
+| `max_output_tokens`    | Output cap; `max_tokens` is clamped to it                                     | unknown (`max_tokens` not clamped)  |
+| `supports_temperature` | Whether `temperature` is sent                                                 | `true`                              |
+| `supports_top_p`       | Whether `top_p` is sent                                                       | `true`                              |
+| `tool_calling`         | Whether tools are bound                                                       | `true`                              |
+| `reasoning`            | Reasoning model                                                               | `false`                             |
+| `prompt_caching`       | Accepts Converse `cachePoint` blocks (Bedrock only)                           | `false`                             |
+| `chars_per_token`      | Overrides the family's chars/token ratios for every content kind              | none                                |
+| `pricing`              | Price per million input/output tokens                                         | none                                |
 
 A provider without a catalog accepts any model; a model it has no profile for gets the defaults above, and
 startup logs a warning naming it (the context budget also warns once per model). Token limits must be positive
@@ -310,14 +401,14 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 
 ### Dynamic Parameter Overrides
 
-| Env Variable                         | Default               | Description                                                                                                                                                                                 |
-| ------------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES`  | `false`               | Master switch allowing end users to override LLM params/feature toggles per message or per session via WebSocket metadata                                                                   |
-| `AUTOCHAT_ALLOWED_DYNAMIC_OVERRIDES` | _(none)_              | Comma-separated allowlist of overridable parameter names. When unset and the master switch is on, all overridable params are allowed                                                        |
-| `AUTOCHAT_ENABLE_CONFIG_SIDEBAR`     | `false`               | Whether to show the dynamic parameter overrides settings sidebar in the chat UI                                                                                                             |
-| `available_models` (provider entry)  | tool-capable profiles | Comma-separated model IDs offered in the sidebar's `model_id` dropdown                                                                                                                      |
-| `AUTOCHAT_MODEL_FAMILY`              | _(all families)_      | Comma-separated allowlist of model families (the model vendor, e.g. `Anthropic,Meta,OpenAI`) offered in the sidebar's `model_id` dropdown, matched case-insensitively against family labels |
-| `AUTOCHAT_MODEL_DISCOVERY_ENABLED`   | `true`                | Filter the dropdown to models this AWS account can actually invoke in this region, by querying the Bedrock control plane once at startup                                                    |
+| Env Variable                         | Default               | Description                                                                                                                                                                                                 |
+| ------------------------------------ | --------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES`  | `false`               | Master switch allowing end users to override LLM params/feature toggles per message or per session via WebSocket metadata                                                                                   |
+| `AUTOCHAT_ALLOWED_DYNAMIC_OVERRIDES` | _(none)_              | Comma-separated allowlist of overridable parameter names. When unset and the master switch is on, all overridable params are allowed                                                                        |
+| `AUTOCHAT_ENABLE_CONFIG_SIDEBAR`     | `false`               | Whether to show the dynamic parameter overrides settings sidebar in the chat UI                                                                                                                             |
+| `available_models` (provider entry)  | tool-capable profiles | Comma-separated model IDs offered in the sidebar's `model_id` dropdown                                                                                                                                      |
+| `AUTOCHAT_MODEL_FAMILY`              | _(all families)_      | Comma-separated allowlist of model families (the model vendor, e.g. `Anthropic,Meta,OpenAI`) offered in the sidebar's `model_id` dropdown, matched case-insensitively against family labels                 |
+| `AUTOCHAT_MODEL_DISCOVERY_ENABLED`   | `true`                | Filter the dropdown to models this AWS account can actually invoke in this region, by querying the Bedrock control plane once at startup (Bedrock only; other providers use their entry's `discovery` flag) |
 
 > When the default provider's `available_models` is unset, the dropdown is the default provider's model catalog (for Bedrock, the langchain-aws profile table) and includes every model that supports tool calling. Models are grouped by model family and labeled with each profile's human-readable `name`. Set `available_models` on the provider entry to restrict the dropdown to a comma-separated subset.
 >
@@ -330,6 +421,8 @@ constraints and the aggregate counters exposed under `sessions.artifacts` at
 > - Custom pricing tables are unaffected: keys stay `family:model_id` (e.g. `anthropic:anthropic.claude-sonnet-5`), the same lowercase value as before. A table can additionally scope prices to a provider under `providers.<provider_id>.models`, which takes precedence over the model-only `models` entries; a model that is in neither is unpriced and its cost is reported as `null`, never zero (see [Token Usage Tracking](token-usage-tracking.md#pricing)).
 > - The bootstrap config served to the SPA (`available_models[]` and `available_model_groups[]`) now uses `model_family` instead of `provider`. Custom frontends reading those keys must be updated; the bundled SPA already is.
 > - Python API: `get_model_provider()` → `get_model_family()`, `PROVIDER_DISPLAY_NAMES` → `MODEL_FAMILY_DISPLAY_NAMES`, `provider_for_model()` → `family_for_model()`, `ContextBudget.provider` → `ContextBudget.model_family`, and `UsageLedger.record(provider=...)` → `record(model_family=...)`. `scripts/calibrate_context_budget.py` flags are now `--families` / `--per-family`.
+>
+> Discovery runs per provider: a provider's entry must have `discovery` on (the default for Bedrock; `GET {base_url}/models` for the OpenAI types, off by default), and for Bedrock `AUTOCHAT_MODEL_DISCOVERY_ENABLED` must be on too. Each provider's models are filtered by its own ids.
 >
 > `AUTOCHAT_MODEL_DISCOVERY_ENABLED` addresses a gap the Bedrock profile table can't: it is a **static table compiled into the installed langchain-aws release**, so it describes models that exist somewhere in AWS rather than models _this_ account can invoke in _this_ region. Selecting one of the gaps fails at call time with `ValidationException: The provided model identifier is invalid` — in `us-west-2` this affected 25 of 65 catalog entries: other regions' inference profiles (`eu.`/`jp.`/`au.` prefixes), models not offered in the account (`openai.gpt-5.4`, `openai.gpt-5.5`), and ids whose invocable form carries a version suffix the profile table omits (`openai.gpt-oss-120b` vs `openai.gpt-oss-120b-1:0`). When enabled, the plugin calls `ListFoundationModels` + `ListInferenceProfiles` once during startup and intersects the result with the catalog. Requires the `bedrock:ListFoundationModels` IAM action (and `bedrock:ListInferenceProfiles` for region-prefixed ids — if only that one is denied, foundation-model ids are still used and a warning is logged). Any failure, denial or timeout degrades to the unfiltered catalog, so discovery never blocks startup. Note that `ListFoundationModels` reports models _offered_ in the region and does not reflect per-model access grants, so a listed model can still fail with `AccessDeniedException` until access is requested in the Bedrock console.
 >

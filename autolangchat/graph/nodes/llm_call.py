@@ -33,7 +33,7 @@ from ...exceptions import ContextWindowExceededError, ModelInvocationError
 from ...message_preprocessor import MessagePreprocessor
 from ...model_capabilities import DEFAULT_READ_TIMEOUT
 from ...prompt_caching import apply_cache_points, prompt_caching_active, system_prefix_chars
-from ...providers import ChatModelParams, ModelProvider, get_provider_registry
+from ...providers import ChatModelParams, ModelProvider, ModelRef, ResponseInfo, get_provider_registry
 from ...providers.base import normalize_usage
 from ...providers.bedrock import INFERENCE_PROFILE_REQUIRED_PHRASE, normalize_apostrophes
 from ..state import ChatState
@@ -157,23 +157,28 @@ def _recover_tool_calls_from_text(content: Any, tool_names: set) -> List[Dict[st
     return recovered
 
 
-def _wrap_model_invocation_error(model_id: str, exc: Exception, chat_config: Any) -> ModelInvocationError:
-    """Wrap a raw Bedrock/langchain-aws exception into a ``ModelInvocationError``
+def _wrap_model_invocation_error(
+    model_id: str, exc: Exception, chat_config: Any, provider: Optional[ModelProvider] = None
+) -> ModelInvocationError:
+    """Wrap a raw provider exception (Bedrock/langchain-aws, OpenAI SDK, ...) into a ``ModelInvocationError``
     with a clear, specific, user-facing message -- instead of letting a bare
     ``ValidationException`` bubble up to be flattened into the generic
     "I'm having trouble with the AI model" bucket in
     ``AutoLangChatWebSocketHandler._create_error_response()``.
+
+    The reason goes through the provider's ``redact_error`` so credentials a backend echoes never reach users.
     """
     display_name = (
         chat_config.get_model_display_name(model_id) if hasattr(chat_config, "get_model_display_name") else model_id
     )
-    reason = str(exc)
+    reason = provider.redact_error(exc) if provider is not None else str(exc)
     hint = ""
-    if INFERENCE_PROFILE_REQUIRED_PHRASE in normalize_apostrophes(reason.lower()):
+    is_bedrock = provider is None or provider.type == "bedrock"
+    if is_bedrock and INFERENCE_PROFILE_REQUIRED_PHRASE in normalize_apostrophes(reason.lower()):
         hint = (
             " This model can only be invoked through a cross-region inference "
             "profile ID (e.g. a 'us.' prefix), not the bare model ID -- it "
-            "should be removed from AUTOCHAT_AVAILABLE_MODELS / the settings "
+            "should be removed from the provider's available_models / the settings "
             "sidebar catalog until a working profile ID is available."
         )
     message = f"Model '{display_name}' ({model_id}) rejected the request: {reason}.{hint}"
@@ -245,7 +250,9 @@ def _prepare_lc_messages(message_dicts: List[Dict], chat_config: Any, model_id: 
     return lc_messages
 
 
-def _from_langchain_message(ai_msg: Any, provider: Optional[ModelProvider] = None) -> Dict:
+def _from_langchain_message(
+    ai_msg: Any, provider: Optional[ModelProvider] = None, ref: Optional[ModelRef] = None
+) -> Dict:
     """Convert an AIMessage back to internal dict format.
 
     Claude Bedrock Converse can return structured content (a list of
@@ -272,6 +279,10 @@ def _from_langchain_message(ai_msg: Any, provider: Optional[ModelProvider] = Non
     usage = provider.normalize_usage(usage_metadata) if provider is not None else normalize_usage(usage_metadata)
 
     response_metadata = getattr(ai_msg, "response_metadata", {}) or {}
+    if provider is not None and ref is not None:
+        info = provider.response_info(ref, response_metadata)
+    else:
+        info = ResponseInfo.from_converse(response_metadata)
 
     return {
         "role": "assistant",
@@ -279,9 +290,9 @@ def _from_langchain_message(ai_msg: Any, provider: Optional[ModelProvider] = Non
         "tool_calls": tool_calls,
         "metadata": {
             "message_id": str(uuid.uuid4()),
-            "model_id": response_metadata.get("modelId") or response_metadata.get("model_id"),
+            "model_id": info.model_id,
             "usage": usage,
-            "stop_reason": response_metadata.get("stopReason"),
+            "stop_reason": info.stop_reason,
             "timestamp": datetime.now().isoformat(),
         },
     }
@@ -530,9 +541,10 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
             # Re-run preprocessing with all thresholds halved (threshold_factor)
             # and retry the primary model once before switching models.
             logger.warning(
-                "Context-window error on %s; retrying with emergency re-truncation "
+                "Context-window error on %s (%.300s); retrying with emergency re-truncation "
                 "(threshold_factor=%s) before considering a fallback model",
                 primary_model,
+                provider.redact_error(exc),
                 _EMERGENCY_TRUNCATION_THRESHOLD_FACTOR,
             )
             try:
@@ -564,6 +576,11 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
                 raise
             except Exception as retry_exc:
                 if not (fallback_model and provider.is_context_overflow(retry_exc)):
+                    logger.error(
+                        "Retry of %s after emergency re-truncation failed: %.500s",
+                        primary_model,
+                        provider.redact_error(retry_exc),
+                    )
                     raise ContextWindowExceededError(
                         f"Primary model ({primary_model}) failed even after emergency re-truncation"
                     ) from retry_exc
@@ -623,15 +640,15 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
                     "Inference-profile retry also failed for %s (tried %s): %s",
                     primary_model,
                     profile_model_id,
-                    profile_exc,
+                    provider.redact_error(profile_exc),
                 )
-                raise _wrap_model_invocation_error(primary_model, profile_exc, chat_config) from profile_exc
+                raise _wrap_model_invocation_error(primary_model, profile_exc, chat_config, provider) from profile_exc
         else:
-            logger.error("LLM call failed for model %s: %s", primary_model, exc)
-            raise _wrap_model_invocation_error(primary_model, exc, chat_config) from exc
+            logger.error("LLM call failed for model %s: %s", primary_model, provider.redact_error(exc))
+            raise _wrap_model_invocation_error(primary_model, exc, chat_config, provider) from exc
 
     invocation_provider, invocation_ref = registry.provider_for(invocation_model_id)
-    response_dict = _from_langchain_message(ai_msg, invocation_provider)
+    response_dict = _from_langchain_message(ai_msg, invocation_provider, invocation_ref)
     response_model_id = response_dict["metadata"].get("model_id") or invocation_ref.model_id
     provider_prefix = f"{invocation_ref.provider_id}:"
     if not response_model_id.startswith(provider_prefix):

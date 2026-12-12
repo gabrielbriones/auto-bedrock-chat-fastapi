@@ -167,6 +167,9 @@ class TestModelProfile:
         assert ModelPricing(1.5, 6).currency == "USD"
         with pytest.raises(ValueError, match="input_per_million"):
             ModelPricing(-1, 2)
+        with pytest.raises(ValueError, match="cache_read_per_million"):
+            ModelPricing(1, 2, cache_read_per_million=-0.1)
+        assert ModelPricing(1, 2).cache_write_per_million is None
 
     def test_default_profile_of_a_provider_without_a_catalog(self, no_catalog_type):
         provider = _NoCatalogProvider(ProviderConfig("local", "openai_compatible"))

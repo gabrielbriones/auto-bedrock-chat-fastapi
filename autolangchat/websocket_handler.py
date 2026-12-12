@@ -2517,28 +2517,32 @@ class WebSocketChatHandler:
         if task is not None and not task.done():
             task.cancel()
 
-    def _build_title_llm_client(self) -> Optional[Any]:
+    def _build_title_llm_client(self, model_id: Optional[str] = None) -> Optional[Any]:
         """Build a lightweight LLM client for conversation-title generation.
 
-        Uses ``conversation_title_model_id`` when configured, falling back
-        to the main chat ``model_id``. Returns ``None`` (triggering the
-        truncated-first-message fallback in
+        Uses ``model_id`` (see :meth:`_title_model_id`), or the configured
+        title model. Returns ``None`` (triggering the truncated-first-message
+        fallback in
         :func:`~autolangchat.conversation_titler.generate_conversation_title`)
-        when the provider's SDK isn't installed or client construction fails.
+        when titles are turned off (``conversation_title_enabled``), when the
+        provider's SDK isn't installed or when client construction fails.
         """
+        if not self.config.conversation_title_enabled:
+            return None
         # Titles are short (5-8 words); sampling parameters are omitted, since
         # they don't help titles and some models reject temperature/top_p.
         params = ChatModelParams(max_tokens=60)
         try:
-            return get_provider_registry(self.config).build_chat_model(self._title_model_id(), params)
+            return get_provider_registry(self.config).build_chat_model(model_id or self._title_model_id(), params)
         except ImportError:
             return None
         except Exception:
             logger.warning("Failed to build title-generation LLM client", exc_info=True)
             return None
 
-    def _title_model_id(self) -> str:
-        return self.config.conversation_title_model_id or self.config.model_id
+    def _title_model_id(self, chat_model: Optional[str] = None) -> str:
+        """The configured title model, else ``chat_model`` (the model of the turn being titled), else the default."""
+        return self.config.conversation_title_model_id or chat_model or self.config.model_id
 
     async def _generate_and_apply_title(
         self,
@@ -2576,12 +2580,13 @@ class WebSocketChatHandler:
             conversation = await self.conversation_store.get_conversation(conversation_id)
             if conversation is None or conversation.get("title"):
                 return
-            llm_client = self._build_title_llm_client()
+            title_model = self._title_model_id(turn_usage.model_id if turn_usage else None)
+            llm_client = self._build_title_llm_client(title_model)
             title = await generate_conversation_title(
                 llm_client,
                 messages,
                 usage_ledger=turn_usage.ledger if turn_usage else None,
-                model_id=self._title_model_id(),
+                model_id=title_model,
             )
             owner = conversation.get("user_id")
             # Written and announced under the lock deletes take, so the title of a conversation

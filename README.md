@@ -58,7 +58,7 @@ AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","label":"Amazon Bedrock","
 ```
 
 See the [configuration guide](docs/wiki/configuration.md#llm-providers) for the provider file format, `credential_ref`
-secrets, OpenAI-compatible endpoints, and how to migrate from the removed `AWS_*` / `AUTOCHAT_MODEL_ID` variables.
+secrets, [OpenAI-compatible endpoints](docs/wiki/openai-compatible-gateway.md) (internal gateways, vLLM, LiteLLM; `pip install autolangchat[openai]`), and how to migrate from the removed `AWS_*` / `AUTOCHAT_MODEL_ID` variables.
 
 ### Run
 

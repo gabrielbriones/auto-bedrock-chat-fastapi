@@ -36,6 +36,23 @@ CONTEXT_OVERFLOW_PHRASES = (
     "maximum context",
 )
 
+# Extra phrases (lower-cased) of the same error from OpenAI-style backends: OpenAI and Azure
+# (``context_length_exceeded``), vLLM, LiteLLM, Ollama and gateways in front of other vendors.
+OPENAI_CONTEXT_OVERFLOW_PHRASES = (
+    "context_length_exceeded",
+    "reduce the length of the messages",
+    "reduce the length of the prompt",
+    "reduce the length of the input",
+    "maximum input length",
+    "context window exceeded",
+    "exceeds the context window",
+    "exceeded the context window",
+    "contextwindowexceeded",
+    "prompt is too long",
+    "exceeded max context length",
+    "longer than the model's context length",
+)
+
 
 @dataclass(frozen=True)
 class ModelRef:
@@ -97,16 +114,26 @@ def _is_positive_number(value: Any, kind: type | tuple[type, ...]) -> bool:
 
 @dataclass(frozen=True)
 class ModelPricing:
-    """Price of a model per million tokens."""
+    """Price of a model per million tokens.
+
+    ``cache_read_per_million`` / ``cache_write_per_million`` are optional; the usage pricing table prices cached
+    tokens at the input rate when they are not set.
+    """
 
     input_per_million: float
     output_per_million: float
     currency: str = "USD"
+    cache_read_per_million: float | None = None
+    cache_write_per_million: float | None = None
 
     def __post_init__(self) -> None:
         for name in ("input_per_million", "output_per_million"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ValueError(f"{name} must be a non-negative number, got {value!r}")
+        for name in ("cache_read_per_million", "cache_write_per_million"):
+            value = getattr(self, name)
+            if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0):
                 raise ValueError(f"{name} must be a non-negative number, got {value!r}")
 
 
@@ -178,6 +205,32 @@ class ChatModelParams:
 
 
 @dataclass(frozen=True)
+class AwsCredentials:
+    """Static AWS credentials of a Bedrock provider, resolved at load time (never shown in ``repr``)."""
+
+    access_key_id: SecretStr = field(repr=False)
+    secret_access_key: SecretStr = field(repr=False)
+    session_token: SecretStr | None = field(default=None, repr=False)
+
+    def boto3_kwargs(self) -> dict[str, str]:
+        """Arguments for ``boto3.Session`` / ``boto3.client``."""
+        kwargs = {
+            "aws_access_key_id": self.access_key_id.get_secret_value(),
+            "aws_secret_access_key": self.secret_access_key.get_secret_value(),
+        }
+        if self.session_token is not None:
+            kwargs["aws_session_token"] = self.session_token.get_secret_value()
+        return kwargs
+
+    def langchain_kwargs(self) -> dict[str, SecretStr]:
+        """Arguments for ``ChatBedrockConverse``, which takes secrets as ``SecretStr``."""
+        kwargs = {"aws_access_key_id": self.access_key_id, "aws_secret_access_key": self.secret_access_key}
+        if self.session_token is not None:
+            kwargs["aws_session_token"] = self.session_token
+        return kwargs
+
+
+@dataclass(frozen=True)
 class ProviderConfig:
     """Declaration of one provider, loaded from the provider list (see :mod:`autolangchat.providers.loader`).
 
@@ -201,13 +254,41 @@ class ProviderConfig:
     # OpenAI / OpenAI-compatible
     base_url: str | None = None
     organization: str | None = None
-    ca_bundle: str | None = None
     verify_ssl: bool = True
     timeout: float | None = None
     max_retries: int | None = None
-    # Not for secrets: use ``credential_ref``.
+    # Credential-free URL; kept out of ``repr`` like the other connection details.
+    proxy: str | None = field(default=None, repr=False)
+    # Bedrock: static keys from the entry's ``aws_*`` references, else the ``.env`` file's ``AWS_*``; ``None`` when the
+    # AWS credential chain applies.
+    aws_credentials: AwsCredentials | None = field(default=None, repr=False, compare=False)
+    # Declared model catalog (``models:`` of the entry), for types without a built-in one.
+    models: tuple[ModelProfile, ...] = ()
+    # Plain extra headers; a header whose value is ``env:<VAR>`` goes to ``secret_headers`` once resolved.
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    secret_headers: Mapping[str, SecretStr] = field(default_factory=dict, repr=False, compare=False)
     credential: SecretStr | None = field(default=None, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class ResponseInfo:
+    """What a provider's response says about itself, normalized.
+
+    ``stop_reason`` uses Bedrock Converse's vocabulary, which the graph keys on: ``end_turn`` and ``tool_use`` are
+    normal ends, ``max_tokens`` is a truncated answer. ``model_id`` is ``None`` when the response doesn't name a
+    model this provider recognizes; callers then use the id they requested.
+    """
+
+    model_id: str | None = None
+    stop_reason: str | None = None
+
+    @classmethod
+    def from_converse(cls, response_metadata: Mapping[str, Any]) -> "ResponseInfo":
+        """Bedrock Converse's keys: ``modelId`` (or ``model_id``) and ``stopReason``."""
+        return cls(
+            model_id=response_metadata.get("modelId") or response_metadata.get("model_id"),
+            stop_reason=response_metadata.get("stopReason"),
+        )
 
 
 @runtime_checkable
@@ -259,6 +340,12 @@ class ModelProvider(Protocol):
 
     def normalize_usage(self, usage_metadata: Any) -> dict[str, int]:
         """Token usage as ``input_tokens``/``output_tokens`` plus optional ``cache_read_tokens``/``cache_write_tokens``."""
+
+    def response_info(self, ref: ModelRef, response_metadata: Mapping[str, Any]) -> "ResponseInfo":
+        """The model id and stop reason a response reports, as autolangchat's graph expects them."""
+
+    def redact_error(self, exc: BaseException) -> str:
+        """``exc`` as text that is safe to show or log (no credentials)."""
 
 
 class BaseModelProvider:
@@ -322,6 +409,14 @@ class BaseModelProvider:
 
     def normalize_usage(self, usage_metadata: Any) -> dict[str, int]:
         return normalize_usage(usage_metadata)
+
+    def redact_error(self, exc: BaseException) -> str:
+        """``exc`` as text that is safe to show or log; adapters holding secrets override this."""
+        return str(exc)
+
+    def response_info(self, ref: ModelRef, response_metadata: Mapping[str, Any]) -> ResponseInfo:
+        """Bedrock Converse's keys (``modelId``, ``stopReason``); adapters of other vocabularies override this."""
+        return ResponseInfo.from_converse(response_metadata)
 
 
 def normalize_usage(usage_metadata: Any) -> dict[str, int]:

@@ -196,6 +196,18 @@ existing tables keep working unchanged:
 }
 ```
 
+**Prices declared in the provider list.** A model declared inline in an `openai` / `openai_compatible` provider entry can
+carry its own `pricing` (`input_per_million`, `output_per_million`, optional `cache_read_per_million`,
+`cache_write_per_million`, `currency`; see [Configuration](configuration#openai-compatible-providers)). These are added
+to the table under `providers.<provider_id>.models`, keyed `family:model_id` with the model's declared `family` (empty
+when it declares none), so they apply to that provider only and take precedence over the packaged model-only prices. An
+explicit `AUTOCHAT_PRICING_TABLE` wins on conflict: an entry it has for the same model, provider-scoped or not, is kept.
+Cached tokens are priced at the input rate unless the cache rates are declared, because an entry without cache rates
+would make every turn's cost unknown. A declared model without `pricing` is unpriced (`null` cost): it never falls back to the packaged rates of a
+model that happens to have the same id. Explicit table entries are matched the way prices are looked up, so an
+entry for `anthropic.claude-sonnet-5` also wins over a declared `us.anthropic.claude-sonnet-5`. A call whose backend
+reported no usage, or only one of the input and output counts, makes the whole turn's cost `null`.
+
 If **any** event in a turn uses a model missing from the table, the
 estimate is unknown: `estimated_cost` is `null` (never `0`) and
 `estimated_cost_micros` is stored as `NULL`; the admin routes and dashboard

@@ -46,6 +46,17 @@ def _bedrock_factory(config: ProviderConfig, settings: Any) -> ModelProvider:
 register_provider_type("bedrock", _bedrock_factory)
 
 
+def _openai_factory(config: ProviderConfig, settings: Any) -> ModelProvider:
+    # Deferred: the adapter needs the optional langchain-openai package only when such an entry is configured.
+    from .openai import OpenAIProvider
+
+    return OpenAIProvider(config, settings)
+
+
+register_provider_type("openai", _openai_factory)
+register_provider_type("openai_compatible", _openai_factory)
+
+
 def _legacy_bedrock_configs() -> list[ProviderConfig]:
     """Bedrock entry used for lookups (capabilities, defaults) while no provider list is configured.
 
@@ -319,6 +330,14 @@ class ProviderRegistry:
     async def health(self, model: ModelLike) -> None:
         provider, ref = self.provider_for(model)
         await provider.health(ref)
+
+    def redact_error(self, model: ModelLike, exc: BaseException) -> str:
+        """``exc`` from a call to ``model`` as text without the provider's credentials."""
+        try:
+            provider, _ref = self.provider_for(model)
+        except ValueError:
+            return str(exc)
+        return provider.redact_error(exc)
 
 
 def get_provider_registry(settings: Any = None) -> ProviderRegistry:

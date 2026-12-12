@@ -380,11 +380,11 @@ def build_bedrock_kwargs(
 DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 15
 
 
-def _build_bedrock_control_client(region: Optional[str]) -> Any:
+def _build_bedrock_control_client(region: Optional[str], credentials: Any = None) -> Any:
     """Create a boto3 ``bedrock`` (control-plane) client for ``region``.
 
-    Credentials come from boto3's default chain (instance role, env vars,
-    shared config): ``credential_ref: ambient``.
+    Credentials are the provider's static keys (``AwsCredentials``) when it has
+    them, else boto3's default chain (instance role, env vars, shared config).
     """
     import boto3
     from botocore.config import Config as BotocoreConfig
@@ -397,10 +397,11 @@ def _build_bedrock_control_client(region: Optional[str]) -> Any:
             read_timeout=10,
             retries={"max_attempts": 2},
         ),
+        **(credentials.boto3_kwargs() if credentials else {}),
     )
 
 
-def fetch_invocable_model_ids(region: Optional[str]) -> set:
+def fetch_invocable_model_ids(region: Optional[str], credentials: Any = None) -> set:
     """Return every model id addressable in this account/region (blocking).
 
     Combines foundation-model ids with cross-region inference-profile ids,
@@ -416,7 +417,9 @@ def fetch_invocable_model_ids(region: Optional[str]) -> set:
     with ``AccessDeniedException`` until access is requested in the Bedrock
     console. This narrows the catalog; it doesn't guarantee every entry works.
     """
-    client = _build_bedrock_control_client(region)
+    client = (
+        _build_bedrock_control_client(region, credentials) if credentials else _build_bedrock_control_client(region)
+    )
 
     model_ids: set = set()
     for summary in client.list_foundation_models().get("modelSummaries", []):
@@ -447,6 +450,7 @@ def fetch_invocable_model_ids(region: Optional[str]) -> set:
 async def discover_invocable_model_ids(
     region: Optional[str],
     timeout: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
+    credentials: Any = None,
 ) -> Optional[set]:
     """Async wrapper around :func:`fetch_invocable_model_ids`.
 
@@ -462,7 +466,7 @@ async def discover_invocable_model_ids(
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(fetch_invocable_model_ids, region),
+            asyncio.to_thread(fetch_invocable_model_ids, *((region, credentials) if credentials else (region,))),
             timeout=timeout,
         )
     except asyncio.TimeoutError:
