@@ -273,6 +273,7 @@ class MessagePreprocessor:
         config: ChatConfig,
         llm_client: Any = None,
         usage_ledger: Optional[UsageLedger] = None,
+        llm_model_id: Optional[str] = None,
     ):
         """Initialize the message preprocessor.
 
@@ -286,9 +287,14 @@ class MessagePreprocessor:
                 summarization.  ``None`` disables AI summarization --
                 plain-text fallback is used instead.
             usage_ledger: Optional per-turn ledger for summarization calls.
+            llm_model_id: Model reference (bare id or ``provider_id:model_id``) of ``llm_client``,
+                used to attribute its usage. Without it the client's own ``model_id`` is used,
+                which not every client exposes (OpenAI's has ``model_name``) and which carries
+                no provider.
         """
         self.config = config
         self.llm_client = llm_client
+        self.llm_model_id = llm_model_id
         self.usage_ledger = usage_ledger
         self._on_progress: Optional[Callable] = None
         self._system_prompt: Optional[str] = None
@@ -824,7 +830,9 @@ class MessagePreprocessor:
         if self.usage_ledger is not None:
             self.usage_ledger.record_usage_metadata(
                 purpose="summarization",
-                model_id=getattr(self.llm_client, "model_id", None) or getattr(self.config, "model_id", "unknown"),
+                model_id=self.llm_model_id
+                or getattr(self.llm_client, "model_id", None)
+                or getattr(self.config, "model_id", "unknown"),
                 usage_metadata=getattr(ai_msg, "usage_metadata", None),
             )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -121,6 +122,127 @@ class TestParsing:
         assert (first.default, flagged.default) == (False, True)
 
 
+class TestDeclaredModels:
+    CATALOG = {
+        **COMPAT,
+        "models": [
+            {
+                "id": "llama",
+                "name": "Llama 3.3",
+                "family": "Meta",
+                "max_input_tokens": 131072,
+                "max_output_tokens": 4096,
+                "supports_top_p": False,
+                "reasoning": True,
+                "chars_per_token": 3.5,
+                "pricing": {"input_per_million": 0.5, "output_per_million": 1.5},
+            },
+            {"id": "mistral"},
+        ],
+    }
+
+    def test_models_become_profiles_of_the_provider(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        (config,) = _parse(self.CATALOG)
+
+        llama, mistral = config.models
+        assert llama.ref == ModelRef("local", "llama")
+        assert (llama.name, llama.family, llama.max_input_tokens, llama.max_output_tokens) == (
+            "Llama 3.3",
+            "meta",
+            131072,
+            4096,
+        )
+        assert (llama.supports_top_p, llama.reasoning, llama.chars_per_token) == (False, True, 3.5)
+        assert llama.pricing.input_per_million == 0.5 and llama.pricing.currency == "USD"
+        assert (mistral.name, mistral.max_input_tokens, mistral.supports_temperature) == ("mistral", None, True)
+
+    def test_available_models_default_to_the_declared_ids(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        (config,) = _parse(self.CATALOG)
+        assert config.available_models == ("llama", "mistral")
+        (narrowed,) = _parse({**self.CATALOG, "available_models": ["mistral"]})
+        assert narrowed.available_models == ("mistral",)
+
+    @pytest.mark.parametrize(
+        "field,value",
+        [
+            ("default_model", "undeclared"),
+            ("fallback_model", "undeclared"),
+            ("available_models", ["llama", "undeclared"]),
+        ],
+    )
+    def test_models_outside_a_declared_catalog_fail(self, field, value, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        with pytest.raises(ConfigurationError, match=field):
+            _parse({**self.CATALOG, field: value})
+
+    def test_without_models_any_id_is_accepted(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        (config,) = _parse({**COMPAT, "default_model": "anything", "fallback_model": "other"})
+        assert config.models == () and config.available_models == ()
+
+    @pytest.mark.parametrize(
+        "model,message",
+        [
+            ({"id": "m", "prompt_caching": True}, "models.0.prompt_caching: .*only supported for Bedrock"),
+            ({"id": "m", "max_input_tokens": 0}, "max_input_tokens"),
+            ({"id": "m", "max_input_tokens": True}, "max_input_tokens"),
+            ({"id": "m", "chars_per_token": -1}, "chars_per_token"),
+            ({"id": "m", "pricing": {"input_per_million": -1, "output_per_million": 1}}, "input_per_million"),
+            ({"id": "m", "pricing": {"input_per_million": 1}}, "output_per_million: Field required"),
+            ({"id": "m", "context_window": 8}, "context_window: Extra inputs are not permitted"),
+            ({"id": " "}, "must not be blank"),
+        ],
+    )
+    def test_invalid_model_entries_fail(self, model, message, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        with pytest.raises(ConfigurationError, match=message):
+            _parse({**COMPAT, "default_model": "m", "models": [model]})
+
+    def test_duplicate_model_ids_fail(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        with pytest.raises(ConfigurationError, match="model ids must be unique"):
+            _parse({**COMPAT, "default_model": "m", "models": [{"id": "m"}, {"id": "m"}]})
+
+    def test_bedrock_entries_cannot_declare_models(self):
+        with pytest.raises(ConfigurationError, match="models: Extra inputs are not permitted"):
+            _parse({**BEDROCK, "models": [{"id": "m"}]})
+
+
+class TestHttpConnectionOptions:
+    def test_proxy_and_discovery(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        (plain,) = _parse(COMPAT)
+        (configured,) = _parse({**COMPAT, "proxy": "http://proxy.internal:911", "discovery": True})
+
+        assert (plain.proxy, plain.discovery) == (None, False)
+        assert (configured.proxy, configured.discovery) == ("http://proxy.internal:911", True)
+        assert "proxy.internal" not in repr(configured)
+
+    @pytest.mark.parametrize(
+        "proxy,message",
+        [
+            ("socks5://proxy:1080", "proxy: .*must be an http\\(s\\) URL"),
+            ("http://user:pass@proxy:911", "proxy: .*must not contain credentials"),
+            ("http://user@proxy:911", "proxy: .*must not contain credentials"),
+        ],
+    )
+    def test_invalid_proxies_fail_without_echoing_the_value(self, proxy, message, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        with pytest.raises(ConfigurationError, match=message) as excinfo:
+            _parse({**COMPAT, "proxy": proxy})
+        assert "pass" not in str(excinfo.value)
+
+    def test_tls_trust_is_not_an_entry_option(self):
+        with pytest.raises(ConfigurationError, match="ca_bundle: Extra inputs are not permitted"):
+            _parse({**COMPAT, "ca_bundle": "/etc/ssl/ca.pem"})
+
+    def test_bedrock_entries_reject_proxy(self):
+        with pytest.raises(ConfigurationError, match="proxy: Extra inputs are not permitted"):
+            _parse({**BEDROCK, "proxy": "http://proxy:911"})
+
+
 class TestCredentials:
     def test_unset_env_secret_fails_naming_the_provider(self):
         with pytest.raises(ConfigurationError, match="'local'.*env:XMG_LOCAL_KEY"):
@@ -137,10 +259,172 @@ class TestCredentials:
         assert "s3cret-value" not in repr(configs)
         assert "header-value" not in repr(configs)
 
+    def test_header_values_may_reference_the_environment(self, monkeypatch):
+        monkeypatch.setenv("XMG_GATEWAY_KEY", "gw-s3cret")
+        (config,) = _parse(
+            {**COMPAT, "credential_ref": "ambient", "headers": {"X-Team": "a", "api-key": "env:XMG_GATEWAY_KEY"}}
+        )
+
+        assert dict(config.headers) == {"X-Team": "a"}
+        assert config.secret_headers["api-key"].get_secret_value() == "gw-s3cret"
+        assert "gw-s3cret" not in repr(config) and "XMG_GATEWAY_KEY" not in repr(config)
+
+    def test_an_unset_header_variable_fails_naming_the_provider_and_header(self, monkeypatch):
+        monkeypatch.delenv("XMG_GATEWAY_KEY", raising=False)
+        with pytest.raises(ConfigurationError, match="provider 'local': header 'api-key': .*XMG_GATEWAY_KEY"):
+            _parse({**COMPAT, "credential_ref": "ambient", "headers": {"api-key": "env:XMG_GATEWAY_KEY"}})
+
     def test_validation_errors_do_not_echo_values(self):
         with pytest.raises(ConfigurationError) as exc_info:
             _parse({**BEDROCK, "region": 123, "credential_ref": "ambient", "default_model": "super-secret-model"})
         assert "super-secret-model" not in str(exc_info.value)
+
+
+class TestAwsCredentials:
+    REFS = {
+        "aws_access_key_id": "env:XMG_AK",
+        "aws_secret_access_key": "env:XMG_SK",
+        "aws_session_token": "env:XMG_ST",
+    }
+
+    @pytest.fixture(autouse=True)
+    def _clean_aws_environment(self, monkeypatch):
+        for name in (
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_PROFILE",
+            "XMG_AK",
+            "XMG_SK",
+            "XMG_ST",
+        ):
+            monkeypatch.delenv(name, raising=False)
+
+    def _env_file(self, text):
+        with open(".env.test", "w", encoding="utf-8") as handle:  # the cwd is a temp dir; this is the pytest env file
+            handle.write(text)
+
+    def test_the_entry_can_reference_its_own_variables(self, monkeypatch):
+        monkeypatch.setenv("XMG_AK", "AKIAEXAMPLE")
+        monkeypatch.setenv("XMG_SK", "secret-example")
+        monkeypatch.setenv("XMG_ST", "token-example")
+        (config,) = _parse({**BEDROCK, **self.REFS})
+
+        creds = config.aws_credentials
+        assert creds.access_key_id.get_secret_value() == "AKIAEXAMPLE"
+        assert creds.secret_access_key.get_secret_value() == "secret-example"
+        assert creds.session_token.get_secret_value() == "token-example"
+        assert "AKIAEXAMPLE" not in repr(config) and "secret-example" not in repr(config)
+
+    def test_the_references_may_point_into_the_env_file(self):
+        self._env_file("XMG_AK=AKIAFILE\nXMG_SK=secret-file\n")
+        (config,) = _parse({**BEDROCK, **{k: v for k, v in self.REFS.items() if k != "aws_session_token"}})
+        assert config.aws_credentials.access_key_id.get_secret_value() == "AKIAFILE"
+        assert config.aws_credentials.session_token is None
+
+    @pytest.mark.parametrize(
+        "fields,message",
+        [
+            (
+                {"aws_access_key_id": "AKIAPASTED", "aws_secret_access_key": "env:XMG_SK"},
+                "must be an env:<VAR> reference",
+            ),
+            ({"aws_access_key_id": "env:XMG_AK"}, "must be set together"),
+            ({"aws_session_token": "env:XMG_ST"}, "needs aws_access_key_id"),
+        ],
+    )
+    def test_invalid_references_fail_without_echoing_values(self, fields, message, monkeypatch):
+        monkeypatch.setenv("XMG_AK", "AKIAEXAMPLE")
+        monkeypatch.setenv("XMG_SK", "secret-example")
+        monkeypatch.setenv("XMG_ST", "token-example")
+        with pytest.raises(ConfigurationError, match=message) as excinfo:
+            _parse({**BEDROCK, **fields})
+        assert "AKIAPASTED" not in str(excinfo.value)
+
+    def test_an_unset_variable_fails_naming_the_provider_and_field(self, monkeypatch):
+        monkeypatch.setenv("XMG_AK", "AKIAEXAMPLE")
+        with pytest.raises(ConfigurationError, match="provider 'bedrock': aws_secret_access_key: .*XMG_SK"):
+            _parse({**BEDROCK, **self.REFS})
+
+    def test_aws_variables_in_the_env_file_are_used_when_the_process_has_none(self):
+        self._env_file("AWS_ACCESS_KEY_ID=AKIAFILE\nAWS_SECRET_ACCESS_KEY=secret-file\nAWS_SESSION_TOKEN=token-file\n")
+        (config,) = _parse(BEDROCK)
+        creds = config.aws_credentials
+        assert creds.access_key_id.get_secret_value() == "AKIAFILE"
+        assert creds.session_token.get_secret_value() == "token-file"
+        assert "AKIAFILE" not in repr(config)
+
+    def test_the_process_environment_wins_over_the_env_file(self, monkeypatch):
+        self._env_file("AWS_ACCESS_KEY_ID=AKIAFILE\nAWS_SECRET_ACCESS_KEY=secret-file\n")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "AKIAPROCESS")  # boto3 reads the process environment itself
+        (config,) = _parse(BEDROCK)
+        assert config.aws_credentials is None
+
+    def test_an_explicit_aws_profile_is_not_overridden_by_the_env_file(self, monkeypatch):
+        self._env_file("AWS_ACCESS_KEY_ID=AKIAFILE\nAWS_SECRET_ACCESS_KEY=secret-file\n")
+        monkeypatch.setenv("AWS_PROFILE", "prod")
+        (config,) = _parse(BEDROCK)
+        assert config.aws_credentials is None
+
+    def test_the_entry_wins_over_the_env_file(self, monkeypatch):
+        self._env_file("AWS_ACCESS_KEY_ID=AKIAFILE\nAWS_SECRET_ACCESS_KEY=secret-file\n")
+        monkeypatch.setenv("XMG_AK", "AKIAENTRY")
+        monkeypatch.setenv("XMG_SK", "secret-entry")
+        (config,) = _parse({**BEDROCK, "aws_access_key_id": "env:XMG_AK", "aws_secret_access_key": "env:XMG_SK"})
+        assert config.aws_credentials.access_key_id.get_secret_value() == "AKIAENTRY"
+
+    def test_without_any_keys_the_aws_chain_applies(self):
+        (config,) = _parse(BEDROCK)
+        assert config.aws_credentials is None
+
+    def test_other_types_reject_aws_fields(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "k")
+        with pytest.raises(ConfigurationError, match="aws_access_key_id: Extra inputs are not permitted"):
+            _parse({**COMPAT, "aws_access_key_id": "env:XMG_AK"})
+
+    def test_static_keys_satisfy_the_startup_credential_check(self, monkeypatch):
+        from autolangchat.providers import validate_provider_credentials
+
+        self._env_file("AWS_ACCESS_KEY_ID=AKIAFILE\nAWS_SECRET_ACCESS_KEY=secret-file\n")
+        configs = _parse(BEDROCK)
+        with patch("boto3.Session", side_effect=AssertionError("the AWS chain must not be consulted")):
+            validate_provider_credentials(configs)
+
+    def test_the_keys_reach_every_bedrock_client(self):
+        from pydantic import SecretStr
+
+        from autolangchat.model_capabilities import _build_bedrock_control_client
+        from autolangchat.providers import ModelRef
+        from autolangchat.providers.base import AwsCredentials
+        from autolangchat.providers.bedrock import BedrockProvider
+
+        creds = AwsCredentials(SecretStr("AKIAFILE"), SecretStr("secret-file"), SecretStr("token-file"))
+        (config,) = _parse(BEDROCK)
+        provider = BedrockProvider(dataclasses.replace(config, aws_credentials=creds))
+
+        with patch("langchain_aws.ChatBedrockConverse") as chat:
+            provider.build_chat_model(ModelRef("bedrock", SONNET), ChatModelParams())
+        assert chat.call_args.kwargs["aws_access_key_id"] is creds.access_key_id
+        assert chat.call_args.kwargs["aws_session_token"] is creds.session_token
+
+        with patch("boto3.client") as client:
+            _build_bedrock_control_client("us-east-1", creds)
+        assert client.call_args.kwargs["aws_secret_access_key"] == "secret-file"
+
+        with patch("boto3.Session") as session:
+            from autolangchat.rag.bedrock_embeddings import BedrockEmbeddingClient
+
+            BedrockEmbeddingClient(SimpleNamespace(timeout=30), "us-east-1", creds)
+        assert session.call_args.kwargs == creds.boto3_kwargs()
+
+    def test_without_keys_no_client_gets_credentials(self):
+        from autolangchat.providers import ModelRef
+        from autolangchat.providers.bedrock import BedrockProvider
+
+        (config,) = _parse(BEDROCK)
+        with patch("langchain_aws.ChatBedrockConverse") as chat:
+            BedrockProvider(config).build_chat_model(ModelRef("bedrock", SONNET), ChatModelParams())
+        assert not {"aws_access_key_id", "aws_secret_access_key", "aws_session_token"} & set(chat.call_args.kwargs)
 
 
 class TestSources:
@@ -476,6 +760,7 @@ class TestSecretsNeverLeave:
         plugin = _make_bare_plugin(ChatConfig())
         registry = MagicMock()
         registry.health = AsyncMock(side_effect=failure)
+        registry.redact_error.side_effect = lambda _model, exc: str(exc)
         with patch("autolangchat.plugin.get_provider_registry", return_value=registry):
             body = TestClient(plugin.app).get("/chat/health").json()
 
@@ -618,6 +903,7 @@ class TestPullRequestReviewRound:
 
     # 2: an entry without an adapter doesn't break the others
     def test_an_entry_without_an_adapter_is_unavailable_not_fatal(self, monkeypatch, caplog):
+        monkeypatch.delitem(_PROVIDER_TYPES, "openai_compatible")
         monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
         monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([BEDROCK | {"default": True}, COMPAT]))
         with caplog.at_level(logging.WARNING):
@@ -632,6 +918,7 @@ class TestPullRequestReviewRound:
             registry.build_embeddings("local:llama")
 
     def test_an_unavailable_default_provider_fails_startup(self, monkeypatch):
+        monkeypatch.delitem(_PROVIDER_TYPES, "openai_compatible")
         monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
         monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([{**COMPAT, "default": True}, REAL_BEDROCK]))
         with pytest.raises(ConfigurationError, match="default provider 'local' has type 'openai_compatible'"):

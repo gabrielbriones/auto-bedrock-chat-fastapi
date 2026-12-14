@@ -368,10 +368,16 @@ class ChatConfig(BaseSettings):
         ),
     )
 
-    # Populated at startup by AutoLangChatPlugin via set_invocable_model_ids()
-    # when model_discovery_enabled is on. ``None`` means "discovery didn't run
-    # or failed" and is deliberately distinct from an empty set.
-    _invocable_model_ids: Optional[set] = PrivateAttr(default=None)
+    # Populated at startup by AutoLangChatPlugin via set_invocable_model_ids(),
+    # per provider id, for each provider whose discovery ran. A provider without
+    # an entry was not discovered (disabled or failed), which is deliberately
+    # distinct from an empty set.
+    _invocable_by_provider: Dict[str, set] = PrivateAttr(default_factory=dict)
+
+    @property
+    def _invocable_model_ids(self) -> Optional[set]:
+        """Discovered ids of the default provider, ``None`` when its discovery didn't run or failed."""
+        return self._invocable_by_provider.get(get_catalog_registry(self).default_id)
 
     # System Configuration
     system_prompt: Optional[str] = Field(
@@ -1270,9 +1276,20 @@ class ChatConfig(BaseSettings):
         default=None,
         alias="AUTOCHAT_CONVERSATION_TITLE_MODEL_ID",
         description=(
-            "Bedrock model id used to auto-generate a short conversation title "
-            "from the first turn. When unset, falls back to the main chat "
-            "``model_id``."
+            "Model (bare id or ``provider_id:model_id``) used to auto-generate a short "
+            "conversation title from the first turn. When unset, the title is generated "
+            "by the model that answered that turn (so a session on another provider "
+            "titles with that provider)."
+        ),
+    )
+
+    conversation_title_enabled: bool = Field(
+        default=True,
+        alias="AUTOCHAT_CONVERSATION_TITLE_ENABLED",
+        description=(
+            "Generate conversation titles with an LLM. When false no model is called "
+            "for titles and every new conversation gets the first 50 characters of its "
+            "first message as its title."
         ),
     )
 
@@ -1951,15 +1968,19 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             "top_p": self.top_p,
         }
 
-    def set_invocable_model_ids(self, model_ids: Optional[set]) -> None:
-        """Record the set of model ids Bedrock reports as addressable here.
+    def set_invocable_model_ids(self, model_ids: Optional[set], provider_id: Optional[str] = None) -> None:
+        """Record the set of model ids a provider reports as addressable here.
 
-        Called once from ``AutoLangChatPlugin`` startup with the result of
-        :func:`~autolangchat.model_discovery.discover_invocable_model_ids`.
-        Passing ``None`` (discovery disabled or failed) restores the
-        unfiltered behaviour.
+        Called from ``AutoLangChatPlugin`` startup with the result of the provider's
+        ``discover_models()``, once per provider whose discovery ran; ``provider_id``
+        defaults to the default provider. Passing ``None`` (discovery disabled or
+        failed) restores the unfiltered behaviour for that provider.
         """
-        self._invocable_model_ids = model_ids
+        provider_id = provider_id or get_catalog_registry(self).default_id
+        if model_ids is None:
+            self._invocable_by_provider.pop(provider_id, None)
+        else:
+            self._invocable_by_provider[provider_id] = model_ids
 
     def embeddings_available(self) -> bool:
         """Whether the provider of ``kb_embedding_model`` can serve embeddings (the knowledge base needs them)."""
@@ -1977,11 +1998,12 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         resulting list is further filtered down to only models whose
         family (``get_model_family()``) is in that allowlist.
 
-        Finally, when startup model discovery ran successfully (see
-        ``model_discovery_enabled`` and ``set_invocable_model_ids()``), the
-        list is intersected with the ids Bedrock actually offers in this
-        account/region, so the dropdown can't advertise a model that fails
-        with "The provided model identifier is invalid". If that intersection
+        Finally, when startup model discovery ran successfully for a provider (see
+        ``model_discovery_enabled``, the entry's ``discovery`` flag and
+        ``set_invocable_model_ids()``), that provider's models are intersected
+        with the ids it actually offers (for Bedrock, in this account/region), so
+        the dropdown can't advertise a model that fails with "The provided
+        model identifier is invalid". If that intersection
         would be empty the filter is skipped -- an empty dropdown is worse
         than an optimistic one, and it almost certainly means discovery
         returned something unexpected rather than that no model works.
@@ -1992,19 +2014,21 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             registry = get_catalog_registry(self)
             models = [m for m in models if get_model_family(m, registry) in allowed_families]
 
-        if self._invocable_model_ids is not None:
-            # Discovery lists the default provider's ids only; models of other providers are never filtered.
+        if self._invocable_by_provider:
             registry = get_catalog_registry(self)
-            discoverable = [m for m in models if registry.resolve(m).provider_id == registry.default_id]
-            invocable = {m for m in discoverable if m in self._invocable_model_ids}
-            if invocable or not discoverable:
-                models = [m for m in models if m in invocable or m not in discoverable]
-            else:
-                logger.warning(
-                    "Bedrock model discovery matched none of the %d configured model(s); "
-                    "leaving the catalog unfiltered.",
-                    len(discoverable),
-                )
+            for provider_id, invocable_ids in self._invocable_by_provider.items():
+                # Discovery lists one provider's ids; models of other providers are not touched.
+                discoverable = [m for m in models if registry.resolve(m).provider_id == provider_id]
+                invocable = {m for m in discoverable if registry.resolve(m).model_id in invocable_ids}
+                if invocable or not discoverable:
+                    models = [m for m in models if m in invocable or m not in discoverable]
+                else:
+                    logger.warning(
+                        "Model discovery of provider '%s' matched none of the %d configured model(s); "
+                        "leaving its catalog unfiltered.",
+                        provider_id,
+                        len(discoverable),
+                    )
         return models
 
     def get_available_models_for_ui(self) -> List[Dict[str, Any]]:

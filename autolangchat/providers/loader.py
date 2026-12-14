@@ -22,13 +22,23 @@ import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StrictInt,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ..exceptions import ConfigurationError
-from .base import PROVIDER_ID_PATTERN, ModelRef, ProviderConfig
-from .credentials import resolve_credential
+from .base import PROVIDER_ID_PATTERN, AwsCredentials, ModelPricing, ModelProfile, ModelRef, ProviderConfig
+from .credentials import ENV_PREFIX, resolve_credential
 
 logger = logging.getLogger(__name__)
 
@@ -68,12 +78,61 @@ class _Entry(BaseModel):
         return value
 
 
+class _PricingEntry(BaseModel):
+    """Price of one declared model, per million tokens."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    input_per_million: float = Field(ge=0)
+    output_per_million: float = Field(ge=0)
+    cache_read_per_million: float | None = Field(default=None, ge=0)
+    cache_write_per_million: float | None = Field(default=None, ge=0)
+    currency: str = Field(default="USD", min_length=1)
+
+
+class _ModelEntry(BaseModel):
+    """One model of an inline ``models:`` catalog: the :class:`~autolangchat.providers.base.ModelProfile` fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str = ""
+    family: str = ""
+    max_input_tokens: StrictInt | None = Field(default=None, gt=0)
+    max_output_tokens: StrictInt | None = Field(default=None, gt=0)
+    supports_temperature: bool = True
+    supports_top_p: bool = True
+    tool_calling: bool = True
+    reasoning: bool = False
+    prompt_caching: bool = False
+    chars_per_token: float | None = Field(default=None, gt=0)
+    pricing: _PricingEntry | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _stripped_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+    @field_validator("prompt_caching")
+    @classmethod
+    def _no_prompt_caching(cls, value: bool) -> bool:
+        if value:
+            raise ValueError("must be false: cachePoint prompt caching is only supported for Bedrock models")
+        return value
+
+
 class _HttpEntry(_Entry):
     """Fields shared by the OpenAI-style types."""
 
     base_url: str | None = None
     timeout: float | None = Field(default=None, gt=0)
     max_retries: int | None = Field(default=None, ge=0)
+    proxy: str | None = None
+    discovery: bool = False
+    models: list[_ModelEntry] = Field(default_factory=list)
 
     @field_validator("base_url")
     @classmethod
@@ -82,12 +141,51 @@ class _HttpEntry(_Entry):
             raise ValueError("must be an http(s) URL")
         return value
 
+    @field_validator("proxy")
+    @classmethod
+    def _proxy_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return value
+        if not re.match(r"https?://\S+$", value):
+            raise ValueError("must be an http(s) URL")
+        parts = urlsplit(value)
+        if parts.username is not None or parts.password is not None:
+            raise ValueError("must not contain credentials")
+        return value
+
+    @field_validator("models")
+    @classmethod
+    def _unique_models(cls, value: list[_ModelEntry]) -> list[_ModelEntry]:
+        ids = [model.id for model in value]
+        if len(set(ids)) != len(ids):
+            raise ValueError("model ids must be unique")
+        return value
+
 
 class _BedrockEntry(_Entry):
     type: Literal["bedrock"]
     region: str = Field(min_length=1)
     default_region: str | None = None
     discovery: bool = True
+    # ``env:<VAR>`` references to the keys, for a deployment whose variables are not named AWS_*.
+    aws_access_key_id: str | None = None
+    aws_secret_access_key: str | None = None
+    aws_session_token: str | None = None
+
+    @field_validator("aws_access_key_id", "aws_secret_access_key", "aws_session_token")
+    @classmethod
+    def _env_reference(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip().startswith(ENV_PREFIX):
+            raise ValueError("must be an env:<VAR> reference; secrets are never written in the provider list")
+        return value
+
+    @model_validator(mode="after")
+    def _key_pair(self) -> "_BedrockEntry":
+        if bool(self.aws_access_key_id) != bool(self.aws_secret_access_key):
+            raise ValueError("aws_access_key_id and aws_secret_access_key must be set together")
+        if self.aws_session_token and not self.aws_access_key_id:
+            raise ValueError("aws_session_token needs aws_access_key_id and aws_secret_access_key")
+        return self
 
     @field_validator("default_region")
     @classmethod
@@ -111,7 +209,6 @@ class _OpenAICompatibleEntry(_HttpEntry):
     type: Literal["openai_compatible"]
     base_url: str
     headers: dict[str, str] = Field(default_factory=dict)
-    ca_bundle: str | None = None
     verify_ssl: bool = True
 
 
@@ -153,11 +250,100 @@ def _parse_entry(raw: Any, position: int) -> ProviderConfig:
     except ConfigurationError as exc:
         raise ConfigurationError(f"LLM provider {entry.id!r}: {exc}") from None
 
-    values = entry.model_dump(exclude={"available_models"})
+    values = entry.model_dump(
+        exclude={
+            "available_models",
+            "models",
+            "headers",
+            "aws_access_key_id",
+            "aws_secret_access_key",
+            "aws_session_token",
+        }
+    )
+    headers, secret_headers = _split_headers(entry.id, getattr(entry, "headers", {}))
+    models = tuple(_model_profile(entry.id, model) for model in getattr(entry, "models", []))
+    # A declared catalog is the provider's catalog, so it is what is offered unless narrowed.
+    available_models = tuple(entry.available_models) or tuple(model.ref.model_id for model in models)
     return ProviderConfig(
         **values,
-        available_models=tuple(entry.available_models),
+        available_models=available_models,
+        models=models,
+        headers=headers,
+        secret_headers=secret_headers,
+        aws_credentials=_aws_credentials(entry) if isinstance(entry, _BedrockEntry) else None,
         credential=credential,
+    )
+
+
+def _aws_credentials(entry: "_BedrockEntry") -> AwsCredentials | None:
+    """Static keys for a Bedrock entry, or ``None`` when the AWS credential chain should find them.
+
+    The entry's ``aws_*`` references win. Without them, ``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` /
+    ``AWS_SESSION_TOKEN`` in the ``.env`` file are used, unless the process environment has its own (boto3 reads
+    those itself and they win, as for every other AWS tool) or names an ``AWS_PROFILE``, which is an explicit choice
+    of credentials that ``.env`` keys must not override.
+    """
+    if entry.aws_access_key_id:
+        resolved: dict[str, SecretStr | None] = {}
+        for field_name in ("aws_access_key_id", "aws_secret_access_key", "aws_session_token"):
+            reference = getattr(entry, field_name)
+            try:
+                resolved[field_name] = resolve_credential(reference) if reference else None
+            except ConfigurationError as exc:
+                raise ConfigurationError(f"LLM provider {entry.id!r}: {field_name}: {exc}") from None
+        access, secret = resolved["aws_access_key_id"], resolved["aws_secret_access_key"]
+        assert access is not None and secret is not None
+        return AwsCredentials(access, secret, resolved["aws_session_token"])
+
+    if os.environ.get("AWS_ACCESS_KEY_ID") or os.environ.get("AWS_PROFILE"):
+        return None
+    from dotenv import dotenv_values
+
+    from ..config import _get_env_file  # deferred: config imports this package
+
+    values = dotenv_values(_get_env_file())
+    access, secret, token = (
+        values.get(name) for name in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN")
+    )
+    if not (access and secret):
+        return None
+    return AwsCredentials(SecretStr(access), SecretStr(secret), SecretStr(token) if token else None)
+
+
+def _split_headers(provider_id: str, raw: Mapping[str, str]) -> tuple[dict[str, str], dict[str, SecretStr]]:
+    """Plain headers, and the headers whose value is an ``env:<VAR>`` reference, resolved like ``credential_ref``.
+
+    Gateways often want the key in their own header (``api-key``) instead of, or next to, the bearer token.
+    """
+    plain: dict[str, str] = {}
+    secret: dict[str, SecretStr] = {}
+    for name, value in raw.items():
+        if value.strip().startswith(ENV_PREFIX):
+            try:
+                resolved = resolve_credential(value)
+            except ConfigurationError as exc:
+                raise ConfigurationError(f"LLM provider {provider_id!r}: header {name!r}: {exc}") from None
+            assert resolved is not None
+            secret[name] = resolved
+        else:
+            plain[name] = value
+    return plain, secret
+
+
+def _model_profile(provider_id: str, model: _ModelEntry) -> ModelProfile:
+    pricing = model.pricing
+    return ModelProfile(
+        ref=ModelRef(provider_id, model.id),
+        name=model.name,
+        family=model.family,
+        max_input_tokens=model.max_input_tokens,
+        max_output_tokens=model.max_output_tokens,
+        supports_temperature=model.supports_temperature,
+        supports_top_p=model.supports_top_p,
+        tool_calling=model.tool_calling,
+        reasoning=model.reasoning,
+        chars_per_token=model.chars_per_token,
+        pricing=ModelPricing(**pricing.model_dump()) if pricing else None,
     )
 
 
@@ -204,10 +390,12 @@ def _validate_model_catalogs(configs: list[ProviderConfig]) -> None:
     A model may be written ``provider_id:model_id``; it is checked against the
     catalog of the provider it names. A ``fallback_model`` must belong to the
     entry's own provider. Models of a provider type with no adapter yet are
-    accepted (that provider fails clearly when it is used).
+    accepted (that provider fails clearly when it is used), unless the entry
+    declares a ``models`` list, which they must belong to.
     """
     adapters = _catalog_adapters(configs)
     ids = {config.id for config in configs}
+    declared = {config.id: {model.ref.model_id for model in config.models} for config in configs}
 
     def problem(config: ProviderConfig, value: str) -> str | None:
         try:
@@ -215,9 +403,12 @@ def _validate_model_catalogs(configs: list[ProviderConfig]) -> None:
         except ValueError:
             return "is not a valid model reference"
         adapter = adapters.get(ref.provider_id)
-        if adapter is None or adapter.accepts_model(ref):
-            return None
-        return f"is not a recognized {adapter.catalog_label}"
+        if adapter is not None:
+            return None if adapter.accepts_model(ref) else f"is not a recognized {adapter.catalog_label}"
+        # No adapter for the type yet: a declared catalog still has to be honored.
+        if declared[ref.provider_id] and ref.model_id not in declared[ref.provider_id]:
+            return "is not declared in the models list of its provider"
+        return None
 
     for config in configs:
         for field_name, value in (("default_model", config.default_model), ("fallback_model", config.fallback_model)):
@@ -375,7 +566,10 @@ def validate_provider_credentials(configs: list[ProviderConfig]) -> None:
     Full per-type validation belongs to the adapters. Static ``env:`` secrets are
     already resolved (and checked) when the list is loaded.
     """
-    if not any(config.type == "bedrock" and config.credential_ref.strip() == "ambient" for config in configs):
+    if not any(
+        config.type == "bedrock" and config.credential_ref.strip() == "ambient" and config.aws_credentials is None
+        for config in configs
+    ):
         return
     import boto3
 
@@ -386,5 +580,6 @@ def validate_provider_credentials(configs: list[ProviderConfig]) -> None:
     if not credentials:
         raise ConfigurationError(
             "AWS credentials not found for a Bedrock provider with credential_ref 'ambient'. Configure the AWS CLI, "
-            "set the AWS_* environment variables, or use an IAM role."
+            "set the AWS_* environment variables (or put them in the .env file), reference them with the entry's "
+            "aws_access_key_id / aws_secret_access_key, or use an IAM role."
         )

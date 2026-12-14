@@ -450,6 +450,11 @@ user's connections made the delete; the reply to this connection's own
 { "type": "typing", "message": "Calling get_jobs... (1/1)", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
 
+While the model streams its answer, `typing` frames carry the **whole text so far** (each replaces the previous one),
+not just the new words. A client that wants a streaming effect prints the part after what it already showed (the
+[example client](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/blob/main/examples/websockets/interactive.py)
+does); the final `ai_response` repeats the complete message.
+
 **Tool call progress:** sent alongside the `typing` notices above, one frame as each
 tool call starts and one as it finishes (calls in a round run concurrently, so ends
 can arrive in any order). Lets a client list each call live with its status.

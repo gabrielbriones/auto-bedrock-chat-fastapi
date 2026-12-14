@@ -212,3 +212,50 @@ def test_empty_model_id_counts_as_a_bare_id_on_the_default_provider():
     event = ledger.record(purpose="summarization", model_family="x", model_id="", input_tokens=1)
 
     assert event.provider_id == "bedrock"
+
+
+def _record(ledger, usage_metadata, normalized=None):
+    return ledger.record_usage_metadata(
+        purpose="chat", model_id="model-a", usage_metadata=usage_metadata, normalized_usage=normalized
+    )
+
+
+def test_a_call_without_usage_makes_the_ledger_incomplete_and_the_cost_unknown():
+    from autolangchat.usage.pricing import summarize_usage
+
+    ledger = UsageLedger("turn-1")
+    assert _record(ledger, {"input_tokens": 1_000_000, "output_tokens": 0}) is not None
+    assert ledger.incomplete is False
+
+    assert _record(ledger, None) is None
+    assert ledger.incomplete is True
+    _, estimate = summarize_usage(
+        ledger,
+        final=True,
+        pricing_table={
+            "models": {
+                "anthropic:model-a": {
+                    "input_per_million": 1,
+                    "output_per_million": 1,
+                    "cache_read_per_million": 0,
+                    "cache_write_per_million": 0,
+                }
+            }
+        },
+    )
+    assert estimate is None
+
+
+def test_partial_usage_keeps_the_known_counts_but_makes_the_ledger_incomplete():
+    ledger = UsageLedger("turn-1")
+
+    event = _record(ledger, {"input_tokens": 7, "output_tokens": None})
+
+    assert (event.input_tokens, event.output_tokens) == (7, 0)
+    assert ledger.incomplete is True
+
+
+def test_usage_from_the_normalized_counts_alone_is_complete():
+    ledger = UsageLedger("turn-1")
+    assert _record(ledger, None, {"input_tokens": 3, "output_tokens": 4}) is not None
+    assert ledger.incomplete is False

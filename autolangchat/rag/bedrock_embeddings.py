@@ -37,12 +37,14 @@ class BedrockEmbeddingClient:
 
     Args:
         config: ``ChatConfig`` instance used for timeout and rate-limit settings.
-        region: AWS region (the Bedrock provider entry's ``region``). Credentials
-            come from boto3's default chain.
+        region: AWS region (the Bedrock provider entry's ``region``).
+        credentials: The provider's static keys (``AwsCredentials``); without
+            them credentials come from boto3's default chain.
     """
 
-    def __init__(self, config: Any, region: str | None = None):
+    def __init__(self, config: Any, region: str | None = None, credentials: Any = None):
         self.config = config
+        self._credentials = credentials
         self.region = region or DEFAULT_AWS_REGION
         self._client = None
         self._last_request_time: float = 0
@@ -54,7 +56,7 @@ class BedrockEmbeddingClient:
         try:
             from botocore.config import Config
 
-            session = boto3.Session()
+            session = boto3.Session(**self._credentials.boto3_kwargs()) if self._credentials else boto3.Session()
             client_config = Config(
                 read_timeout=max(120, self.config.timeout),
                 connect_timeout=30,

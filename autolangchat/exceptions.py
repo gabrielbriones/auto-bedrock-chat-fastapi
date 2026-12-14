@@ -30,6 +30,19 @@ class LLMClientError(AutoLangChatError):
     pass
 
 
+class ProviderCallError(LLMClientError):
+    """A failed backend call, with credentials removed and no exception chain.
+
+    Raised by adapters whose backend errors may echo secrets. ``code`` and ``status_code`` keep what the graph
+    keys on (for example ``context_length_exceeded``) without the raw exception.
+    """
+
+    def __init__(self, message: str, *, code: "str | None" = None, status_code: "int | None" = None):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
 class BedrockClientError(LLMClientError):
     """Raised when there's an issue with Bedrock API calls.
 

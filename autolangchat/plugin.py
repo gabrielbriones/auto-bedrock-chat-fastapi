@@ -24,7 +24,7 @@ from .graph.tools.generator import ToolsGenerator
 from .graph.tools.manager import ToolManager
 from .graph.tools.skill_tools import build_skill_tools
 from .model_capabilities import DEFAULT_AWS_REGION
-from .providers import default_provider_config, get_provider_registry
+from .providers import active_provider_configs, default_provider_config, get_provider_registry
 from .session_manager import ChatSessionManager
 from .skills.service import SkillService
 from .spa import dashboard_path, mount_spa
@@ -749,7 +749,7 @@ class AutoLangChatPlugin:
             except Exception as _hc_err:
                 llm_status = {
                     "status": "unhealthy",
-                    "error": str(_hc_err),
+                    "error": get_provider_registry(self.config).redact_error(self.config.model_id, _hc_err),
                     "model": self.config.model_id,
                     "region": region,
                 }
@@ -2393,47 +2393,81 @@ class AutoLangChatPlugin:
             logger.info("MCP session manager started")
 
     async def _startup_discover_models(self) -> None:
-        """Filter the sidebar model catalog down to what this account can invoke.
+        """Filter the sidebar model catalog down to what each provider can actually invoke.
 
-        The default provider's catalog (for Bedrock, langchain-aws's static profile
-        table, which lists models that may not exist in this account/region --
-        selecting one fails with "The provided model identifier is invalid"
-        (XMGPLAT-11193). Ask the Bedrock control plane once and intersect.
+        A provider's catalog may list models that don't exist for this account or backend: for Bedrock,
+        langchain-aws's static profile table, where selecting one fails with "The provided model identifier is
+        invalid" (XMGPLAT-11193); for OpenAI-style providers, the declared ``models``. Each provider whose entry
+        has ``discovery`` on (Bedrock: also ``AUTOCHAT_MODEL_DISCOVERY_ENABLED``) is asked once for the ids it
+        serves, and its models are intersected with them.
 
-        Never raises: the provider's ``discover_models()`` returns ``None`` on
-        any failure, which leaves the catalog unfiltered exactly as it behaved
-        before discovery existed.
+        Never raises: a provider's ``discover_models()`` returns ``None`` on any failure, which leaves its
+        catalog unfiltered exactly as it behaved before discovery existed.
         """
-        if not getattr(self.config, "model_discovery_enabled", False):
-            logger.debug("Bedrock model discovery disabled; using the static model catalog.")
+        registry = get_provider_registry(self.config)
+        configs = {config.id: config for config in active_provider_configs()}
+        targets = []
+        for provider_id in registry.ids:
+            config = configs.get(provider_id)
+            if config is None or not config.discovery:
+                continue
+            if config.type == "bedrock" and not getattr(self.config, "model_discovery_enabled", False):
+                logger.debug("Bedrock model discovery disabled; using the static model catalog.")
+                continue
+            targets.append(config)
+        if not targets:
+            return
+        # Only a provider with models in the offered list has anything to filter.
+        contributing = {registry.resolve(model).provider_id for model in self.config.get_available_models()}
+        targets = [config for config in targets if config.id in contributing]
+        if not targets:
             return
 
-        before = len(self.config.get_available_models())
-        invocable = await get_provider_registry(self.config).default.discover_models()
-        if invocable is None:
-            return
-
-        self.config.set_invocable_model_ids(invocable)
-        after = len(self.config.get_available_models())
-        region = _default_provider_region()
-        logger.info(
-            "Bedrock model discovery: %d of %d catalog model(s) invocable in %s",
-            after,
-            before,
-            region,
+        results = await asyncio.gather(
+            *(registry.get(config.id).discover_models() for config in targets), return_exceptions=True
         )
-        if before > after:
-            logger.debug(
-                "Model discovery dropped %d model(s) not offered in this account/region.",
-                before - after,
+
+        def own_models(provider_id: str) -> int:
+            return sum(
+                1 for model in self.config.get_available_models() if registry.resolve(model).provider_id == provider_id
             )
-        if self.config.model_id not in invocable:
-            logger.warning(
-                "Configured model '%s' is not listed as invocable in %s; it remains "
-                "selected and may fail at call time.",
-                self.config.model_id,
-                region,
+
+        for config, invocable in zip(targets, results):
+            if isinstance(invocable, BaseException):
+                logger.warning(
+                    "Model discovery failed for provider '%s' (%s); its catalog stays unfiltered.",
+                    config.id,
+                    type(invocable).__name__,
+                )
+                continue
+            if invocable is None:
+                continue
+            before = own_models(config.id)
+            self.config.set_invocable_model_ids(invocable, config.id)
+            after = own_models(config.id)
+            where = f" in {config.region}" if config.region else ""
+            logger.info(
+                "Model discovery for provider '%s': %d of %d offered model(s) invocable%s",
+                config.id,
+                after,
+                before,
+                where,
             )
+            if before > after:
+                logger.debug("Model discovery dropped %d model(s) the provider does not offer.", before - after)
+            default_model = (
+                self.config.model_id
+                if config.id == registry.default_id
+                else registry.resolve(config.default_model).model_id
+            )
+            if default_model not in invocable:
+                logger.warning(
+                    "Configured model '%s' of provider '%s' is not listed as invocable%s; it remains "
+                    "selected and may fail at call time.",
+                    default_model,
+                    config.id,
+                    where,
+                )
 
     async def _startup_open_feedback_store(self) -> None:
         """Open the FeedbackStore pool; on failure, close the partial pool and disable the feature.

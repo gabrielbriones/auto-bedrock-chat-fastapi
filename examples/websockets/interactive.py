@@ -135,17 +135,43 @@ class WebSocketChatClient:
         self.redraw_prompt = redraw_prompt
         self.ws: Optional[ClientConnection] = None
         self._receive_task: Optional[asyncio.Task] = None
+        # Text of the ``typing`` frame being streamed to the terminal; "" when no line is open.
+        self._streamed = ""
 
-    @staticmethod
-    def _default_on_message(message: Dict[str, Any]) -> None:
+    def _print_typing(self, text: str) -> None:
+        """Show a ``typing`` frame.
+
+        While a reply streams, each frame carries the whole text so far, so only the new part is printed and the
+        reply grows in place. Any other text (a status such as "AI is thinking..." or a tool call notice) starts a
+        new line.
+        """
+        if self._streamed and text.startswith(self._streamed):
+            print(text[len(self._streamed) :], end="", flush=True)
+        else:
+            self._end_stream()
+            print(f"✍️  {text}", end="", flush=True)
+        self._streamed = text
+
+    def _end_stream(self) -> None:
+        """Finish the line a streamed reply is on."""
+        if self._streamed:
+            print(flush=True)
+            self._streamed = ""
+
+    def _default_on_message(self, message: Dict[str, Any]) -> None:
         """Default message handler"""
         msg_type = message.get("type", "unknown")
+        if msg_type == "typing":
+            self._print_typing(message.get("message", ""))
+            return
+        # The final answer repeats what was streamed, so it is only printed in full when it differs.
+        streamed = self._streamed
+        self._end_stream()
         if msg_type == "ai_response":
-            print(f"\n🤖 Assistant: {message.get('message', '')}")
+            if streamed.strip() != (message.get("message") or "").strip():
+                print(f"\n🤖 Assistant: {message.get('message', '')}")
             if message.get("tool_calls"):
                 print(f"   Tool calls: {len(message['tool_calls'])}")
-        elif msg_type == "typing":
-            print(f"✍️  {message.get('message', '')}", flush=True)
         elif msg_type == "connection_established":
             print(f"✅ {message.get('message', '')}")
         elif msg_type == "config_updated":

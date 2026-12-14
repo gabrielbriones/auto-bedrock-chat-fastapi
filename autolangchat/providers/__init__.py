@@ -13,6 +13,7 @@ from .base import (
     ModelProvider,
     ModelRef,
     ProviderConfig,
+    ResponseInfo,
 )
 from .credentials import resolve_credential
 from .loader import (
@@ -49,6 +50,7 @@ __all__ = [
     "ModelRef",
     "ProviderConfig",
     "ProviderRegistry",
+    "ResponseInfo",
     "active_provider_configs",
     "capabilities_for",
     "clear_provider_config_cache",

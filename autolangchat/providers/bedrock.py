@@ -172,6 +172,7 @@ class BedrockProvider(BaseModelProvider):
         if resolve_credential(config.credential_ref) is not None:
             raise ConfigurationError(f"Bedrock provider '{config.id}' supports only credential_ref 'ambient'")
         self._settings = settings
+        self._aws = config.aws_credentials
         self._region = config.region
         self._default_region = config.default_region or DEFAULT_MODEL_REGION
 
@@ -201,6 +202,8 @@ class BedrockProvider(BaseModelProvider):
         # the default provider's ids, so a model on another entry (e.g. a title model) is resolved here.
         ref = ModelRef(ref.provider_id, resolve_model_region(ref.model_id, self._default_region))
         kwargs = self.chat_model_kwargs(ref, params)
+        if self._aws is not None:
+            kwargs.update(self._aws.langchain_kwargs())
         # Never log the full kwargs: explicit AWS credentials may be present here.
         logger.debug(
             "Building ChatBedrockConverse: model=%s region=%s max_tokens=%s",
@@ -214,7 +217,8 @@ class BedrockProvider(BaseModelProvider):
     def build_embeddings(self, ref: ModelRef) -> Any:
         from ..rag.bedrock_embeddings import BedrockEmbeddingClient
 
-        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings, self._region), ref)
+        extra = (self._aws,) if self._aws is not None else ()
+        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings, self._region, *extra), ref)
 
     def list_models(self) -> list[ModelProfile]:
         return [self._profile(ModelRef(self.id, model_id)) for model_id in sorted(model_capabilities._PROFILES)]
@@ -256,7 +260,9 @@ class BedrockProvider(BaseModelProvider):
     async def discover_models(self) -> set[str] | None:
         from ..model_capabilities import discover_invocable_model_ids
 
-        return await discover_invocable_model_ids(self._region)
+        if self._aws is None:
+            return await discover_invocable_model_ids(self._region)
+        return await discover_invocable_model_ids(self._region, credentials=self._aws)
 
     def capabilities(self, ref: ModelRef) -> ModelCapabilities:
         model_id = ref.model_id
