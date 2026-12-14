@@ -216,6 +216,56 @@ running turn (`turn_started` and its frames so far) so the client can follow it.
 
 `skill_catalog` asks for the enabled skills; the reply is a [`skill_catalog`](#skill_catalog) frame.
 
+**Dynamic overrides and provider selection** (when `AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES` is on):
+
+```json
+{ "type": "chat", "message": "Hi", "config_overrides": { "provider": "local" }, "override_mode": "session" }
+{ "type": "config_update", "config_overrides": { "provider": "local", "model_id": "qwen3-coder" } }
+{ "type": "config_reset" }
+```
+
+`override_mode` is `message` (this turn only, the default on `chat`) or `session` (kept for the next turns, the
+default on `config_update`). Both answer with the applied overrides; reasons for anything not applied arrive in
+`rejected_overrides` (`ai_response` metadata, or the `config_updated` frame).
+
+A model is the pair (provider, model id). `provider` is the `id` of a configured
+[LLM provider](configuration.md#llm-providers) and shares the `model_id` entry of `AUTOCHAT_ALLOWED_DYNAMIC_OVERRIDES`:
+
+- **No `provider` or `model_id` override:** the turn runs on the default provider and its default model.
+- **Only `provider`:** the turn runs on that provider's default model. Re-selecting the provider of the current
+  model keeps the current model.
+- **Only `model_id`:** a bare id is a model of the current provider (that of the session's model, else the
+  default provider); `provider_id:model_id` names another provider explicitly.
+- **Both:** a bare `model_id` is a model of `provider`.
+- **Rejected:** a provider that is not configured, or whose type has no adapter (unavailable), and a model that
+  belongs to another provider or is not in the provider's catalog. Both keys are then dropped with one reason, and
+  the turn keeps its current model (the default one unless the session selected another).
+- **Stale selection:** when a session's provider or model is no longer available (e.g. removed from the provider
+  list), the turn runs on the default provider and model, the selection is dropped from the session, and
+  `rejected_overrides` says so. Persisted settings are reconciled the same way on connect.
+
+Session overrides store `model_id` as a canonical key (bare on the default provider, `provider_id:model_id`
+otherwise) and keep `provider` only when the client sent it.
+
+Switching providers mid-conversation keeps the history. When a turn runs on a provider other than the one that
+wrote an earlier answer, the request is built from a sanitized copy: content is reduced to plain text
+(provider-specific blocks such as Bedrock `cachePoint` or reasoning content are dropped), tool calls keep only
+`name`/`args`/`id`, tool results only their id, name and output, and tool-call ids another provider would reject
+(longer than 40 characters, or with other characters than letters, digits, `_` and `-`) are renamed consistently.
+The stored conversation is not changed.
+
+The secondary models of a turn follow its provider: the **fallback model** (context-window overflow) is the
+fallback of the turn's provider entry and never a model of another provider; the **summarizer**
+(`AUTOCHAT_SUMMARIZATION_MODEL_ID`) is used when it is a model of the turn's provider, else the turn's own model is
+used. The **conversation titler** uses `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID` whatever the turn's provider (so a
+cheap model can title every conversation), else the turn's own model.
+Admin feedback synthesis keeps using the default provider.
+
+The chat UI's bootstrap (`GET {chat}/config`) lists what can be selected: `providers` (`[{id, label}]`, in
+configuration order, available providers only), `defaultProvider` (id) and `providerModels`
+(`{provider id: [{id, name, model_family, supports_temperature, max_output_tokens}]}`, model ids as accepted by
+`model_id`). No other provider detail (type, URL, region, headers, credentials) is ever sent.
+
 **Conversation management** (only when [conversation persistence](conversation-persistence) is enabled and the session is authenticated — see that page for the full protocol, auth model, and REST equivalent):
 
 ```json
@@ -253,6 +303,7 @@ running turn (`turn_started` and its frames so far) so the client can follow it.
   "metadata": {
     "message_id": "f1c2…",
     "model_id": "us.anthropic.claude-sonnet-5",
+    "provider_id": "bedrock",
     "usage": {
       "input_tokens": 1320,
       "output_tokens": 280,
@@ -295,6 +346,7 @@ final LLM message (`message_id`, `usage`, `timestamp`) and the WebSocket handler
 | ----------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `message_id`            | `string` (UUID)          | Stable per-turn ID, also present at the top level of the `ai_response` payload.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `model_id`              | `string`                 | Active model ID. Written directly from server config and overwrites any value returned by the LLM.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `provider_id`           | `string`                 | Id of the provider of `model_id` (see [provider selection](#messages-you-send)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `usage`                 | `object`                 | Usage of **every** AI call caused by this turn (chat rounds, retries, summarization chunks): `input_tokens`, `output_tokens`, `cache_read`, `cache_write` (subsets of `input_tokens`), `by_purpose` (`{purpose: {input_tokens, output_tokens}}` for each purpose that made a call: `chat`, `summarization`, `retry`, `title`, `embedding`), `context` (`{used_tokens, max_tokens}`: the latest chat call's prompt plus answer against the model's input window; absent when the window is unknown), `estimated_cost` (`float\|null` — `null` when any model used is unpriced), `currency` (`string\|null`) and `final`. `final: false` means a later call (conversation title) will still be added; the updated totals then arrive in a [`usage_updated`](#usage_updated) frame. Absent when no call reported usage. See [Token Usage Tracking](token-usage-tracking.md#per-turn-usage-and-cost). |
 | `timestamp`             | `string` (ISO 8601)      | Timestamp of the final LLM call.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `tool_call_rounds`      | `int` (default `0`)      | Number of tool-call loop iterations for this turn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |

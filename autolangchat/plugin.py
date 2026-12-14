@@ -225,6 +225,10 @@ def _build_bootstrap_payload(context: Dict[str, Any]) -> Dict[str, Any]:
         "allowedDynamicOverrides": context["allowed_dynamic_overrides"],
         "availableModels": context["available_models"],
         "availableModelGroups": context["available_model_groups"] or [],
+        # Providers are exposed as id and label only; see ChatConfig.get_provider_catalog_for_ui().
+        "providers": context["provider_catalog"]["providers"],
+        "defaultProvider": context["provider_catalog"]["default_provider"],
+        "providerModels": context["provider_catalog"]["provider_models"],
         "overrideDefaults": context["override_defaults"],
         "uiTitle": context["ui_title"],
         "appTitle": context["app_title"],
@@ -703,6 +707,7 @@ class AutoLangChatPlugin:
             # per-model capability lookups by id.
             "available_models": self.config.get_available_models_for_ui(),
             "available_model_groups": self.config.get_available_models_grouped_for_ui(),
+            "provider_catalog": self.config.get_provider_catalog_for_ui(),
             # Current global values for every overridable parameter, so the
             # sidebar's controls start at the actual effective defaults rather
             # than an arbitrary client-side fallback.

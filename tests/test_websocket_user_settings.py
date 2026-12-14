@@ -403,8 +403,7 @@ def test_stale_provider_falls_back_to_the_defaults_and_the_user_is_told():
     assert session.metadata["config_overrides"] == {"temperature": 0.3}
     assert row["settings"] == {"temperature": 0.3}
     reasons = _sent(websocket, "config_updated")[0]["rejected_overrides"]
-    assert any("retired" in reason and "default provider" in reason for reason in reasons)
-    assert any("default model" in reason for reason in reasons)
+    assert any("retired" in reason and "selection was not applied" in reason for reason in reasons)
 
 
 def test_provider_override_is_accepted_for_a_configured_provider():

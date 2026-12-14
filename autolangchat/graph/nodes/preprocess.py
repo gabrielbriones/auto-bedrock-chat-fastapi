@@ -17,6 +17,7 @@ from ...artifacts import ArtifactError, ArtifactScope, ArtifactStore
 from ...context_budget import ContextBudget, TextEstimate, estimate_message_parts
 from ...defaults import DEFAULT_CONTEXT_BUDGET_SAFETY_FRACTION, DEFAULT_SUMMARIZATION_TEMPERATURE
 from ...message_preprocessor import MessagePreprocessor, has_artifact_markers
+from ...providers.selection import scoped_model
 from ..state import ChatState
 from ..tools.spill import replace_oversized_message
 
@@ -239,7 +240,7 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
 
         summarizer_config = chat_config.model_copy(
             update={
-                "model_id": chat_config.summarization_model_id or chat_config.model_id,
+                "model_id": scoped_model(chat_config.summarization_model_id, chat_config.model_id),
                 "max_tokens": chat_config.summarization_max_tokens or chat_config.max_tokens,
                 "temperature": resolved_temperature,
                 "top_p": resolved_top_p,

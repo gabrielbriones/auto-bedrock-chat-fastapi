@@ -193,6 +193,35 @@ describe('ServerFrameSchema', () => {
     expect(subscriber).toHaveBeenCalledExactlyOnceWith({ ...frame, metadata })
   })
 
+  // XMGPLAT-12425: the backend sends the reasons as a list (e.g. a rejected provider override).
+  it('delivers an ai response carrying rejected overrides and the provider that served it', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+    const frame = {
+      type: 'ai_response',
+      message_id: 'message-1',
+      message: 'answer',
+      tool_calls: [],
+      tool_results: [],
+      timestamp: '2026-12-11T10:00:00.000000',
+      metadata: {
+        model_id: 'us.anthropic.claude-sonnet-5',
+        model_name: 'Claude Sonnet 5 (US)',
+        tool_call_rounds: 0,
+        total_tool_calls: 0,
+        preprocessing_applied: false,
+        rejected_overrides: ["provider 'nope' is not a configured provider; the provider and model selection was not applied"],
+      },
+      conversation_id: 'conversation-1',
+    }
+
+    bus.receive(JSON.stringify({ ...frame, metadata: { ...frame.metadata, provider_id: 'bedrock' } }))
+
+    expect(bus.invalidFrameCount('ai_response')).toBe(0)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
   it('delivers an ai response whose usage carries prompt-cache counts instead of dropping it', () => {
     const bus = new MessageBus(logger())
     const subscriber = jest.fn()
