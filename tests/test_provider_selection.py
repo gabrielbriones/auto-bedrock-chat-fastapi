@@ -47,6 +47,25 @@ class TestProviderOf:
     def test_provider_of(self, model_id, provider):
         assert provider_of(model_id) == provider
 
+    def test_a_cataloged_bare_id_with_a_colon_belongs_to_the_default_provider(self, monkeypatch):
+        gateway = {
+            **LOCAL,
+            "id": "gateway",
+            "default": True,
+            "default_model": "qwen3:8b",
+            "fallback_model": None,
+            "available_models": [],
+            "models": [{"id": "qwen3:8b", "name": "Qwen3 8B", "family": "qwen"}],
+        }
+        gen = install_providers(monkeypatch, gateway)
+        next(gen)
+        try:
+            assert provider_of("qwen3:8b") == "gateway"
+            assert resolve_selection({"model_id": "qwen3:8b"}, "qwen3:8b") == ({"model_id": "qwen3:8b"}, [])
+            assert provider_of("retired:old-model") == "retired"
+        finally:
+            next(gen, None)
+
 
 class TestAvailability:
     def test_configured_providers_with_an_adapter_are_available(self):
@@ -105,6 +124,15 @@ class TestResolveSelection:
             {"provider": "bedrock", "model_id": HAIKU},
             [],
         )
+
+    @pytest.mark.parametrize("model_id", ["openai:gpt-5", "retired:old-model"])
+    def test_a_model_of_an_unavailable_provider_is_rejected_on_its_own(self, model_id):
+        overrides, reasons = resolve_selection({"model_id": model_id, "top_p": 0.5}, SONNET)
+        assert overrides == {"top_p": 0.5}
+        assert len(reasons) == 1 and "model selection was not applied" in reasons[0]
+
+        valid, reasons = _config().validate_overrides({"model_id": model_id}, current_model_id=SONNET)
+        assert valid == {} and len(reasons) == 1
 
     @pytest.mark.parametrize("model_id", ["", "local:", None])
     def test_malformed_model_in_a_pair_rejects_the_pair(self, model_id):
@@ -256,6 +284,28 @@ class TestProviderCatalogForUI:
             assert [model["id"] for model in models] == [f"local:{QWEN}", f"local:{QWEN_SMALL}"]
         finally:
             next(gen, None)
+
+    def test_declared_models_without_available_models_still_skip_non_tool_calling_ones(self, monkeypatch):
+        local = {key: value for key, value in LOCAL.items() if key != "available_models"}
+        gen = install_providers(monkeypatch, BEDROCK, local)
+        next(gen)
+        try:
+            models = _config().get_provider_catalog_for_ui()["provider_models"]["local"]
+            assert [model["id"] for model in models] == [f"local:{QWEN}", f"local:{QWEN_SMALL}"]
+        finally:
+            next(gen, None)
+
+    def test_other_providers_models_follow_their_discovery(self):
+        config = _config()
+        config.set_invocable_model_ids({QWEN}, "local")
+        models = config.get_provider_catalog_for_ui()["provider_models"]["local"]
+        assert [model["id"] for model in models] == [f"local:{QWEN}"]
+
+    def test_an_empty_discovery_intersection_leaves_other_providers_unfiltered(self):
+        config = _config()
+        config.set_invocable_model_ids({"unrelated"}, "local")
+        models = config.get_provider_catalog_for_ui()["provider_models"]["local"]
+        assert [model["id"] for model in models] == [f"local:{QWEN}", f"local:{QWEN_SMALL}"]
 
     def test_no_provider_details_beyond_id_and_label(self):
         text = str(_config().get_provider_catalog_for_ui())

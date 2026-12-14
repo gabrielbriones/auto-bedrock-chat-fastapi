@@ -34,8 +34,19 @@ def provider_of(model_id: Any) -> str:
     text = model_id.strip() if isinstance(model_id, str) else ""
     prefix, separator, rest = text.partition(":")
     if separator and rest.strip() and PROVIDER_ID_PATTERN.fullmatch(prefix):
-        return prefix
+        if prefix in _configs() or not _default_provider_declares(text):
+            return prefix
     return _registry.default_provider_id()
+
+
+def _default_provider_declares(model_id: str) -> bool:
+    """Whether the default provider's entry lists ``model_id`` itself, e.g. an Ollama-style ``qwen3:8b``."""
+    config = _configs().get(_registry.default_provider_id())
+    if config is None:
+        return False
+    declared = {config.default_model, config.fallback_model, *config.available_models}
+    declared.update(profile.ref.model_id for profile in config.models)
+    return model_id in declared
 
 
 def _key(model_id: str, provider_id: str) -> str:
@@ -120,9 +131,14 @@ def resolve_selection(
     if "provider" not in overrides:
         if isinstance(model_id, str) and model_id.strip():
             try:
-                overrides["model_id"] = _key(model_id, current_provider)
+                key = _key(model_id, current_provider)
             except ValueError:
-                pass  # reported by the caller's model_id check
+                return overrides, []  # reported by the caller's model_id check
+            reason = provider_unavailable_reason(provider_of(key), settings)
+            if reason:
+                overrides.pop("model_id")
+                return overrides, [f"{reason}; the model selection was not applied"]
+            overrides["model_id"] = key
         return overrides, []
 
     provider_id = overrides["provider"]

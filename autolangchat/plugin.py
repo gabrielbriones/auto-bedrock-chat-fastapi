@@ -2422,8 +2422,11 @@ class AutoLangChatPlugin:
             targets.append(config)
         if not targets:
             return
-        # Only a provider with models in the offered list has anything to filter.
-        contributing = {registry.resolve(model).provider_id for model in self.config.get_available_models()}
+        # Only a provider with models in the offered catalog has anything to filter.
+        catalog = self.config.get_provider_catalog_for_ui()["provider_models"]
+        contributing = set(catalog) | {
+            registry.resolve(model).provider_id for model in self.config.get_available_models()
+        }
         targets = [config for config in targets if config.id in contributing]
         if not targets:
             return
@@ -2433,6 +2436,9 @@ class AutoLangChatPlugin:
         )
 
         def own_models(provider_id: str) -> int:
+            offered = self.config.get_provider_catalog_for_ui()["provider_models"].get(provider_id)
+            if offered is not None and provider_id != registry.default_id:
+                return len(offered)
             return sum(
                 1 for model in self.config.get_available_models() if registry.resolve(model).provider_id == provider_id
             )

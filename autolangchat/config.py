@@ -2029,21 +2029,26 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             registry = get_catalog_registry(self)
             models = [m for m in models if get_model_family(m, registry) in allowed_families]
 
-        if self._invocable_by_provider:
-            registry = get_catalog_registry(self)
-            for provider_id, invocable_ids in self._invocable_by_provider.items():
-                # Discovery lists one provider's ids; models of other providers are not touched.
-                discoverable = [m for m in models if registry.resolve(m).provider_id == provider_id]
-                invocable = {m for m in discoverable if registry.resolve(m).model_id in invocable_ids}
-                if invocable or not discoverable:
-                    models = [m for m in models if m in invocable or m not in discoverable]
-                else:
-                    logger.warning(
-                        "Model discovery of provider '%s' matched none of the %d configured model(s); "
-                        "leaving its catalog unfiltered.",
-                        provider_id,
-                        len(discoverable),
-                    )
+        return self._intersect_with_invocable(models)
+
+    def _intersect_with_invocable(self, models: List[str]) -> List[str]:
+        """``models`` narrowed, per provider, to the ids that provider's discovery reported (see above)."""
+        if not self._invocable_by_provider:
+            return models
+        registry = get_catalog_registry(self)
+        for provider_id, invocable_ids in self._invocable_by_provider.items():
+            # Discovery lists one provider's ids; models of other providers are not touched.
+            discoverable = [m for m in models if registry.resolve(m).provider_id == provider_id]
+            invocable = {m for m in discoverable if registry.resolve(m).model_id in invocable_ids}
+            if invocable or not discoverable:
+                models = [m for m in models if m in invocable or m not in discoverable]
+            else:
+                logger.warning(
+                    "Model discovery of provider '%s' matched none of the %d configured model(s); "
+                    "leaving its catalog unfiltered.",
+                    provider_id,
+                    len(discoverable),
+                )
         return models
 
     def get_available_models_for_ui(self) -> List[Dict[str, Any]]:
@@ -2097,16 +2102,26 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
                 provider_models[provider_id] = self.get_available_models_for_ui()
                 continue
             config = configs[provider_id]
-            model_ids = list(config.available_models) or [
-                profile.ref.model_id for profile in registry.get(provider_id).list_models() if profile.tool_calling
+            profiles = registry.get(provider_id).list_models()
+            # Declared models fill ``available_models``, so the tool-calling filter must apply to it too.
+            no_tools = {profile.ref.model_id for profile in profiles if not profile.tool_calling}
+            refs = [
+                ModelRef.parse(model_id, default_provider_id=provider_id, provider_ids=registry.ids)
+                for model_id in config.available_models or [profile.ref.model_id for profile in profiles]
             ]
-            keys = [
-                ModelRef.parse(model_id, default_provider_id=provider_id, provider_ids=registry.ids).key(
-                    registry.default_id
-                )
-                for model_id in [config.default_model, *model_ids]
+            offered = self._intersect_with_invocable(
+                [
+                    ref.key(registry.default_id)
+                    for ref in refs
+                    if not (ref.provider_id == provider_id and ref.model_id in no_tools)
+                ]
+            )
+            default_key = ModelRef.parse(
+                config.default_model, default_provider_id=provider_id, provider_ids=registry.ids
+            ).key(registry.default_id)
+            provider_models[provider_id] = [
+                _model_ui_entry(key, registry) for key in dict.fromkeys([default_key, *offered])
             ]
-            provider_models[provider_id] = [_model_ui_entry(key, registry) for key in dict.fromkeys(keys)]
         return {"providers": providers, "default_provider": registry.default_id, "provider_models": provider_models}
 
     def get_available_models_grouped_for_ui(self) -> List[Dict[str, Any]]:
