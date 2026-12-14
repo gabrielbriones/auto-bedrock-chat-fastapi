@@ -38,10 +38,12 @@ from .defaults import (
     SINGLE_MSG_TRUNCATION_TARGET_FRACTION,
 )
 from .exceptions import ConfigurationError
+from .providers.base import ModelRef
 from .providers.bedrock_profiles import BEDROCK_PROFILES
 from .providers.loader import require_configured_providers, validate_provider_credentials
 from .providers.registry import (
     ProviderRegistry,
+    active_provider_configs,
     capabilities_for,
     default_provider_config,
     get_catalog_registry,
@@ -51,6 +53,7 @@ from .providers.registry import (
     profile_for,
     provider_labels,
 )
+from .providers.selection import resolve_selection
 
 logger = logging.getLogger(__name__)
 
@@ -168,6 +171,18 @@ def get_model_family(model_id: str, registry: Optional[ProviderRegistry] = None)
     except (ValueError, ConfigurationError):
         family_key = split_model_id(model_id)[1].lower()
     return model_family_label(family_key)
+
+
+def _model_ui_entry(model_id: str, registry: ProviderRegistry) -> Dict[str, Any]:
+    """Model catalog entry for the chat UI, from the profile of the model's own provider."""
+    profile = registry.find_profile(model_id)
+    return {
+        "id": model_id,
+        "name": profile.name if profile else model_id,
+        "model_family": get_model_family(model_id, registry),
+        "supports_temperature": profile.supports_temperature if profile else True,
+        "max_output_tokens": profile.max_output_tokens if profile else None,
+    }
 
 
 def _build_default_available_models() -> List[str]:
@@ -2014,21 +2029,26 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             registry = get_catalog_registry(self)
             models = [m for m in models if get_model_family(m, registry) in allowed_families]
 
-        if self._invocable_by_provider:
-            registry = get_catalog_registry(self)
-            for provider_id, invocable_ids in self._invocable_by_provider.items():
-                # Discovery lists one provider's ids; models of other providers are not touched.
-                discoverable = [m for m in models if registry.resolve(m).provider_id == provider_id]
-                invocable = {m for m in discoverable if registry.resolve(m).model_id in invocable_ids}
-                if invocable or not discoverable:
-                    models = [m for m in models if m in invocable or m not in discoverable]
-                else:
-                    logger.warning(
-                        "Model discovery of provider '%s' matched none of the %d configured model(s); "
-                        "leaving its catalog unfiltered.",
-                        provider_id,
-                        len(discoverable),
-                    )
+        return self._intersect_with_invocable(models)
+
+    def _intersect_with_invocable(self, models: List[str]) -> List[str]:
+        """``models`` narrowed, per provider, to the ids that provider's discovery reported (see above)."""
+        if not self._invocable_by_provider:
+            return models
+        registry = get_catalog_registry(self)
+        for provider_id, invocable_ids in self._invocable_by_provider.items():
+            # Discovery lists one provider's ids; models of other providers are not touched.
+            discoverable = [m for m in models if registry.resolve(m).provider_id == provider_id]
+            invocable = {m for m in discoverable if registry.resolve(m).model_id in invocable_ids}
+            if invocable or not discoverable:
+                models = [m for m in models if m in invocable or m not in discoverable]
+            else:
+                logger.warning(
+                    "Model discovery of provider '%s' matched none of the %d configured model(s); "
+                    "leaving its catalog unfiltered.",
+                    provider_id,
+                    len(discoverable),
+                )
         return models
 
     def get_available_models_for_ui(self) -> List[Dict[str, Any]]:
@@ -2059,19 +2079,50 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             model_ids = [self.model_id] + model_ids
 
         registry = get_catalog_registry(self)
-        entries = []
-        for model_id in model_ids:
-            profile = registry.find_profile(model_id)
-            entries.append(
-                {
-                    "id": model_id,
-                    "name": profile.name if profile else model_id,
-                    "model_family": get_model_family(model_id, registry),
-                    "supports_temperature": profile.supports_temperature if profile else True,
-                    "max_output_tokens": profile.max_output_tokens if profile else None,
-                }
+        return [_model_ui_entry(model_id, registry) for model_id in model_ids]
+
+    def get_provider_catalog_for_ui(self) -> Dict[str, Any]:
+        """The providers a user can select and the model catalog of each, for the chat UI.
+
+        A provider is exposed only as ``{"id", "label"}`` (never its type, URL,
+        region or credentials), in configuration order; providers whose type has
+        no adapter are left out. The default provider offers
+        ``get_available_models_for_ui()``; any other provider its entry's
+        ``available_models``, else the tool-calling models of its catalog, with
+        its ``default_model`` first. Model ids are canonical keys, as accepted by
+        the ``model_id`` override.
+        """
+        registry = get_catalog_registry(self)
+        configs = {config.id: config for config in active_provider_configs()}
+        providers = [entry for entry in registry.describe() if getattr(registry.get(entry["id"]), "available", True)]
+        provider_models: Dict[str, List[Dict[str, Any]]] = {}
+        for entry in providers:
+            provider_id = entry["id"]
+            if provider_id == registry.default_id:
+                provider_models[provider_id] = self.get_available_models_for_ui()
+                continue
+            config = configs[provider_id]
+            profiles = registry.get(provider_id).list_models()
+            # Declared models fill ``available_models``, so the tool-calling filter must apply to it too.
+            no_tools = {profile.ref.model_id for profile in profiles if not profile.tool_calling}
+            refs = [
+                ModelRef.parse(model_id, default_provider_id=provider_id, provider_ids=registry.ids)
+                for model_id in config.available_models or [profile.ref.model_id for profile in profiles]
+            ]
+            offered = self._intersect_with_invocable(
+                [
+                    ref.key(registry.default_id)
+                    for ref in refs
+                    if not (ref.provider_id == provider_id and ref.model_id in no_tools)
+                ]
             )
-        return entries
+            default_key = ModelRef.parse(
+                config.default_model, default_provider_id=provider_id, provider_ids=registry.ids
+            ).key(registry.default_id)
+            provider_models[provider_id] = [
+                _model_ui_entry(key, registry) for key in dict.fromkeys([default_key, *offered])
+            ]
+        return {"providers": providers, "default_provider": registry.default_id, "provider_models": provider_models}
 
     def get_available_models_grouped_for_ui(self) -> List[Dict[str, Any]]:
         """``get_available_models_for_ui()``, grouped by model family for the
@@ -2180,7 +2231,9 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             "kb_similarity_threshold": self.kb_similarity_threshold,
         }
 
-    def validate_overrides(self, overrides: Dict[str, Any]) -> "tuple[Dict[str, Any], List[str]]":
+    def validate_overrides(
+        self, overrides: Dict[str, Any], current_model_id: Optional[str] = None
+    ) -> "tuple[Dict[str, Any], List[str]]":
         """Validate and filter a dict of proposed dynamic parameter overrides.
 
         Applies the ``enable_dynamic_overrides`` master switch, the
@@ -2189,8 +2242,15 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         reason) rather than aborting the whole batch, so a request can end up
         with a partial set of applied overrides.
 
+        ``provider`` and ``model_id`` are validated as a pair (see
+        :func:`~autolangchat.providers.selection.resolve_selection`): only
+        ``provider`` selects that provider's default model, and a bare
+        ``model_id`` alone belongs to the provider of the current model.
+
         Args:
             overrides: Proposed ``{param_name: value}`` overrides.
+            current_model_id: The model the caller currently runs (its session
+                override), or ``None`` for the configured ``model_id``.
 
         Returns:
             Tuple of ``(valid_overrides, rejection_reasons)``.
@@ -2205,22 +2265,13 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             rejection_reasons.append("Dynamic parameter overrides are disabled (enable_dynamic_overrides=False)")
             return valid_overrides, rejection_reasons
 
-        proposed_model_id = overrides.get("model_id")
-        if isinstance(proposed_model_id, str) and proposed_model_id.strip():
-            try:
-                overrides = {**overrides, "model_id": normalize_model_key(proposed_model_id)}
-            except ValueError:
-                pass  # reported by the model_id check below
-
         allowlist = set(self.allowed_dynamic_overrides) if self.allowed_dynamic_overrides is not None else None
+        current_model_id = current_model_id or self.model_id
 
-        # An unconfigured provider also invalidates its model, which would otherwise run on the default provider.
-        if "provider" in overrides and self._validate_override_value("provider", overrides["provider"]):
-            if "model_id" in overrides:
-                overrides = {key: value for key, value in overrides.items() if key != "model_id"}
-                rejection_reasons.append(
-                    "model_id was not applied because its provider is not configured; using the default model"
-                )
+        # ``provider`` shares the model_id allowlist entry; when it is not allowed the loop rejects both.
+        if allowlist is None or "model_id" in allowlist:
+            overrides, selection_rejections = resolve_selection(overrides, current_model_id, self)
+            rejection_reasons.extend(selection_rejections)
 
         # Resolve the effective model_id for this batch so max_tokens can be
         # capped against the model that will actually be in effect, not just
@@ -2229,7 +2280,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         # when it would itself pass validation and isn't blocked by the
         # allowlist; its own rejection (if any) is still reported normally by
         # the main loop below.
-        effective_model_id = self.model_id
+        effective_model_id = current_model_id
         proposed_model_id = overrides.get("model_id")
         if (
             isinstance(proposed_model_id, str)

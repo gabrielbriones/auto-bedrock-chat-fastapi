@@ -225,6 +225,10 @@ def _build_bootstrap_payload(context: Dict[str, Any]) -> Dict[str, Any]:
         "allowedDynamicOverrides": context["allowed_dynamic_overrides"],
         "availableModels": context["available_models"],
         "availableModelGroups": context["available_model_groups"] or [],
+        # Providers are exposed as id and label only; see ChatConfig.get_provider_catalog_for_ui().
+        "providers": context["provider_catalog"]["providers"],
+        "defaultProvider": context["provider_catalog"]["default_provider"],
+        "providerModels": context["provider_catalog"]["provider_models"],
         "overrideDefaults": context["override_defaults"],
         "uiTitle": context["ui_title"],
         "appTitle": context["app_title"],
@@ -703,6 +707,7 @@ class AutoLangChatPlugin:
             # per-model capability lookups by id.
             "available_models": self.config.get_available_models_for_ui(),
             "available_model_groups": self.config.get_available_models_grouped_for_ui(),
+            "provider_catalog": self.config.get_provider_catalog_for_ui(),
             # Current global values for every overridable parameter, so the
             # sidebar's controls start at the actual effective defaults rather
             # than an arbitrary client-side fallback.
@@ -2417,8 +2422,11 @@ class AutoLangChatPlugin:
             targets.append(config)
         if not targets:
             return
-        # Only a provider with models in the offered list has anything to filter.
-        contributing = {registry.resolve(model).provider_id for model in self.config.get_available_models()}
+        # Only a provider with models in the offered catalog has anything to filter.
+        catalog = self.config.get_provider_catalog_for_ui()["provider_models"]
+        contributing = set(catalog) | {
+            registry.resolve(model).provider_id for model in self.config.get_available_models()
+        }
         targets = [config for config in targets if config.id in contributing]
         if not targets:
             return
@@ -2428,6 +2436,9 @@ class AutoLangChatPlugin:
         )
 
         def own_models(provider_id: str) -> int:
+            offered = self.config.get_provider_catalog_for_ui()["provider_models"].get(provider_id)
+            if offered is not None and provider_id != registry.default_id:
+                return len(offered)
             return sum(
                 1 for model in self.config.get_available_models() if registry.resolve(model).provider_id == provider_id
             )

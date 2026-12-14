@@ -45,6 +45,7 @@ from .history import ends_mid_tool_loop, format_history_messages, has_recent_too
 from .message_preprocessor import is_artifact_marker_entry
 from .models import FeedbackEntry, Rating
 from .providers import ChatModelParams, capabilities_for, get_provider_registry
+from .providers.selection import model_unavailable_reason, provider_of, provider_unavailable_reason
 from .session_manager import ChatSession, ChatSessionManager
 from .skills.service import SKILLS_UNAVAILABLE, SkillLoadError
 from .skills.slash import (
@@ -909,6 +910,12 @@ class WebSocketChatHandler:
                 merged_overrides: Dict[str, Any] = {}
             else:
                 merged_overrides = {**session.metadata.get("config_overrides", {}), **valid_message_overrides}
+                stale_reason = self._stale_selection_reason(merged_overrides)
+                if stale_reason:
+                    for key in ("provider", "model_id"):
+                        merged_overrides.pop(key, None)
+                        session.metadata.get("config_overrides", {}).pop(key, None)
+                    override_rejections = [*override_rejections, stale_reason]
             # ``provider`` is persisted only; it is not a ChatConfig field.
             config_updates = {key: value for key, value in merged_overrides.items() if key != "provider"}
             effective_config = turn_config.model_copy(update=config_updates) if config_updates else turn_config
@@ -1074,6 +1081,7 @@ class WebSocketChatHandler:
 
             response_metadata = final_response.get("metadata", {}).copy()
             response_metadata["model_id"] = effective_config.model_id
+            response_metadata["provider_id"] = provider_of(effective_config.model_id)
             # Human-readable name for the "Powered by ..." chat header.
             # Matches model_id above -- the *configured* model for this turn, not
             # necessarily whichever model actually answered (token_usage_node uses
@@ -2181,12 +2189,29 @@ class WebSocketChatHandler:
         if override_mode not in ("message", "session"):
             return {}, [f"override_mode must be 'message' or 'session', got {override_mode!r}"]
 
-        valid_overrides, rejection_reasons = self.config.validate_overrides(raw_overrides)
+        session_overrides = session.metadata.get("config_overrides", {})
+        valid_overrides, rejection_reasons = self.config.validate_overrides(
+            raw_overrides, current_model_id=session_overrides.get("model_id")
+        )
 
         if override_mode == "session" and valid_overrides:
-            session.metadata.setdefault("config_overrides", {}).update(valid_overrides)
+            session_overrides = session.metadata.setdefault("config_overrides", {})
+            if "model_id" in valid_overrides and "provider" not in valid_overrides:
+                # The provider follows the newly selected model.
+                session_overrides.pop("provider", None)
+            session_overrides.update(valid_overrides)
 
         return valid_overrides, rejection_reasons
+
+    def _stale_selection_reason(self, overrides: Dict[str, Any]) -> Optional[str]:
+        """Notice when the selected provider or model is no longer available (e.g. removed from the provider list)."""
+        if "model_id" in overrides:
+            reason = model_unavailable_reason(overrides["model_id"], self.config)
+        elif "provider" in overrides:
+            reason = provider_unavailable_reason(overrides["provider"], self.config)
+        else:
+            return None
+        return f"{reason}; this turn uses the default provider and model" if reason else None
 
     async def _handle_config_update(self, websocket: WebSocket, data: Dict[str, Any]):
         """Handle a ``config_update`` message: validate dynamic parameter

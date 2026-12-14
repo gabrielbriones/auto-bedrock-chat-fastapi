@@ -36,6 +36,8 @@ from ...prompt_caching import apply_cache_points, prompt_caching_active, system_
 from ...providers import ChatModelParams, ModelProvider, ModelRef, ResponseInfo, get_provider_registry
 from ...providers.base import normalize_usage
 from ...providers.bedrock import INFERENCE_PROFILE_REQUIRED_PHRASE, normalize_apostrophes
+from ...providers.history import sanitize_history_for_provider
+from ...providers.selection import fallback_model_for, provider_of
 from ..state import ChatState
 from ..tools.artifact_tools import GREP_CONTENT, READ_CONTENT_RANGE, artifact_tools_bound
 from .preprocess import prepare_message_artifacts
@@ -237,7 +239,11 @@ def _to_langchain_messages(message_dicts: List[Dict], *, artifact_markers: bool 
 
 def _prepare_lc_messages(message_dicts: List[Dict], chat_config: Any, model_id: str) -> List[Any]:
     """LangChain messages for one call to ``model_id``, with prompt-cache
-    checkpoints when caching is active for that model (unchanged otherwise)."""
+    checkpoints when caching is active for that model (unchanged otherwise).
+
+    History written by another provider is sanitized for ``model_id``'s provider first.
+    """
+    message_dicts = sanitize_history_for_provider(message_dicts, provider_of(model_id))
     lc_messages = _to_langchain_messages(message_dicts, artifact_markers=artifact_tools_bound(chat_config, model_id))
     if prompt_caching_active(chat_config, model_id):
         apply_cache_points(
@@ -459,8 +465,9 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
            soon as re-truncation runs, regardless of whether the retry
            call itself then succeeds (if it doesn't, safety net 2 still
            runs and this flag stays ``True``).
-        2. Fallback model: if re-truncation still fails and
-           ``chat_config.fallback_model`` is set, the node retries once
+        2. Fallback model: if re-truncation still fails and the turn's
+           provider has a fallback model (``fallback_model_for``; never a
+           model of another provider), the node retries once
            more with the fallback model and records
            ``metadata["fallback_model_used"] = True``.
 
@@ -522,7 +529,7 @@ async def llm_call_node(state: ChatState, config: RunnableConfig) -> Dict[str, A
     registry = get_provider_registry(chat_config)
     provider, primary_ref = registry.provider_for(primary_model)
     lc_messages = _prepare_lc_messages(messages, chat_config, primary_model)
-    fallback_model = getattr(chat_config, "fallback_model", None)
+    fallback_model = fallback_model_for(chat_config)
 
     _log_conversation(messages, "LLM call — conversation state", family=family_for_model(primary_model))
 

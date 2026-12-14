@@ -31,7 +31,7 @@ const metadataSchema = z
     tool_call_rounds: z.number(),
     total_tool_calls: z.number(),
     preprocessing_applied: z.boolean(),
-    rejected_overrides: z.record(z.string(), z.unknown()).optional(),
+    rejected_overrides: z.array(z.unknown()).optional(),
     input_tokens: z.number().optional(),
     output_tokens: z.number().optional(),
     cache_read_tokens: z.number().optional(),

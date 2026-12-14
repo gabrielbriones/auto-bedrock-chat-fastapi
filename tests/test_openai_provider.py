@@ -542,7 +542,18 @@ class TestPerProviderDiscovery:
 
         assert config.get_available_models() == ["llama", "qwen"]
         assert config._invocable_model_ids == {"llama", "qwen"}
-        bedrock.assert_not_awaited()  # no Bedrock model is offered, so there is nothing to filter
+        bedrock.assert_awaited_once()  # a non-default provider's catalog is filtered too
+
+    @pytest.mark.asyncio
+    async def test_a_provider_offered_only_in_the_provider_catalog_is_filtered(self, config, monkeypatch):
+        invocable = {BEDROCK["default_model"]}
+        monkeypatch.setattr(BedrockProvider, "discover_models", AsyncMock(return_value=invocable))
+        monkeypatch.setattr(OpenAIProvider, "discover_models", AsyncMock(return_value=None))
+
+        await self._plugin(config)._startup_discover_models()
+
+        offered = config.get_provider_catalog_for_ui()["provider_models"]["bedrock"]
+        assert [model["id"] for model in offered] == [f"bedrock:{BEDROCK['default_model']}"]
 
     @pytest.mark.asyncio
     async def test_a_provider_is_asked_when_another_providers_list_offers_its_models(self, monkeypatch):
