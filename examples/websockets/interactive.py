@@ -19,7 +19,8 @@ Choosing the model and provider (needs dynamic overrides enabled on the server):
     python interactive.py --model us.anthropic.claude-sonnet-5          # model on the default provider
     python interactive.py --provider openai --model gpt-4o              # model on the "openai" provider
     python interactive.py --model openai:gpt-4o                         # same, written as provider_id:model_id
-    (inside the chat: "/model openai:gpt-4o" switches, "/model" goes back to the server default)
+    (inside the chat: "/model openai:gpt-4o" switches, "/model" goes back to the server default;
+    "/providers" lists the configured providers and "/models openai" the models selectable on one)
 """
 
 import asyncio
@@ -179,10 +180,35 @@ class WebSocketChatClient:
                 print(f"⚠️  Override rejected: {reason}")
             active = message.get("active_overrides") or {}
             print(f"⚙️  Active overrides: {active or 'none (server defaults)'}")
+        elif msg_type == "model_catalog":
+            self._print_model_catalog(message)
         else:
             # Filter out auth_configured messages from generic output
             if msg_type != "auth_configured":
                 print(f"📨 {msg_type}: {message}")
+
+    @staticmethod
+    def _print_model_catalog(message: Dict[str, Any]) -> None:
+        """Print a ``model_catalog`` message: the providers, or one provider's models."""
+        error = message.get("error")
+        if error:
+            print(f"⚠️  {error.get('message', error)}")
+        if "models" in message:
+            models = message["models"]
+            print(f"\n📚 Models of provider '{message['provider_id']}' ({len(models)}), as written after /model:")
+            for model in models:
+                limits = f"{model.get('max_input_tokens') or '?'} in / {model.get('max_output_tokens') or '?'} out"
+                flags = [name for name in ("tool_calling", "reasoning") if model.get(name)]
+                print(
+                    f"   {model['key']}  - {model['name']} [{model['model_family']}] {limits} {' '.join(flags)}".rstrip()
+                )
+        else:
+            providers = message.get("providers") or []
+            print(f"\n🔌 Providers ({len(providers)}):")
+            for provider in providers:
+                marker = " (default)" if provider.get("default") else ""
+                print(f"   {provider['id']}  - {provider.get('label', provider['id'])}{marker}")
+            print("   Use /models <provider_id> to list a provider's models.")
 
     @staticmethod
     def _default_on_error(error: str) -> None:
@@ -297,6 +323,16 @@ class WebSocketChatClient:
         """Clear every session override, going back to the server's default provider and model."""
         return await self.send_message({"type": "config_reset"})
 
+    async def list_models(self, provider_id: Optional[str] = None) -> bool:
+        """Ask for the configured providers and, when ``provider_id`` is given, the models selectable on it.
+
+        The server answers with a ``model_catalog`` message.
+        """
+        message: Dict[str, Any] = {"type": "model_catalog"}
+        if provider_id:
+            message["provider_id"] = provider_id
+        return await self.send_message(message)
+
     async def get_history(self) -> bool:
         """Request conversation history
 
@@ -403,6 +439,8 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
     print("  - /history - Get conversation history")
     print("  - /clear - Clear conversation history")
     print("  - /model [provider_id:]model_id - Switch model/provider (no argument: server default)")
+    print("  - /providers - List the configured providers")
+    print("  - /models <provider_id> - List the models of a provider (no argument: the providers)")
     print("  - /ping - Test connection")
     print("  - /logout - Logout")
     print("  - /quit - Exit")
@@ -475,6 +513,14 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
                 elif user_input.lower() == "/model" or user_input.lower().startswith("/model "):
                     model = user_input[len("/model") :].strip()
                     await (client.set_model(model) if model else client.reset_overrides())
+                    print()  # Add newline after command
+                    show_next_prompt[0] = True
+                    show_prompt()
+
+                elif (user_input.split() or [""])[0].lower() in ("/providers", "/models"):
+                    command, _, argument = user_input.strip().partition(" ")
+                    # "/models <provider_id>" lists that provider's models; "/providers" and a bare "/models" the providers
+                    await client.list_models(argument.strip() if command.lower() == "/models" else None)
                     print()  # Add newline after command
                     show_next_prompt[0] = True
                     show_prompt()

@@ -43,7 +43,7 @@ class CostEstimate:
 def load_pricing_table(pricing_table: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """Packaged prices, or the runtime-provided table, plus the prices declared in the provider list.
 
-    Prices declared on a provider's models are added under ``providers.<provider_id>.models``. A runtime-provided
+    Prices declared on an ``openai`` provider's models are added under ``providers.<provider_id>.models``. A runtime-provided
     table wins on conflict (an entry for the same model, provider-scoped or not); the packaged table does not,
     since a declaration is more specific than a packaged default.
     """
@@ -53,23 +53,26 @@ def load_pricing_table(pricing_table: Optional[Mapping[str, Any]] = None) -> Dic
 
 
 def declared_pricing_table(configs: Iterable[ProviderConfig]) -> Dict[str, Dict[str, Any]]:
-    """``{provider_id: {"models": {"family:model_id": rates}}}`` for the models declared in ``configs``.
+    """``{provider_id: {"models": {"family:model_id": rates}}}`` for the prices declared in ``configs``.
 
-    A model declared without pricing gets an empty entry: it is found by the lookup, has no rates, and so leaves the
-    cost unknown instead of falling through to the packaged rates of a model with the same id.
+    Only ``openai`` entries can declare prices (``openai_compatible`` providers are never priced), and only the
+    models whose entry sets ``pricing``: another declared model keeps the packaged price, if any. The family is the
+    one the model's profile reports, ``openai`` unless the entry sets ``family``.
 
     Cached tokens are priced at the input rate unless the model declares cache rates, because a table entry
     without them leaves the whole turn's cost unknown.
     """
     declared: Dict[str, Dict[str, Any]] = {}
     for config in configs:
+        if config.type != "openai":
+            continue
         for profile in config.models:
             pricing = profile.pricing
-            key = f"{profile.family}:{profile.ref.model_id}"
             if pricing is None:
-                declared.setdefault(config.id, {"models": {}})["models"][key] = {}
                 continue
-            declared.setdefault(config.id, {"models": {}})["models"][key] = {
+            model_id = profile.ref.model_id
+            family = profile.family or "openai"
+            declared.setdefault(config.id, {"models": {}})["models"][f"{family}:{model_id}"] = {
                 "input_per_million": pricing.input_per_million,
                 "output_per_million": pricing.output_per_million,
                 "cache_read_per_million": (
@@ -197,8 +200,18 @@ def summarize_usage(
     return summary, estimate
 
 
+def _is_openai_compatible(provider_id: str) -> bool:
+    return any(config.id == provider_id and config.type == "openai_compatible" for config in active_provider_configs())
+
+
 def _lookup_model(table: Mapping[str, Any], event: UsageEvent) -> Optional[Mapping[str, Any]]:
-    """The provider-scoped entry (``providers.<id>.models``), else the model-only entry; keys are ``family:model_id``."""
+    """The provider-scoped entry (``providers.<id>.models``), else the model-only entry; keys are ``family:model_id``.
+
+    ``openai_compatible`` providers are never priced: a gateway's model id says nothing about what it costs, even
+    when it matches a packaged one.
+    """
+    if _is_openai_compatible(event.provider_id):
+        return None
     model_id = event.model_id.removeprefix(f"{event.provider_id}:")
     providers = table.get("providers")
     provider_table = providers.get(event.provider_id) if isinstance(providers, Mapping) else None

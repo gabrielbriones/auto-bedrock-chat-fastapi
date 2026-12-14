@@ -275,6 +275,37 @@ class TestCatalog:
             _provider().build_embeddings(ModelRef("local", "llama"))
 
 
+class TestOpenAICatalogProvider:
+    """An ``openai`` provider: langchain-openai's catalog, strict ids, and kwargs built from each model's profile."""
+
+    @staticmethod
+    def _oai(**overrides) -> OpenAIProvider:
+        return _provider(id="oai", type="openai", base_url=None, models=(), **overrides)
+
+    def _kwargs(self, model, **params):
+        return self._oai().chat_model_kwargs(ModelRef("oai", model), ChatModelParams(**params))
+
+    def test_a_standard_model_keeps_sampling_and_is_clamped_to_its_output_cap(self):
+        kwargs = self._kwargs("gpt-4o", max_tokens=100_000, temperature=0.3, top_p=0.9)
+        assert (kwargs["max_tokens"], kwargs["temperature"], kwargs["top_p"]) == (16384, 0.3, 0.9)
+        assert kwargs["model"] == "gpt-4o" and kwargs["base_url"] == OPENAI_BASE_URL
+
+    @pytest.mark.parametrize("model,cap", [("o3", 100_000), ("gpt-5", 128_000), ("gpt-5.1", 128_000)])
+    def test_a_reasoning_model_drops_sampling_and_is_clamped_to_its_output_cap(self, model, cap):
+        kwargs = self._kwargs(model, max_tokens=1_000_000, temperature=0.3, top_p=0.9)
+        assert kwargs["max_tokens"] == cap
+        assert "temperature" not in kwargs and "top_p" not in kwargs
+
+    def test_the_catalog_is_strict_and_bound_to_the_provider(self):
+        provider = self._oai()
+        assert provider.accepts_model(ModelRef("oai", "gpt-4o"))
+        assert not provider.accepts_model(ModelRef("oai", "gpt-4o-typo"))
+        assert not provider.accepts_model(ModelRef("oai", "text-embedding-3-small"))
+        assert {profile.ref.provider_id for profile in provider.list_models()} == {"oai"}
+        assert "langchain-openai's catalog" in provider.catalog_label
+        assert provider.capabilities(ModelRef("oai", "o3")).temperature is False
+
+
 class TestContextOverflow:
     @pytest.mark.parametrize(
         "message",
@@ -414,6 +445,18 @@ class TestDiscovery:
         assert seen[0].headers["Authorization"] == f"Bearer {KEY}" and seen[0].headers["X-Team"] == "a"
 
     @pytest.mark.asyncio
+    async def test_the_served_ids_filter_an_openai_catalog_to_what_the_key_can_use(self, serve):
+        served = [{"id": "gpt-4o"}, {"id": "o3"}, {"id": "my-fine-tune"}, {"id": "text-embedding-3-small"}]
+        seen = serve(lambda request: httpx.Response(200, json={"data": served}))
+        provider = _provider(id="oai", type="openai", base_url=None, models=(), discovery=True)
+
+        ids = await provider.discover_models()
+
+        assert str(seen[0].url) == f"{OPENAI_BASE_URL}/models"
+        catalog = {profile.ref.model_id for profile in provider.list_models()}
+        assert catalog & ids == {"gpt-4o", "o3"}  # neither an unknown id nor a non-chat model is offered
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "handler",
         [
@@ -457,6 +500,44 @@ class TestResponseInfo:
 
     def test_missing_finish_reason_is_unknown(self):
         assert _provider().response_info(self.REF, {}).stop_reason is None
+
+    @pytest.mark.parametrize(
+        "metadata,stop_reason",
+        [
+            ({"status": "completed"}, "end_turn"),
+            ({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}, "max_tokens"),
+            ({"status": "incomplete", "incomplete_details": {"reason": "content_filter"}}, "content_filtered"),
+            ({"status": "incomplete", "incomplete_details": {"reason": "other"}}, "other"),
+            ({"status": "incomplete"}, None),
+            ({"status": "failed"}, None),
+            # newer langchain-openai releases copy the status into finish_reason and add a normalized reason
+            ({"status": "completed", "finish_reason": "completed"}, "end_turn"),
+            (
+                {
+                    "status": "incomplete",
+                    "finish_reason": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                },
+                "max_tokens",
+            ),
+            (
+                {"status": "completed", "finish_reason": "completed", "normalized_finish_reason": "tool_call"},
+                "tool_use",
+            ),
+            ({"finish_reason": "length", "normalized_finish_reason": "length"}, "max_tokens"),
+            ({"finish_reason": "stop", "normalized_finish_reason": "other"}, "end_turn"),
+        ],
+    )
+    def test_responses_api_status_becomes_a_converse_stop_reason(self, metadata, stop_reason):
+        assert _provider().response_info(self.REF, metadata).stop_reason == stop_reason
+
+    def test_an_openai_provider_keeps_the_requested_id_when_openai_answers_with_a_snapshot(self):
+        provider = _provider(id="oai", type="openai", base_url=None, models=())
+        ref = ModelRef("oai", "gpt-4o")
+
+        # the snapshot is in the catalog, but usage and prices are keyed by the model the administrator chose
+        assert provider.get_profile(ModelRef("oai", "gpt-4o-2024-08-06")) is not None
+        assert provider.response_info(ref, {"model_name": "gpt-4o-2024-08-06"}).model_id is None
 
     def test_the_response_model_is_used_only_when_declared(self):
         provider = _provider()

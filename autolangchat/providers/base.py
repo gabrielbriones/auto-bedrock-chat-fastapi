@@ -262,8 +262,12 @@ class ProviderConfig:
     # Bedrock: static keys from the entry's ``aws_*`` references, else the ``.env`` file's ``AWS_*``; ``None`` when the
     # AWS credential chain applies.
     aws_credentials: AwsCredentials | None = field(default=None, repr=False, compare=False)
-    # Declared model catalog (``models:`` of the entry), for types without a built-in one.
+    # Declared model catalog (``models:`` of the entry): the whole catalog of ``openai_compatible``, additions to and
+    # overrides of the packaged one for ``openai``.
     models: tuple[ModelProfile, ...] = ()
+    # Profile fields each declared model's entry set (by model id); a declared model that is also in the provider's
+    # packaged catalog overrides only those fields.
+    model_fields: Mapping[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
     # Plain extra headers; a header whose value is ``env:<VAR>`` goes to ``secret_headers`` once resolved.
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     secret_headers: Mapping[str, SecretStr] = field(default_factory=dict, repr=False, compare=False)

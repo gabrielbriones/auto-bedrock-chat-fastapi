@@ -2560,6 +2560,7 @@ async def test_ws_rename_during_title_generation_cancels_auto_title():
         await handler._handle_conversation_rename(ws, {"conversation_id": conv_id, "title": "My Title"})
         llm.release.set()
         await asyncio.gather(*handler._background_tasks, return_exceptions=True)
+        await asyncio.sleep(0)  # a task's done-callback (which discards it) can run after gather() returns
 
         assert title_task.cancelled()
         assert conv_id not in handler._pending_title_tasks

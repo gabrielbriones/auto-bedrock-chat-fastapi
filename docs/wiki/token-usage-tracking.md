@@ -182,7 +182,7 @@ existing tables keep working unchanged:
     }
   },
   "providers": {
-    "azure": {
+    "openai-eu": {
       "models": {
         "openai:gpt-5.5": {
           "input_per_million": 4.0,
@@ -196,17 +196,28 @@ existing tables keep working unchanged:
 }
 ```
 
-**Prices declared in the provider list.** A model declared inline in an `openai` / `openai_compatible` provider entry can
-carry its own `pricing` (`input_per_million`, `output_per_million`, optional `cache_read_per_million`,
-`cache_write_per_million`, `currency`; see [Configuration](configuration#openai-compatible-providers)). These are added
-to the table under `providers.<provider_id>.models`, keyed `family:model_id` with the model's declared `family` (empty
-when it declares none), so they apply to that provider only and take precedence over the packaged model-only prices. An
-explicit `AUTOCHAT_PRICING_TABLE` wins on conflict: an entry it has for the same model, provider-scoped or not, is kept.
-Cached tokens are priced at the input rate unless the cache rates are declared, because an entry without cache rates
-would make every turn's cost unknown. A declared model without `pricing` is unpriced (`null` cost): it never falls back to the packaged rates of a
-model that happens to have the same id. Explicit table entries are matched the way prices are looked up, so an
-entry for `anthropic.claude-sonnet-5` also wins over a declared `us.anthropic.claude-sonnet-5`. A call whose backend
-reported no usage, or only one of the input and output counts, makes the whole turn's cost `null`.
+**Prices declared in the provider list.** Only `openai` provider entries are priced (see below). A model in the entry's
+`models` can carry its own `pricing` (`input_per_million`, `output_per_million`, optional `cache_read_per_million`,
+`cache_write_per_million`, `currency`; see [Configuration](configuration#openai-provider)). These are added to the table
+under `providers.<provider_id>.models`, keyed `family:model_id` (`openai` unless the model declares a `family`), so they
+apply to that provider only and take precedence over the packaged model-only prices. An explicit
+`AUTOCHAT_PRICING_TABLE` wins on conflict: an entry it has for the same model, provider-scoped or not, is kept. Cached
+tokens are priced at the input rate unless the cache rates are declared, because an entry without cache rates would
+make every turn's cost unknown. A declared model without `pricing` keeps its packaged price, if any. Explicit table
+entries are matched the way prices are looked up, so an entry for `anthropic.claude-sonnet-5` also wins over a declared
+`us.anthropic.claude-sonnet-5`. A call whose backend reported no usage, or only one of the input and output counts,
+makes the whole turn's cost `null`.
+
+**Upstream OpenAI prices.** The packaged table also prices the models of the `openai` provider type, under plain ids
+(`openai:gpt-4o`, not the Bedrock `openai:openai.gpt-…` ids): the standard-tier list prices, with the long-context tier
+(above 272k input tokens) where OpenAI has one. A model without a published cached-input rate is priced at its input
+rate for cache reads, and cache writes use the 30-minute write rate, else the input rate. Models that are not listed
+(for example `gpt-5` or `o3`) have a `null` cost until a price is added to `pricing.json` or declared in the entry.
+
+**`openai_compatible` providers are never priced.** Their cost is always `null`, never zero: a gateway's model id says
+nothing about what it costs, even when it matches a packaged one. This applies whatever table is in use, `pricing` in
+their `models` is rejected at startup, and entries scoped to such a provider under `providers.<provider_id>` are
+ignored.
 
 If **any** event in a turn uses a model missing from the table, the
 estimate is unknown: `estimated_cost` is `null` (never `0`) and

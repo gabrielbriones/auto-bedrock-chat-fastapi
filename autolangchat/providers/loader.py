@@ -116,6 +116,11 @@ class _ModelEntry(BaseModel):
             raise ValueError("must not be blank")
         return value
 
+    @field_validator("family")
+    @classmethod
+    def _stripped_family(cls, value: str) -> str:
+        return value.strip()
+
     @field_validator("prompt_caching")
     @classmethod
     def _no_prompt_caching(cls, value: bool) -> bool:
@@ -211,6 +216,16 @@ class _OpenAICompatibleEntry(_HttpEntry):
     headers: dict[str, str] = Field(default_factory=dict)
     verify_ssl: bool = True
 
+    @model_validator(mode="after")
+    def _no_pricing(self) -> "_OpenAICompatibleEntry":
+        for position, model in enumerate(self.models):
+            if model.pricing is not None:
+                raise ValueError(
+                    f"models.{position}.pricing: not supported for openai_compatible providers, "
+                    "which always report no cost"
+                )
+        return self
+
 
 _ENTRY_TYPES: dict[str, type[_Entry]] = {
     "bedrock": _BedrockEntry,
@@ -262,12 +277,21 @@ def _parse_entry(raw: Any, position: int) -> ProviderConfig:
     )
     headers, secret_headers = _split_headers(entry.id, getattr(entry, "headers", {}))
     models = tuple(_model_profile(entry.id, model) for model in getattr(entry, "models", []))
-    # A declared catalog is the provider's catalog, so it is what is offered unless narrowed.
-    available_models = tuple(entry.available_models) or tuple(model.ref.model_id for model in models)
+    model_fields = {
+        model.id: frozenset(model.model_fields_set - {"id"} - (set() if model.family.strip() else {"family"}))
+        for model in getattr(entry, "models", [])
+    }
+    # The declared catalog of an openai_compatible entry is its whole catalog, so it is what is offered unless
+    # narrowed. An openai entry's declared models only add to or override the packaged catalog, so without
+    # ``available_models`` its whole catalog is offered.
+    available_models = tuple(entry.available_models)
+    if not available_models and entry.type != "openai":
+        available_models = tuple(model.ref.model_id for model in models)
     return ProviderConfig(
         **values,
         available_models=available_models,
         models=models,
+        model_fields=model_fields,
         headers=headers,
         secret_headers=secret_headers,
         aws_credentials=_aws_credentials(entry) if isinstance(entry, _BedrockEntry) else None,

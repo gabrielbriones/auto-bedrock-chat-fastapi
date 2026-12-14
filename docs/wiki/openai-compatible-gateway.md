@@ -46,7 +46,6 @@ JSON). A gateway usually serves models autolangchat has no built-in knowledge of
       max_input_tokens: 131072 # the context window
       max_output_tokens: 8192
       supports_top_p: false
-      pricing: { input_per_million: 0.6, output_per_million: 0.8 }
     - id: llama-3.3-70b-long
       max_input_tokens: 1000000
 ```
@@ -90,8 +89,8 @@ curl -s http://localhost:8000/chat/health
 `llm.status` is `healthy` when the default model answered a minimal request. Otherwise `llm.error` names the provider
 and model and the cause (for example a connection failure or a rejected key) without the key.
 
-Then chat with the default model in the UI. Token usage appears in the usage summary; the cost is `null` for a model
-without `pricing`.
+Then chat with the default model in the UI. Token usage appears in the usage summary; the cost is always `null` for an
+`openai_compatible` provider (it is never priced, and `pricing` in `models` is rejected).
 
 ## Troubleshooting
 

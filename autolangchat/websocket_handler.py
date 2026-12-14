@@ -702,6 +702,8 @@ class WebSocketChatHandler:
             await self._handle_refresh_session_token(websocket, message_data)
         elif message_type == "skill_catalog":
             await self._handle_skill_catalog(websocket)
+        elif message_type == "model_catalog":
+            await self._handle_model_catalog(websocket, message_data)
         else:
             await self._send_error(websocket, f"Unknown message type: {message_type}")
 
@@ -3687,6 +3689,37 @@ class WebSocketChatHandler:
                 frame["items"] = [entry.model_dump(mode="json") for entry in await self.skill_service.list_catalog()]
             except SkillLoadError as error:
                 frame["error"] = {"code": error.code, "message": error.message}
+        await self._send_message(websocket, frame)
+
+    async def _handle_model_catalog(self, websocket: WebSocket, data: Dict[str, Any]) -> None:
+        """Answer ``model_catalog`` with the configured providers and, for a ``provider_id``, its selectable models.
+
+        The ids in the reply are what a ``model_id`` override (``config_update``) accepts. Only ``id`` and ``label``
+        of a provider are exposed, as everywhere else. An unknown ``provider_id`` gets a ``model_catalog`` frame
+        with an ``error`` and no models; so does an unauthenticated socket when tool auth is required (as for
+        ``skill_catalog``), with no providers either.
+        """
+        session = await self.session_manager.get_session(websocket)
+        if not session:
+            await self._send_error(websocket, "Session not found")
+            return
+
+        frame: Dict[str, Any] = {"type": "model_catalog", "providers": [], "timestamp": datetime.now().isoformat()}
+        authenticated = session.credentials is not None and session.credentials.get_auth_type_string() != "none"
+        if self.config.require_tool_auth and not authenticated:
+            frame["error"] = {"code": "authentication_required", "message": "Authenticate to list models."}
+            await self._send_message(websocket, frame)
+            return
+
+        providers = self.config.get_providers_for_ui()
+        frame["providers"] = providers
+        provider_id = data.get("provider_id")
+        if provider_id is not None:
+            if isinstance(provider_id, str) and provider_id in {provider["id"] for provider in providers}:
+                frame["provider_id"] = provider_id
+                frame["models"] = self.config.get_provider_models_for_ui(provider_id)
+            else:
+                frame["error"] = {"code": "unknown_provider", "message": "That provider is not configured."}
         await self._send_message(websocket, frame)
 
     async def _load_slash_command(

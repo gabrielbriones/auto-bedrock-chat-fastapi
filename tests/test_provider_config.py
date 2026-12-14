@@ -135,7 +135,6 @@ class TestDeclaredModels:
                 "supports_top_p": False,
                 "reasoning": True,
                 "chars_per_token": 3.5,
-                "pricing": {"input_per_million": 0.5, "output_per_million": 1.5},
             },
             {"id": "mistral"},
         ],
@@ -154,7 +153,7 @@ class TestDeclaredModels:
             4096,
         )
         assert (llama.supports_top_p, llama.reasoning, llama.chars_per_token) == (False, True, 3.5)
-        assert llama.pricing.input_per_million == 0.5 and llama.pricing.currency == "USD"
+        assert llama.pricing is None
         assert (mistral.name, mistral.max_input_tokens, mistral.supports_temperature) == ("mistral", None, True)
 
     def test_available_models_default_to_the_declared_ids(self, monkeypatch):
@@ -208,6 +207,99 @@ class TestDeclaredModels:
     def test_bedrock_entries_cannot_declare_models(self):
         with pytest.raises(ConfigurationError, match="models: Extra inputs are not permitted"):
             _parse({**BEDROCK, "models": [{"id": "m"}]})
+
+    def test_openai_compatible_entries_cannot_price_models(self, monkeypatch):
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+        priced = {"id": "llama", "pricing": {"input_per_million": 0.5, "output_per_million": 1.5}}
+        with pytest.raises(ConfigurationError, match=r"models\.0\.pricing: not supported.*always report no cost"):
+            _parse({**COMPAT, "models": [priced]})
+
+
+class TestOpenAICatalog:
+    """``openai`` entries have langchain-openai's catalog, which their ``models:`` extend or override."""
+
+    OPENAI = {"id": "openai", "type": "openai", "credential_ref": "env:XMG_OPENAI_KEY", "default_model": "gpt-4o"}
+
+    @pytest.fixture(autouse=True)
+    def _openai(self, monkeypatch):
+        pytest.importorskip("langchain_openai")
+        monkeypatch.setenv("XMG_OPENAI_KEY", "sk-test")
+        monkeypatch.setenv("XMG_LOCAL_KEY", "s3cret")
+
+    @staticmethod
+    def _provider(entry):
+        from autolangchat.providers.openai import OpenAIProvider
+
+        (config,) = _parse(entry)
+        return config, OpenAIProvider(config)
+
+    def test_the_packaged_catalog_needs_no_declared_models(self):
+        config, provider = self._provider(self.OPENAI)
+
+        assert config.models == () and config.available_models == ()
+        assert {"gpt-4o", "o3"} <= {profile.ref.model_id for profile in provider.list_models()}
+        assert provider.get_profile(ModelRef("openai", "gpt-4o")).max_output_tokens == 16384
+
+    @pytest.mark.parametrize("field", ["default_model", "fallback_model"])
+    def test_a_model_outside_the_catalog_fails_at_startup(self, field):
+        with pytest.raises(ConfigurationError, match=f"{field} 'gpt-4o-typo' is not a recognized OpenAI model"):
+            _parse({**self.OPENAI, field: "gpt-4o-typo"})
+        with pytest.raises(ConfigurationError, match="available_models contains unrecognized.*gpt-4o-typo"):
+            _parse({**self.OPENAI, "available_models": ["gpt-4o", "gpt-4o-typo"]})
+
+    def test_declared_models_override_only_the_fields_they_set_and_add_new_ids(self):
+        entry = {
+            **self.OPENAI,
+            "models": [
+                {
+                    "id": "gpt-4o",
+                    "max_output_tokens": 4096,
+                    "pricing": {"input_per_million": 1, "output_per_million": 2},
+                },
+                {"id": "ft:gpt-4o:acme", "max_input_tokens": 64000},
+            ],
+        }
+        config, provider = self._provider({**entry, "default_model": "ft:gpt-4o:acme"})
+
+        overridden = provider.get_profile(ModelRef("openai", "gpt-4o"))
+        assert overridden.max_output_tokens == 4096 and overridden.pricing.input_per_million == 1
+        assert (overridden.name, overridden.max_input_tokens) == ("GPT-4o", 128000)
+        assert overridden.supports_temperature and overridden.tool_calling
+        added = provider.get_profile(ModelRef("openai", "ft:gpt-4o:acme"))
+        assert (added.family, added.max_input_tokens) == ("openai", 64000)
+        assert config.available_models == ()  # the whole catalog is still offered
+        assert provider.accepts_model(ModelRef("openai", "ft:gpt-4o:acme"))
+        assert not provider.accepts_model(ModelRef("openai", "ft:gpt-4o:typo"))
+
+    def test_declared_prices_reach_the_pricing_table_only_for_openai_entries(self):
+        from autolangchat.usage.pricing import declared_pricing_table
+
+        priced = {"id": "gpt-4o", "pricing": {"input_per_million": 1, "output_per_million": 2}}
+        (config,) = _parse({**self.OPENAI, "models": [priced, {"id": "gpt-4o-mini"}]})
+
+        table = declared_pricing_table([config])
+        assert list(table["openai"]["models"]) == ["openai:gpt-4o"]
+        assert declared_pricing_table([_parse({**COMPAT, "models": [{"id": "llama"}]})[0]]) == {}
+
+    def test_an_empty_family_is_ignored_so_a_declared_price_is_found(self):
+        from autolangchat.usage.pricing import declared_pricing_table
+
+        model = {"id": "gpt-4o", "family": "", "pricing": {"input_per_million": 1, "output_per_million": 2}}
+        added = {"id": "ft:gpt-4o:acme", "family": " ", "pricing": {"input_per_million": 3, "output_per_million": 4}}
+        config, provider = self._provider({**self.OPENAI, "models": [model, added]})
+
+        assert provider.get_profile(ModelRef("openai", "gpt-4o")).family == "openai"
+        assert provider.get_profile(ModelRef("openai", "ft:gpt-4o:acme")).family == "openai"
+        assert set(declared_pricing_table([config])["openai"]["models"]) == {"openai:gpt-4o", "openai:ft:gpt-4o:acme"}
+
+    def test_available_models_narrow_the_catalog(self):
+        config, _provider = self._provider({**self.OPENAI, "available_models": ["gpt-4o", "o3"]})
+        assert config.available_models == ("gpt-4o", "o3")
+
+    def test_a_declared_openai_compatible_catalog_is_strict(self):
+        _config, provider = self._provider(TestDeclaredModels.CATALOG)
+        assert provider.accepts_model(ModelRef("local", "llama"))
+        assert not provider.accepts_model(ModelRef("local", "llama-typo"))
 
 
 class TestHttpConnectionOptions:

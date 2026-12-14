@@ -292,20 +292,26 @@ def test_provider_scoped_price_applies_per_event_in_a_mixed_turn():
     assert estimate_cost(events, _PROVIDER_TABLE).estimated_cost_micros == 4_000_000
 
 
-def _declare_prices(monkeypatch, **pricing):
-    config = ProviderConfig(
-        id="local",
-        type="openai_compatible",
-        models=(
-            ModelProfile(
-                ref=ModelRef("local", "model-a"),
-                family="anthropic",
-                pricing=ModelPricing(**{"input_per_million": 2.0, "output_per_million": 8.0, **pricing}),
-            ),
-            ModelProfile(ref=ModelRef("local", "unpriced"), family="anthropic"),
-        ),
-    )
+def _declare_models(monkeypatch, *profiles, type="openai"):
+    """Install a provider list with one ``local`` provider declaring ``profiles``, as the loader would record them."""
+    model_fields = {
+        profile.ref.model_id: frozenset({"family"} | ({"pricing"} if profile.pricing else set()))
+        for profile in profiles
+    }
+    config = ProviderConfig(id="local", type=type, models=tuple(profiles), model_fields=model_fields)
     monkeypatch.setattr(pricing_module, "active_provider_configs", lambda: [config])
+
+
+def _declare_prices(monkeypatch, **pricing):
+    _declare_models(
+        monkeypatch,
+        ModelProfile(
+            ref=ModelRef("local", "model-a"),
+            family="anthropic",
+            pricing=ModelPricing(**{"input_per_million": 2.0, "output_per_million": 8.0, **pricing}),
+        ),
+        ModelProfile(ref=ModelRef("local", "unpriced"), family="anthropic"),
+    )
 
 
 def test_prices_declared_on_a_provider_model_are_used(monkeypatch):
@@ -344,15 +350,12 @@ def test_a_declared_model_without_pricing_stays_unpriced(monkeypatch):
     assert estimate_cost([_plain_event(provider_id="local", model_id="local:unpriced")]) is None
 
 
-def _declare_models(monkeypatch, *profiles):
-    config = ProviderConfig(id="local", type="openai_compatible", models=tuple(profiles))
-    monkeypatch.setattr(pricing_module, "active_provider_configs", lambda: [config])
-
-
-def test_an_unpriced_declaration_does_not_fall_back_to_packaged_rates(monkeypatch):
+def test_a_compatible_provider_is_not_priced_by_a_packaged_model_with_the_same_id(monkeypatch):
     # The packaged table prices this Bedrock model; a gateway model that happens to share its id is not Bedrock.
     model_id = "anthropic.claude-sonnet-4-5-20250929-v1:0"
-    _declare_models(monkeypatch, ModelProfile(ref=ModelRef("local", model_id), family="anthropic"))
+    _declare_models(
+        monkeypatch, ModelProfile(ref=ModelRef("local", model_id), family="anthropic"), type="openai_compatible"
+    )
     event = _plain_event(provider_id="local", model_id=f"local:{model_id}")
 
     assert estimate_cost([event]) is None
@@ -394,3 +397,84 @@ def test_the_runtime_pricing_table_wins_over_declared_prices(monkeypatch):
 
 
 _PROVIDER_TABLE_RATES = {"input_per_million": 7, "output_per_million": 7, **_ZERO_CACHE}
+
+
+def _provider(monkeypatch, type, *profiles):
+    config = ProviderConfig(
+        id="gw",
+        type=type,
+        models=tuple(profiles),
+        model_fields={p.ref.model_id: frozenset({"pricing"} if p.pricing else ()) for p in profiles},
+    )
+    monkeypatch.setattr(pricing_module, "active_provider_configs", lambda: [config])
+
+
+def _openai_event(model_id="gpt-4o", provider_id="gw", **overrides):
+    values = {
+        "model_family": "openai",
+        "model_id": f"{provider_id}:{model_id}",
+        "provider_id": provider_id,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "input_tokens": 1_000_000,
+        "output_tokens": 0,
+    }
+    return _event(**{**values, **overrides})
+
+
+def test_an_openai_provider_is_priced_from_the_packaged_table(monkeypatch):
+    _provider(monkeypatch, "openai")
+
+    assert estimate_cost([_openai_event()]).estimated_cost_micros == 2_500_000
+    # 1M input tokens of which 400k are cached reads at 1.25, plus 100k output tokens at 10
+    cached = _openai_event(cache_read_tokens=400_000, output_tokens=100_000)
+    assert estimate_cost([cached]).estimated_cost_micros == 600_000 * 2.5 + 400_000 * 1.25 + 100_000 * 10
+
+
+def test_a_long_prompt_uses_the_long_context_rates_of_an_openai_model(monkeypatch):
+    _provider(monkeypatch, "openai")
+
+    assert estimate_cost([_openai_event("gpt-5.5", input_tokens=272_001)]).estimated_cost_micros == 2_720_010
+    assert estimate_cost([_openai_event("gpt-5.5", input_tokens=272_000)]).estimated_cost_micros == 1_360_000
+
+
+def test_an_openai_provider_can_override_the_price_of_a_packaged_model(monkeypatch):
+    priced = ModelProfile(ref=ModelRef("gw", "gpt-4o"), pricing=ModelPricing(1.0, 2.0))
+    unpriced = ModelProfile(ref=ModelRef("gw", "gpt-4o-mini"))
+    _provider(monkeypatch, "openai", priced, unpriced)
+
+    assert estimate_cost([_openai_event()]).estimated_cost_micros == 1_000_000
+    # a model that is only declared (without pricing) keeps its packaged price
+    assert estimate_cost([_openai_event("gpt-4o-mini")]).estimated_cost_micros == 150_000
+
+
+def test_an_openai_compatible_provider_always_reports_no_cost(monkeypatch):
+    _provider(monkeypatch, "openai_compatible")
+    event = _openai_event()
+    explicit = {"models": {"openai:gpt-4o": _PROVIDER_TABLE_RATES}}
+
+    assert estimate_cost([event]) is None
+    assert estimate_cost([event], explicit) is None
+    ledger = UsageLedger("turn-1")
+    ledger.record(purpose="chat", model_family="openai", model_id="gw:gpt-4o", provider_id="gw", input_tokens=5)
+    summary, estimate = summarize_usage(ledger, final=True)
+    assert estimate is None and summary["estimated_cost"] is None
+    # ...while the same id is priced when an openai provider serves it
+    _provider(monkeypatch, "openai")
+    assert estimate_cost([event]) is not None
+
+
+def test_every_packaged_openai_price_is_complete():
+    table = pricing_module._packaged_pricing_table()
+    keys = [key for key in table["models"] if key.startswith("openai:") and not key.startswith("openai:openai.")]
+
+    assert keys
+    for key in keys:
+        event = _openai_event(
+            key.removeprefix("openai:"),
+            provider_id="openai",
+            cache_read_tokens=100_000,
+            cache_write_tokens=100_000,
+            output_tokens=1,
+        )
+        assert estimate_cost([event]) is not None, key
