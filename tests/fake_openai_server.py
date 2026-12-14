@@ -86,6 +86,9 @@ class FakeOpenAIServer:
     def chat_requests(self) -> list[dict[str, Any]]:
         return [request for request in self.requests if request["path"].endswith("/chat/completions")]
 
+    def responses_requests(self) -> list[dict[str, Any]]:
+        return [request for request in self.requests if request["path"].endswith("/responses")]
+
     def _next(self, model: str) -> Reply | Failure:
         for rule in self._rules:
             if rule.model not in (None, model) or rule.remaining == 0:
@@ -166,6 +169,21 @@ class FakeOpenAIServer:
                 return StreamingResponse(_stream(body, step, include_usage), media_type="text/event-stream")
             return _completion(body, step)
 
+        @app.post("/v1/responses")
+        async def responses(request: Request):
+            """The Responses API, which langchain-openai uses for some models (e.g. gpt-6 with tools)."""
+            body = await request.json()
+            self._record(request, body)
+            denied = self._unauthorized(request)
+            if denied is not None:
+                return denied
+            step = self._next(body.get("model", ""))
+            if isinstance(step, Failure):
+                return _error(step)
+            if body.get("stream"):
+                return StreamingResponse(_response_stream(body, step), media_type="text/event-stream")
+            return _response(body, step)
+
         return app
 
 
@@ -242,6 +260,131 @@ def _stream(body: dict[str, Any], reply: Reply, include_usage: bool) -> Iterator
     if include_usage and reply.usage_on_stream and usage is not None:
         yield chunk({}, usage=usage)
     yield "data: [DONE]\n\n"
+
+
+def _response_usage(reply: Reply) -> dict[str, Any] | None:
+    if reply.usage is None:
+        return None
+    return {
+        "input_tokens": reply.usage["prompt_tokens"],
+        "output_tokens": reply.usage["completion_tokens"],
+        "total_tokens": reply.usage["prompt_tokens"] + reply.usage["completion_tokens"],
+        "input_tokens_details": {"cached_tokens": 0},
+        "output_tokens_details": {"reasoning_tokens": 0},
+    }
+
+
+def _response_items(reply: Reply, *, done: bool = True) -> list[dict[str, Any]]:
+    status = "completed" if done else "in_progress"
+    items: list[dict[str, Any]] = []
+    if reply.content or not reply.tool_calls:
+        text = {"type": "output_text", "text": reply.content, "annotations": []}
+        items.append(
+            {
+                "type": "message",
+                "id": "msg_fake",
+                "role": "assistant",
+                "status": status,
+                "content": [text] if done else [],
+            }
+        )
+    for index, call in enumerate(reply.tool_calls):
+        items.append(
+            {
+                "type": "function_call",
+                "id": f"fc_{index}",
+                "call_id": call.get("id", f"call_{index}"),
+                "name": call["name"],
+                "arguments": json.dumps(call.get("arguments", {})) if done else "",
+                "status": status,
+            }
+        )
+    return items
+
+
+def _response_object(body: dict[str, Any], reply: Reply, *, done: bool = True) -> dict[str, Any]:
+    """A Responses API ``response``; a ``length`` finish reason is an incomplete response, as OpenAI reports it."""
+    truncated = done and reply.finish_reason == "length"
+    payload: dict[str, Any] = {
+        "id": "resp_fake",
+        "object": "response",
+        "created_at": 0,
+        "model": reply.model or body.get("model", ""),
+        "status": ("incomplete" if truncated else "completed") if done else "in_progress",
+        "incomplete_details": {"reason": "max_output_tokens"} if truncated else None,
+        "error": None,
+        "output": _response_items(reply, done=done) if done else [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+    }
+    usage = _response_usage(reply)
+    if done and usage is not None:
+        payload["usage"] = usage
+    return payload
+
+
+def _response(body: dict[str, Any], reply: Reply) -> dict[str, Any]:
+    return _response_object(body, reply)
+
+
+def _response_stream(body: dict[str, Any], reply: Reply) -> Iterator[str]:
+    sequence = [0]
+
+    def event(kind: str, **fields: Any) -> str:
+        payload = {"type": kind, "sequence_number": sequence[0], **fields}
+        sequence[0] += 1
+        return f"event: {kind}\ndata: {json.dumps(payload)}\n\n"
+
+    yield event("response.created", response=_response_object(body, reply, done=False))
+    for index, (running, finished) in enumerate(zip(_response_items(reply, done=False), _response_items(reply))):
+        yield event("response.output_item.added", output_index=index, item=running)
+        if finished["type"] == "message":
+            part = {"type": "output_text", "text": "", "annotations": []}
+            yield event(
+                "response.content_part.added", item_id="msg_fake", output_index=index, content_index=0, part=part
+            )
+            for position, word in enumerate(reply.content.split(" ") if reply.content else []):
+                yield event(
+                    "response.output_text.delta",
+                    item_id="msg_fake",
+                    output_index=index,
+                    content_index=0,
+                    delta=word if position == 0 else f" {word}",
+                    logprobs=[],
+                )
+            yield event(
+                "response.output_text.done",
+                item_id="msg_fake",
+                output_index=index,
+                content_index=0,
+                text=reply.content,
+                logprobs=[],
+            )
+            yield event(
+                "response.content_part.done",
+                item_id="msg_fake",
+                output_index=index,
+                content_index=0,
+                part=finished["content"][0],
+            )
+        else:
+            yield event(
+                "response.function_call_arguments.delta",
+                item_id=finished["id"],
+                output_index=index,
+                delta=finished["arguments"],
+            )
+            yield event(
+                "response.function_call_arguments.done",
+                item_id=finished["id"],
+                output_index=index,
+                name=finished["name"],
+                arguments=finished["arguments"],
+            )
+        yield event("response.output_item.done", output_index=index, item=finished)
+    final = _response_object(body, reply)
+    yield event("response.incomplete" if final["status"] == "incomplete" else "response.completed", response=final)
 
 
 def make_tls_files(directory: Path) -> tuple[str, str, str]:

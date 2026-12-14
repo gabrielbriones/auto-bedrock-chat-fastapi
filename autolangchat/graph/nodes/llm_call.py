@@ -315,6 +315,26 @@ def _build_llm(model_id: str, chat_config: Any):
     )
 
 
+def _chunk_text(chunk: Any) -> str:
+    """The text of a streamed chunk: its string content, or the ``text`` blocks of list content.
+
+    The Responses API (which langchain-openai uses for some OpenAI models) streams text as content blocks;
+    reasoning and tool-call blocks carry no answer text and are skipped.
+    """
+    content = chunk.content
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("type") == "text":
+            parts.append(block.get("text", ""))
+    return "".join(parts)
+
+
 async def _invoke_with_streaming(
     llm: Any,
     lc_messages: List[Any],
@@ -332,7 +352,7 @@ async def _invoke_with_streaming(
     chunks = []
     async for chunk in llm.astream(lc_messages):
         chunks.append(chunk)
-        content_so_far = "".join(c.content for c in chunks if isinstance(c.content, str))
+        content_so_far = "".join(_chunk_text(c) for c in chunks)
         if content_so_far:
             try:
                 await on_progress(

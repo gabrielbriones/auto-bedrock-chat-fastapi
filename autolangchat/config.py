@@ -2097,6 +2097,40 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             for family in ordered_families
         ]
 
+    def get_providers_for_ui(self) -> List[Dict[str, Any]]:
+        """``id``, ``label`` and ``default`` of every configured provider, in configuration order."""
+        registry = get_catalog_registry(self)
+        return [{**entry, "default": entry["id"] == registry.default_id} for entry in registry.describe()]
+
+    def get_provider_models_for_ui(self, provider_id: str) -> List[Dict[str, Any]]:
+        """The models a user may select on ``provider_id`` (its catalog), sorted by id.
+
+        This is the catalog a ``model_id`` override is checked against, not just the models the sidebar offers.
+        When startup discovery ran for the provider, the list is narrowed to the ids it serves (unless that would
+        leave nothing, as in :meth:`get_available_models`). ``key`` is the model id as it is written in an override
+        (``provider_id:model_id``, bare for the default provider). Raises ``ConfigurationError`` for an unknown
+        provider.
+        """
+        registry = get_catalog_registry(self)
+        profiles = registry.get(provider_id).list_models()
+        invocable = self._invocable_by_provider.get(provider_id)
+        if invocable:
+            profiles = [p for p in profiles if p.ref.model_id in invocable] or profiles
+        return [
+            {
+                "key": profile.ref.key(registry.default_id),
+                "id": profile.ref.model_id,
+                "name": profile.name,
+                "model_family": model_family_label(profile.family),
+                "tool_calling": profile.tool_calling,
+                "reasoning": profile.reasoning,
+                "supports_temperature": profile.supports_temperature,
+                "max_input_tokens": profile.max_input_tokens,
+                "max_output_tokens": profile.max_output_tokens,
+            }
+            for profile in sorted(profiles, key=lambda profile: profile.ref.model_id)
+        ]
+
     def get_model_display_name(self, model_id: Optional[str] = None) -> str:
         """Display name of the given (or current) model from its provider's profile, e.g. for the
         "Powered by ..." chat header. Falls back to the raw model id when the model has no profile.

@@ -4,8 +4,11 @@ One class serves both provider types; they differ only in configuration: ``opena
 ``base_url``, ``openai`` defaults it to the OpenAI API. Chat models are LangChain ``ChatOpenAI`` instances, from
 the optional ``langchain-openai`` package (``pip install autolangchat[openai]``).
 
-The model catalog is declared inline in the provider entry (``models:``); there is no built-in one. A model that
-is not declared works with the conservative defaults of :meth:`BaseModelProvider.default_profile`.
+The model catalog depends on the type. ``openai`` has a built-in one, the chat models of langchain-openai's profile
+table (:mod:`.openai_profiles`), which the entry's ``models:`` extends (a new id) or overrides (the fields it sets).
+``openai_compatible`` has only what the entry declares in ``models:``; without any, every model id is accepted and
+works with the conservative defaults of :meth:`BaseModelProvider.default_profile`. Whenever there is a catalog, an
+id outside it is rejected, so a typo fails at startup.
 
 The API key (``credential_ref``) and proxy URL never appear in ``repr``, logs or errors raised from here:
 :meth:`OpenAIProvider.redact_error` is the one way to turn an exception from the backend into text.
@@ -14,6 +17,7 @@ The API key (``credential_ref``) and proxy URL never appear in ``repr``, logs or
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import functools
 import importlib.util
 import logging
@@ -43,6 +47,7 @@ from .base import (
     bind_tools,
 )
 from .credentials import resolve_credential
+from .openai_profiles import FAMILY, openai_catalog
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +66,24 @@ _STOP_REASONS = {
     "length": "max_tokens",
     "content_filter": "content_filtered",
 }
+# ``incomplete_details.reason`` of a Responses API response (no ``finish_reason`` there).
+_INCOMPLETE_REASONS = {"max_output_tokens": "max_tokens", "content_filter": "content_filtered"}
+
+
+def _responses_stop_reason(response_metadata: Mapping[str, Any]) -> str | None:
+    """Stop reason of a Responses API response, which langchain-openai uses for some models (e.g. gpt-6 with tools).
+
+    A completed response is ``end_turn`` whether or not it asks for tools: its metadata does not say, and the graph
+    runs tools from the message's tool calls, not from this value.
+    """
+    status = response_metadata.get("status")
+    if status == "completed":
+        return "end_turn"
+    if status == "incomplete":
+        details = response_metadata.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, Mapping) else None
+        return _INCOMPLETE_REASONS.get(reason, reason) if isinstance(reason, str) else None
+    return None
 
 
 def _langchain_openai_installed() -> bool:
@@ -210,6 +233,7 @@ class OpenAIProvider(BaseModelProvider):
         if bundle and not Path(bundle).is_file():
             raise ConfigurationError(f"LLM provider '{config.id}': the file named by REQUESTS_CA_BUNDLE does not exist")
         self._api_key = self._resolve_api_key()
+        self._catalog = self._build_catalog()
 
     def __repr__(self) -> str:
         return f"{type(self).__name__}(id={self.id!r}, type={self.type!r})"
@@ -235,6 +259,8 @@ class OpenAIProvider(BaseModelProvider):
 
     @property
     def catalog_label(self) -> str:
+        if self.type == "openai":
+            return f"OpenAI model (langchain-openai's catalog or the models list of provider '{self.id}')"
         return f"model declared in the models list of provider '{self.id}'"
 
     # -- connection ---------------------------------------------------------------------------------------------
@@ -316,8 +342,24 @@ class OpenAIProvider(BaseModelProvider):
 
     # -- catalog ------------------------------------------------------------------------------------------------
 
+    def _build_catalog(self) -> tuple[ModelProfile, ...]:
+        """``openai``: the packaged catalog with the declared models merged in; ``openai_compatible``: the declared ones."""
+        declared = self._config.models
+        if self.type != "openai":
+            return declared
+        catalog = {profile.ref.model_id: profile for profile in openai_catalog(self.id)}
+        for profile in declared:
+            model_id = profile.ref.model_id
+            packaged = catalog.get(model_id)
+            if packaged is None:
+                catalog[model_id] = profile if profile.family else dataclasses.replace(profile, family=FAMILY)
+                continue
+            fields = self._config.model_fields.get(model_id, frozenset())
+            catalog[model_id] = dataclasses.replace(packaged, **{name: getattr(profile, name) for name in fields})
+        return tuple(sorted(catalog.values(), key=lambda profile: profile.ref.model_id))
+
     def list_models(self) -> list[ModelProfile]:
-        return list(self._config.models)
+        return list(self._catalog)
 
     async def discover_models(self) -> set[str] | None:
         """Ids served by ``GET <base_url>/models``; ``None`` when discovery is off or anything goes wrong."""
@@ -378,7 +420,10 @@ class OpenAIProvider(BaseModelProvider):
         it for usage and pricing only makes sense when the catalog declares it, otherwise the requested id stays.
         """
         finish_reason = response_metadata.get("finish_reason")
-        stop_reason = _STOP_REASONS.get(finish_reason, finish_reason) if isinstance(finish_reason, str) else None
+        if isinstance(finish_reason, str):
+            stop_reason = _STOP_REASONS.get(finish_reason, finish_reason)
+        else:
+            stop_reason = _responses_stop_reason(response_metadata)
         name = response_metadata.get("model_name") or response_metadata.get("model")
         declared = isinstance(name, str) and self.get_profile(ModelRef(self.id, name)) is not None
         return ResponseInfo(model_id=name if declared else None, stop_reason=stop_reason)

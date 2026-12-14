@@ -91,21 +91,23 @@ file change.
 | `headers`                                                         | `openai_compatible`           | no              | Extra request headers. A value written `env:<VAR>` is read from the environment at startup (use it for a key a gateway wants in its own header, e.g. `api-key: env:GATEWAY_API_KEY`); other values are sent as written, so never paste secrets |
 | `verify_ssl`                                                      | `openai_compatible`           | no              | `false` skips TLS verification (not recommended). Which CAs are trusted is the environment's: see [TLS trust](#tls-trust)                                                                                                                      |
 | `proxy`                                                           | `openai`, `openai_compatible` | no              | `http(s)` proxy URL without credentials; `NO_PROXY` exempts the gateway host                                                                                                                                                                   |
-| `organization`                                                    | `openai`                      | no              |                                                                                                                                                                                                                                                |
+| `organization`                                                    | `openai`                      | no              | OpenAI organization id, sent with every request                                                                                                                                                                                                |
 | `timeout`, `max_retries`                                          | `openai`, `openai_compatible` | no              | Request timeout in seconds (overrides the generation read timeout) and SDK retry count                                                                                                                                                         |
-| `models`                                                          | `openai`, `openai_compatible` | no              | Inline model catalog: a list of [model profiles](#model-profiles) (see below)                                                                                                                                                                  |
+| `models`                                                          | `openai`, `openai_compatible` | no              | `openai_compatible`: the model catalog. `openai`: additions to and overrides of the packaged catalog. A list of [model profiles](#model-profiles) (see below)                                                                                  |
 
 Unknown fields are rejected. Every entry's `default_model`, `fallback_model` and `available_models` are checked against
-the catalog of the provider each model belongs to (for Bedrock, the langchain-aws profile table; for the OpenAI types,
-the entry's own `models` list) at startup, not only the default entry's. A `fallback_model` must be a model of the
+the catalog of the provider each model belongs to (for Bedrock, the langchain-aws profile table; for `openai`, the
+langchain-openai profile table plus the entry's `models`; for `openai_compatible`, the entry's own `models` list) at
+startup, not only the default entry's. A model id that is not in its catalog is rejected, so a typo fails at startup. A `fallback_model` must be a model of the
 entry's own provider. An entry whose type has no registered adapter is **unavailable**: startup logs a warning, the
 other providers keep working, and choosing one of its models fails with a clear message.
 
 #### OpenAI-compatible providers
 
-`openai_compatible` (internal gateways, vLLM, LiteLLM, Ollama, ...) and `openai` use one adapter built on
-`langchain-openai`'s `ChatOpenAI`. They differ only in configuration: `openai_compatible` requires `base_url`, `openai`
-defaults it to `https://api.openai.com/v1`. Install the optional extra; startup fails with an install hint when an entry
+`openai_compatible` (internal gateways, vLLM, LiteLLM, Ollama, ...) and `openai` (api.openai.com) use one adapter built
+on `langchain-openai`'s `ChatOpenAI`. They differ in configuration and in where the model catalog comes from:
+`openai_compatible` requires `base_url` and declares its own models, `openai` defaults `base_url` to
+`https://api.openai.com/v1` and has a [built-in catalog](#openai-provider). Install the optional extra; startup fails with an install hint when an entry
 of either type is configured without it:
 
 ```bash
@@ -135,28 +137,25 @@ A complete entry (see also the [gateway guide](openai-compatible-gateway)):
       max_input_tokens: 131072 # the context window: truncation, summarization and artifact limits derive from it
       max_output_tokens: 8192 # max_tokens is clamped to it
       supports_top_p: false # parameters the model rejects are dropped from the request
-      pricing: # per million tokens; without it the cost is null
-        input_per_million: 0.6
-        output_per_million: 0.8
     - id: llama-3.3-70b-long
       max_input_tokens: 1000000
 ```
 
 How these providers behave:
 
-- **Model catalog.** Models are declared inline with the [profile fields](#model-profiles) (`prompt_caching` must stay
-  `false`). When `models` is non-empty, `default_model`, `fallback_model` and `available_models` must all be declared in
-  it. Without `models`, any model id works with the conservative default profile and startup logs a warning naming each
-  undeclared model.
+- **Model catalog.** For `openai_compatible`, models are declared inline with the [profile fields](#model-profiles)
+  (`prompt_caching` must stay `false`). When `models` is non-empty, `default_model`, `fallback_model` and
+  `available_models` must all be declared in it. Without `models`, any model id works with the conservative default
+  profile and startup logs a warning naming each undeclared model. `openai` has a built-in catalog: see
+  [OpenAI provider](#openai-provider).
 - **Requests.** Sampling parameters the profile says the model rejects are dropped and `max_tokens` is clamped to
   `max_output_tokens` (sent as `max_completion_tokens`, which current vLLM, LiteLLM and Ollama accept). Streaming asks for
   usage (`stream_options.include_usage`). No `cachePoint` blocks are sent and there is no inference-profile retry.
 - **Usage and cost.** Input, output and cached token counts are recorded from the backend's `usage`. If a backend still
   omits usage on a stream, or reports only the input or the output count, that call's usage is unknown (not zero)
-  and the turn's cost is `null`, even when other calls of the turn report theirs. Per-model `pricing` is
-  merged into the pricing table under `providers.<id>.models` (see [Token Usage Tracking](token-usage-tracking));
-  entries of an explicit `AUTOCHAT_PRICING_TABLE` win over it. Cached tokens are priced at the input rate unless the
-  pricing sets `cache_read_per_million` / `cache_write_per_million`.
+  and the turn's cost is `null`, even when other calls of the turn report theirs. `openai_compatible` providers always
+  report no cost (`null`, never zero), whatever their model ids, and `pricing` in their `models` is rejected at startup.
+  Prices of the `openai` type are described in [OpenAI provider](#openai-provider).
 - **Stop reason.** `finish_reason` is reported as `end_turn` (`stop`), `tool_use` (`tool_calls`) or `max_tokens`
   (`length`). A response's `model` name is used for usage and pricing only when it is one of the declared models;
   otherwise the requested id is kept.
@@ -168,7 +167,48 @@ How these providers behave:
   startup only checks configuration and the optional dependency.
 - **Not supported.** Embeddings (`KB_EMBEDDING_MODEL` must belong to a Bedrock provider).
 - **Discovery.** With `discovery: true`, the ids from `GET {base_url}/models` filter the offered models of that provider;
-  an empty intersection or any failure leaves the declared list.
+  an empty intersection or any failure leaves the declared list (the whole catalog for `openai`). Ids the backend serves
+  that are not in the catalog are never added.
+
+#### OpenAI provider
+
+A `type: openai` entry talks to api.openai.com (or any endpoint given as `base_url`) and needs no `models:`: its
+catalog is the chat models of the `langchain-openai` profile table, with context window, output cap, tool calling and
+reasoning flag. `credential_ref: env:OPENAI_API_KEY` (or just the `OPENAI_API_KEY` variable) supplies the key.
+
+```yaml
+- id: openai
+  type: openai
+  label: OpenAI
+  credential_ref: env:OPENAI_API_KEY
+  default_model: gpt-4o
+  fallback_model: gpt-4o-mini
+  available_models: [gpt-4o, gpt-4o-mini, o3] # default: every tool-calling model of the catalog
+  discovery: true # GET /v1/models once at startup; offer only the models the key can use
+  models: # optional: override fields of a catalog model, or add one (e.g. a fine-tune)
+    - id: gpt-4o
+      max_output_tokens: 8192 # only the fields written here change
+    - id: ft:gpt-4o:acme::abc123
+      max_input_tokens: 128000
+      pricing: { input_per_million: 3.75, output_per_million: 15 }
+```
+
+- **Catalog.** Entries for a catalog id override only the fields they set; any other id is added (family `openai`).
+  Embedding, image and realtime models are not in the catalog. Model ids are strict: an id that is neither in the
+  catalog nor declared in `models` (a typo, or a model newer than the installed `langchain-openai`) fails at startup.
+- **Requests.** Reasoning models (`o3`, `gpt-5`, ...) get no `temperature` or `top_p`; `max_tokens` is clamped to the
+  model's output cap and sent as `max_completion_tokens`. `langchain-openai` sends some models (the `gpt-6` family with
+  tools, `-pro` and codex models) to OpenAI's Responses API instead of Chat Completions; the adapter handles both: usage,
+  streaming and the stop reason (`status` / `incomplete_details`, so a truncated answer is still `max_tokens`) are
+  recorded the same way.
+- **Cost.** Usage is priced from the packaged pricing table (`pricing.json`, standard-tier rates with the long-context
+  tier above 272K input tokens) for the models it lists. A model without a price reports a `null` cost. A model's
+  `pricing` in `models` overrides the packaged price; an explicit `AUTOCHAT_PRICING_TABLE` wins over both. See
+  [Token Usage Tracking](token-usage-tracking#pricing).
+- **Refreshing the catalog.** The catalog is whatever the installed `langchain-openai` ships, so new OpenAI models
+  appear by upgrading it (`poetry update langchain-openai`; 1.1.0 or newer is required). A test fails when a packaged
+  price names a model the upgraded package no longer lists. Packaged prices are refreshed by editing `pricing.json` and
+  its `pricing_revision`.
 
 ##### TLS trust
 
@@ -279,9 +319,10 @@ default provider. Every id must be in its provider's catalog (see [Model profile
 
 Each provider describes its models with a `ModelProfile`; validation, the settings catalog, truncation
 thresholds, the context budget and artifact/spill limits all read it from the model's own provider. Bedrock
-profiles come from the langchain-aws profile table; the OpenAI types declare theirs inline in the provider entry's
-`models:` list (see [OpenAI-compatible providers](#openai-compatible-providers)), using the field names below plus
-`id`.
+profiles come from the langchain-aws profile table. `openai` profiles come from the langchain-openai profile table
+(see [OpenAI provider](#openai-provider)), which the entry's `models:` list extends or overrides; `openai_compatible`
+declares all of its models in that list (see [OpenAI-compatible providers](#openai-compatible-providers)), using the
+field names below plus `id`.
 
 | Field                  | Meaning                                                                       | Default without a profile           |
 | ---------------------- | ----------------------------------------------------------------------------- | ----------------------------------- |
@@ -295,10 +336,10 @@ profiles come from the langchain-aws profile table; the OpenAI types declare the
 | `reasoning`            | Reasoning model                                                               | `false`                             |
 | `prompt_caching`       | Accepts Converse `cachePoint` blocks (Bedrock only)                           | `false`                             |
 | `chars_per_token`      | Overrides the family's chars/token ratios for every content kind              | none                                |
-| `pricing`              | Price per million input/output tokens                                         | none                                |
+| `pricing`              | Price per million input/output tokens (`openai` only)                         | none                                |
 
-A provider without a catalog accepts any model; a model it has no profile for gets the defaults above, and
-startup logs a warning naming it (the context budget also warns once per model). Token limits must be positive
+A provider without a catalog (`openai_compatible` with no `models`) accepts any model; a model it has no profile for
+gets the defaults above, and startup logs a warning naming it (the context budget also warns once per model). Token limits must be positive
 integers and `chars_per_token` a positive number.
 
 ### Prompt Caching

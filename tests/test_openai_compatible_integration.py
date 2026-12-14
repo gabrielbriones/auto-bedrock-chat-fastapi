@@ -22,6 +22,7 @@ from autolangchat.graph.nodes.llm_call import _build_llm
 from autolangchat.message_preprocessor import MessagePreprocessor
 from autolangchat.providers import ChatModelParams, clear_provider_config_cache, get_provider_registry
 from autolangchat.usage.ledger import UsageLedger
+from autolangchat.usage.pricing import summarize_usage
 from tests.fake_openai_server import Failure, FakeOpenAIServer, Reply, make_tls_files, overflow
 
 KEY = "sk-fake-gateway-key-0123456789"
@@ -183,6 +184,124 @@ class TestChat:
         result, _ = await _run(config, "hi", model="undeclared")
         assert result["messages"][-1]["content"] == "served"
         assert server.chat_requests()[0]["body"]["model"] == "undeclared"
+
+
+class TestOpenAIProvider:
+    """The ``openai`` type with its packaged catalog and prices, served by the fake backend."""
+
+    @pytest.fixture
+    def openai_config(self, server, monkeypatch, tmp_path):
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("GATEWAY_KEY", KEY)
+        monkeypatch.delenv("AUTOCHAT_PROVIDERS_FILE", raising=False)
+        entry = {
+            "id": "oai",
+            "type": "openai",
+            "base_url": server.base_url,
+            "credential_ref": "env:GATEWAY_KEY",
+            "default": True,
+            "default_model": "gpt-4o",
+            "fallback_model": "gpt-4o-mini",
+            "max_retries": 0,
+            "discovery": True,
+        }
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([entry]))
+        clear_provider_config_cache()
+        yield ChatConfig()
+        clear_provider_config_cache()
+
+    @pytest.mark.asyncio
+    async def test_a_standard_model_turn_keeps_sampling_and_records_cost(self, server, openai_config):
+        ledger = UsageLedger("turn-1")
+        server.script(Reply(content="hello", usage={"prompt_tokens": 1000, "completion_tokens": 100}))
+
+        result, _ = await _run(openai_config, "hi", ledger=ledger)
+
+        assert result["messages"][-1]["content"] == "hello"
+        (request,) = server.chat_requests()
+        body = request["body"]
+        assert body["model"] == "gpt-4o" and "temperature" in body and "top_p" in body
+        assert body["max_completion_tokens"] <= 16384
+        summary, estimate = summarize_usage(ledger, final=True)
+        # 1000 input tokens at 2.5 and 100 output tokens at 10, per million
+        assert estimate.estimated_cost_micros == 3500 and summary["estimated_cost"] == 0.0035
+
+    @pytest.mark.asyncio
+    async def test_a_reasoning_model_turn_drops_sampling_and_an_unpriced_model_has_no_cost(self, server, openai_config):
+        ledger = UsageLedger("turn-1")
+        server.script(Reply(content="thought", usage={"prompt_tokens": 1000, "completion_tokens": 100}))
+
+        await _run(openai_config, "hi", ledger=ledger, model="o3")
+
+        (request,) = server.chat_requests()
+        assert request["body"]["model"] == "o3"
+        assert "temperature" not in request["body"] and "top_p" not in request["body"]
+        assert request["body"]["max_completion_tokens"] <= 100000
+        summary, estimate = summarize_usage(ledger, final=True)
+        assert estimate is None and summary["estimated_cost"] is None
+
+    @pytest.mark.asyncio
+    async def test_a_responses_api_model_turn_records_usage_cost_and_stop_reason(self, server, openai_config):
+        # langchain-openai sends gpt-6 models with tools to the Responses API, not to chat completions.
+        openai_config.langchain_tools = [_weather_tool()]
+        ledger = UsageLedger("turn-1")
+        server.script(Reply(content="sunny", usage={"prompt_tokens": 1000, "completion_tokens": 100}))
+
+        result, _ = await _run(openai_config, "hi", ledger=ledger, model="gpt-6-sol", tool_manager=_tool_manager())
+
+        assert result["messages"][-1]["content"] == "sunny"
+        assert server.chat_requests() == []
+        (request,) = server.responses_requests()
+        assert request["body"]["model"] == "gpt-6-sol"
+        assert "temperature" not in request["body"] and "top_p" not in request["body"]
+        assert result["metadata"]["stop_reason"] == "end_turn"
+        assert (result["metadata"]["input_tokens"], result["metadata"]["output_tokens"]) == (1000, 100)
+        _summary, estimate = summarize_usage(ledger, final=True)
+        assert estimate.estimated_cost_micros == 1000 * 2 + 100 * 10
+
+    @pytest.mark.asyncio
+    async def test_a_truncated_responses_api_answer_is_a_max_tokens_stop(self, server, openai_config):
+        openai_config.langchain_tools = [_weather_tool()]
+        server.script(Reply(content="cut off mid", finish_reason="length"))
+
+        result, _ = await _run(openai_config, "write a lot", model="gpt-6-sol", tool_manager=_tool_manager())
+
+        assert result["messages"][-1]["content"] == "cut off mid"
+        assert result["metadata"]["stop_reason"] == "max_tokens"
+
+    @pytest.mark.asyncio
+    async def test_a_streamed_responses_api_turn_runs_tools_and_records_usage(self, server, openai_config):
+        openai_config.langchain_tools = [_weather_tool()]
+        tools = _tool_manager()
+        ledger = UsageLedger("turn-1")
+        server.script(
+            Reply(
+                tool_calls=[{"name": "get_weather", "arguments": {"city": "Paris"}}],
+                usage={"prompt_tokens": 20, "completion_tokens": 10},
+            ),
+            Reply(content="It is sunny in Paris", usage={"prompt_tokens": 30, "completion_tokens": 5}),
+        )
+
+        result, progress = await _run(
+            openai_config, "weather?", stream=True, tool_manager=tools, ledger=ledger, model="gpt-6-sol"
+        )
+
+        assert result["messages"][-1]["content"] == "It is sunny in Paris"
+        tools.execute_tool_calls.assert_awaited_once()
+        assert progress and progress[-1]["message"] == "It is sunny in Paris"
+        assert len(server.responses_requests()) == 2 and server.chat_requests() == []
+        assert [(e.input_tokens, e.output_tokens) for e in ledger.events] == [(20, 10), (30, 5)]
+
+    @pytest.mark.asyncio
+    async def test_discovery_filters_the_packaged_catalog_without_adding_models(self, server, openai_config):
+        server.models = ["gpt-4o", "o3", "my-unlisted-model"]
+        offered = openai_config.get_available_models()
+        assert {"gpt-4o", "gpt-4o-mini", "o3"} <= set(offered)
+
+        discovered = await get_provider_registry(openai_config).get("oai").discover_models()
+        openai_config.set_invocable_model_ids(discovered, "oai")
+
+        assert openai_config.get_available_models() == ["gpt-4o", "o3"]
 
 
 class TestContextOverflow:

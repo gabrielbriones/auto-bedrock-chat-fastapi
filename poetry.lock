@@ -6007,4 +6007,4 @@ sso = ["PyJWT", "passlib"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "0c1123c1729cc150adb713263f6590c988640ef15de794bfe8c00efa0dbc6af2"
+content-hash = "14d9d231c5ec3c44aaf54f811032db2491c20b80c972f3b084dc4e5152b9f998"

@@ -25,6 +25,7 @@ from autolangchat.context_budget import ContextBudget, estimate_message_tokens
 from autolangchat.exceptions import ContextWindowExceededError, ModelInvocationError
 from autolangchat.graph.nodes.llm_call import (
     _build_llm,
+    _chunk_text,
     _from_langchain_message,
     _wrap_model_invocation_error,
     llm_call_node,
@@ -870,3 +871,18 @@ class TestUnexecutedToolCallDetection:
             result = await llm_call_node(_state(), _runnable_config(chat_config))
 
         assert result["messages"][-1]["content"] == "The workload is compute-bound."
+
+
+@pytest.mark.parametrize(
+    "content,text",
+    [
+        ("plain", "plain"),
+        ([{"type": "text", "text": "a", "index": 0}, {"type": "text", "text": "b"}], "ab"),
+        (["x", {"type": "text", "text": "y"}], "xy"),
+        ([{"type": "reasoning_content", "reasoning_content": {"text": "thinking"}}, {"type": "tool_use"}], ""),
+        ([], ""),
+        (None, ""),
+    ],
+)
+def test_streamed_chunk_text_comes_from_string_content_or_text_blocks(content, text):
+    assert _chunk_text(SimpleNamespace(content=content)) == text

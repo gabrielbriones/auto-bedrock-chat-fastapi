@@ -76,14 +76,17 @@ python interactive.py \
 
 Once connected, type any of these commands:
 
-| Command     | Description                   |
-| ----------- | ----------------------------- |
-| `<message>` | Send a chat message           |
-| `/history`  | Retrieve conversation history |
-| `/clear`    | Clear conversation history    |
-| `/ping`     | Test connection               |
-| `/logout`   | Log out                       |
-| `/quit`     | Disconnect and exit           |
+| Command                      | Description                                                                  |
+| ---------------------------- | ---------------------------------------------------------------------------- |
+| `<message>`                  | Send a chat message                                                          |
+| `/history`                   | Retrieve conversation history                                                |
+| `/clear`                     | Clear conversation history                                                   |
+| `/model [provider_id:]model` | Switch the model/provider for this session (no argument: the server default) |
+| `/providers`                 | List the configured providers                                                |
+| `/models <provider_id>`      | List the models selectable on a provider, as written after `/model`          |
+| `/ping`                      | Test connection                                                              |
+| `/logout`                    | Log out                                                                      |
+| `/quit`                      | Disconnect and exit                                                          |
 
 ---
 
@@ -212,9 +215,13 @@ running turn (`turn_started` and its frames so far) so the client can follow it.
 { "type": "clear_history" }
 { "type": "logout" }
 { "type": "skill_catalog" }
+{ "type": "model_catalog" }
+{ "type": "model_catalog", "provider_id": "openai" }
 ```
 
-`skill_catalog` asks for the enabled skills; the reply is a [`skill_catalog`](#skill_catalog) frame.
+`skill_catalog` asks for the enabled skills; the reply is a [`skill_catalog`](#skill_catalog) frame. `model_catalog`
+asks for the configured providers and, with a `provider_id`, the models selectable on that provider; the reply is a
+[`model_catalog`](#model_catalog) frame.
 
 **Conversation management** (only when [conversation persistence](conversation-persistence) is enabled and the session is authenticated — see that page for the full protocol, auth model, and REST equivalent):
 
@@ -373,6 +380,25 @@ only sees the SSO cookie or `Authorization` / `X-API-Key` headers).
 A refusal carries `error` and no items: `authentication_required` (tool auth is required and the session has not
 authenticated) or `skills_unavailable` (no skill store, or reading it failed). It is never a `skill_error`, which
 refuses a chat message.
+
+#### `model_catalog`
+
+The reply to a `model_catalog` request: every configured provider (`id`, `label`, `default`) and, when the request
+named a `provider_id`, that provider's selectable models. Each model's `key` is what a `model_id` override
+(`config_update`, or `/model` in the example client) accepts: `provider_id:model_id`, bare for the default provider.
+The list is the provider's model catalog (for `openai`, the langchain-openai models plus the entry's `models`), narrowed
+to the ids the provider serves when its startup discovery ran; it can be longer than the models the settings sidebar
+offers. Only a provider's `id` and `label` are exposed.
+
+```json
+{ "type": "model_catalog", "providers": [{ "id": "bedrock", "label": "Amazon Bedrock", "default": true }, { "id": "openai", "label": "OpenAI", "default": false }], "timestamp": "2026-01-01T10:00:00" }
+{ "type": "model_catalog", "providers": [], "provider_id": "openai", "models": [{ "key": "openai:gpt-4o", "id": "gpt-4o", "name": "GPT-4o", "model_family": "OpenAI", "tool_calling": true, "reasoning": false, "supports_temperature": true, "max_input_tokens": 128000, "max_output_tokens": 16384 }], "timestamp": "2026-01-01T10:00:00" }
+{ "type": "model_catalog", "providers": [], "error": { "code": "unknown_provider", "message": "That provider is not configured." }, "timestamp": "2026-01-01T10:00:00" }
+```
+
+An unknown `provider_id` gets an `error` and no `models`. When tool auth is required and the socket has not
+authenticated, the frame carries `error.code` `authentication_required` and no providers or models, as for
+[`skill_catalog`](#skill_catalog).
 
 #### `usage_updated`
 

@@ -125,17 +125,18 @@ See [Skills](skills) for the model, limits, configuration and API.
 
 Every LLM client is built by a provider adapter, never by the calling code. `autolangchat/providers/` holds:
 
-| Piece                 | Role                                                                                                               |
-| --------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `ModelRef`            | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider           |
-| `ModelProfile`        | Provider-neutral description of one model: limits, capabilities, model family, chars/token override, pricing       |
-| `ModelProvider`       | Adapter protocol (below)                                                                                           |
-| `ProviderRegistry`    | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                |
-| `loader.py`           | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s |
-| `credentials.py`      | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                         |
-| `bedrock.py`          | `BedrockProvider`: Amazon Bedrock through `ChatBedrockConverse`; supports embeddings                               |
-| `openai.py`           | `OpenAIProvider` for the `openai` and `openai_compatible` types, on `langchain-openai` (optional `openai` extra)   |
-| `bedrock_profiles.py` | The only importer of `langchain_aws.data._profiles` (the Bedrock profile table)                                    |
+| Piece                 | Role                                                                                                                |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `ModelRef`            | `(provider_id, model_id)`; string form `provider_id:model_id`. A bare id belongs to the default provider            |
+| `ModelProfile`        | Provider-neutral description of one model: limits, capabilities, model family, chars/token override, pricing        |
+| `ModelProvider`       | Adapter protocol (below)                                                                                            |
+| `ProviderRegistry`    | Providers by id, the default provider, and `id`/`label` (the only provider data exposed to callers)                 |
+| `loader.py`           | Loads and validates the provider list from `AUTOCHAT_PROVIDERS_FILE` / `AUTOCHAT_PROVIDERS` into `ProviderConfig`s  |
+| `credentials.py`      | Resolves a provider's `credential_ref`: `ambient` or `env:<VAR>` (`secret_ref` is planned)                          |
+| `bedrock.py`          | `BedrockProvider`: Amazon Bedrock through `ChatBedrockConverse`; supports embeddings                                |
+| `openai.py`           | `OpenAIProvider` for the `openai` and `openai_compatible` types, on `langchain-openai` (optional `openai` extra)    |
+| `bedrock_profiles.py` | The only importer of `langchain_aws.data._profiles` (the Bedrock profile table)                                     |
+| `openai_profiles.py`  | The only importer of `langchain_openai.data._profiles`; maps its chat models to `ModelProfile`s (the `openai` type) |
 
 Callers go through the registry: the chat graph (`_build_llm`, including the summarizer), the conversation
 titler, the `/chat/health` probe, the feedback synthesizer, the KB embeddings client, model discovery and
@@ -174,8 +175,13 @@ never receive them.
 
 ### The OpenAI adapter
 
-`OpenAIProvider` builds `ChatOpenAI` clients for both OpenAI types; the types differ only in configuration
-(`base_url` is required for `openai_compatible`). Its model catalog is the entry's inline `models` list. It sends only the
+`OpenAIProvider` builds `ChatOpenAI` clients for both OpenAI types; the types differ in configuration (`base_url` is
+required for `openai_compatible`) and in the model catalog. The `openai` catalog is the chat models of
+langchain-openai's profile table (read only by `openai_profiles.py`, which maps them to `ModelProfile`s), with the
+entry's `models` merged in by id (a declared field overrides, a new id is added); the `openai_compatible` catalog is the
+entry's `models` list alone. Model ids are strict whenever a catalog exists. Only `openai` providers are priced
+(packaged prices, [Token Usage Tracking](token-usage-tracking.md#pricing)); `openai_compatible` cost is always `null`. It
+sends only the
 parameters a model's profile accepts, clamps `max_tokens`, requests usage on streams, and maps `finish_reason` to the
 stop reasons the graph keys on. Context-overflow errors are recognized by code and by the usual OpenAI, vLLM and LiteLLM
 wordings, so the emergency re-truncation and the same-provider fallback model work as for Bedrock. TLS, proxy, header,
