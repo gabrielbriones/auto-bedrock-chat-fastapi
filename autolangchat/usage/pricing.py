@@ -71,7 +71,7 @@ def declared_pricing_table(configs: Iterable[ProviderConfig]) -> Dict[str, Dict[
             if pricing is None:
                 continue
             model_id = profile.ref.model_id
-            family = profile.family if "family" in config.model_fields.get(model_id, ()) else "openai"
+            family = profile.family or "openai"
             declared.setdefault(config.id, {"models": {}})["models"][f"{family}:{model_id}"] = {
                 "input_per_million": pricing.input_per_million,
                 "output_per_million": pricing.output_per_million,

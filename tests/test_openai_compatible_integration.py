@@ -227,6 +227,20 @@ class TestOpenAIProvider:
         assert estimate.estimated_cost_micros == 3500 and summary["estimated_cost"] == 0.0035
 
     @pytest.mark.asyncio
+    async def test_an_openai_snapshot_answer_is_priced_as_the_requested_model(self, server, openai_config):
+        ledger = UsageLedger("turn-1")
+        server.script(
+            Reply(content="hello", usage={"prompt_tokens": 1000, "completion_tokens": 100}, model="gpt-4o-2024-08-06")
+        )
+
+        await _run(openai_config, "hi", ledger=ledger)
+
+        (event,) = ledger.events
+        assert event.model_id.endswith("gpt-4o")
+        _summary, estimate = summarize_usage(ledger, final=True)
+        assert estimate.estimated_cost_micros == 3500
+
+    @pytest.mark.asyncio
     async def test_a_reasoning_model_turn_drops_sampling_and_an_unpriced_model_has_no_cost(self, server, openai_config):
         ledger = UsageLedger("turn-1")
         server.script(Reply(content="thought", usage={"prompt_tokens": 1000, "completion_tokens": 100}))

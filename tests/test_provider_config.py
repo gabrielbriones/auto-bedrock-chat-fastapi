@@ -281,6 +281,17 @@ class TestOpenAICatalog:
         assert list(table["openai"]["models"]) == ["openai:gpt-4o"]
         assert declared_pricing_table([_parse({**COMPAT, "models": [{"id": "llama"}]})[0]]) == {}
 
+    def test_an_empty_family_is_ignored_so_a_declared_price_is_found(self):
+        from autolangchat.usage.pricing import declared_pricing_table
+
+        model = {"id": "gpt-4o", "family": "", "pricing": {"input_per_million": 1, "output_per_million": 2}}
+        added = {"id": "ft:gpt-4o:acme", "family": " ", "pricing": {"input_per_million": 3, "output_per_million": 4}}
+        config, provider = self._provider({**self.OPENAI, "models": [model, added]})
+
+        assert provider.get_profile(ModelRef("openai", "gpt-4o")).family == "openai"
+        assert provider.get_profile(ModelRef("openai", "ft:gpt-4o:acme")).family == "openai"
+        assert set(declared_pricing_table([config])["openai"]["models"]) == {"openai:gpt-4o", "openai:ft:gpt-4o:acme"}
+
     def test_available_models_narrow_the_catalog(self):
         config, _provider = self._provider({**self.OPENAI, "available_models": ["gpt-4o", "o3"]})
         assert config.available_models == ("gpt-4o", "o3")

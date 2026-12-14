@@ -203,8 +203,9 @@ reasoning flag. `credential_ref: env:OPENAI_API_KEY` (or just the `OPENAI_API_KE
   recorded the same way.
 - **Cost.** Usage is priced from the packaged pricing table (`pricing.json`, standard-tier rates with the long-context
   tier above 272K input tokens) for the models it lists. A model without a price reports a `null` cost. A model's
-  `pricing` in `models` overrides the packaged price; an explicit `AUTOCHAT_PRICING_TABLE` wins over both. See
-  [Token Usage Tracking](token-usage-tracking#pricing).
+  `pricing` in `models` overrides the packaged price; an explicit `AUTOCHAT_PRICING_TABLE` wins over both. OpenAI
+  answers an alias such as `gpt-4o` with a dated snapshot name (`gpt-4o-2024-08-06`); usage and prices stay keyed by
+  the model you selected, so the alias's price applies. See [Token Usage Tracking](token-usage-tracking#pricing).
 - **Refreshing the catalog.** The catalog is whatever the installed `langchain-openai` ships, so new OpenAI models
   appear by upgrading it (`poetry update langchain-openai`; 1.1.0 or newer is required). A test fails when a packaged
   price names a model the upgraded package no longer lists. Packaged prices are refreshed by editing `pricing.json` and

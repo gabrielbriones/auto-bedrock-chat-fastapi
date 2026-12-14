@@ -510,10 +510,34 @@ class TestResponseInfo:
             ({"status": "incomplete", "incomplete_details": {"reason": "other"}}, "other"),
             ({"status": "incomplete"}, None),
             ({"status": "failed"}, None),
+            # newer langchain-openai releases copy the status into finish_reason and add a normalized reason
+            ({"status": "completed", "finish_reason": "completed"}, "end_turn"),
+            (
+                {
+                    "status": "incomplete",
+                    "finish_reason": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                },
+                "max_tokens",
+            ),
+            (
+                {"status": "completed", "finish_reason": "completed", "normalized_finish_reason": "tool_call"},
+                "tool_use",
+            ),
+            ({"finish_reason": "length", "normalized_finish_reason": "length"}, "max_tokens"),
+            ({"finish_reason": "stop", "normalized_finish_reason": "other"}, "end_turn"),
         ],
     )
     def test_responses_api_status_becomes_a_converse_stop_reason(self, metadata, stop_reason):
         assert _provider().response_info(self.REF, metadata).stop_reason == stop_reason
+
+    def test_an_openai_provider_keeps_the_requested_id_when_openai_answers_with_a_snapshot(self):
+        provider = _provider(id="oai", type="openai", base_url=None, models=())
+        ref = ModelRef("oai", "gpt-4o")
+
+        # the snapshot is in the catalog, but usage and prices are keyed by the model the administrator chose
+        assert provider.get_profile(ModelRef("oai", "gpt-4o-2024-08-06")) is not None
+        assert provider.response_info(ref, {"model_name": "gpt-4o-2024-08-06"}).model_id is None
 
     def test_the_response_model_is_used_only_when_declared(self):
         provider = _provider()

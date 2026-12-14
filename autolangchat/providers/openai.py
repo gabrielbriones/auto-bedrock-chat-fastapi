@@ -68,6 +68,28 @@ _STOP_REASONS = {
 }
 # ``incomplete_details.reason`` of a Responses API response (no ``finish_reason`` there).
 _INCOMPLETE_REASONS = {"max_output_tokens": "max_tokens", "content_filter": "content_filtered"}
+# ``normalized_finish_reason`` that newer langchain-openai releases add to chat and Responses API messages alike.
+_NORMALIZED_STOP_REASONS = {
+    "stop": "end_turn",
+    "tool_call": "tool_use",
+    "length": "max_tokens",
+    "content_filter": "content_filtered",
+}
+
+
+def _stop_reason(response_metadata: Mapping[str, Any]) -> str | None:
+    """The response's stop reason in Converse's vocabulary, whichever API and langchain-openai release produced it.
+
+    Newer releases normalize it; otherwise a Responses API response (it has a ``status``, and newer releases copy
+    that into ``finish_reason``) is read from ``status``, and a chat completion from ``finish_reason``.
+    """
+    normalized = response_metadata.get("normalized_finish_reason")
+    if isinstance(normalized, str) and normalized in _NORMALIZED_STOP_REASONS:
+        return _NORMALIZED_STOP_REASONS[normalized]
+    if "status" in response_metadata:
+        return _responses_stop_reason(response_metadata)
+    finish_reason = response_metadata.get("finish_reason")
+    return _STOP_REASONS.get(finish_reason, finish_reason) if isinstance(finish_reason, str) else None
 
 
 def _responses_stop_reason(response_metadata: Mapping[str, Any]) -> str | None:
@@ -414,18 +436,18 @@ class OpenAIProvider(BaseModelProvider):
         return False
 
     def response_info(self, ref: ModelRef, response_metadata: Mapping[str, Any]) -> ResponseInfo:
-        """``finish_reason`` as a Converse stop reason, and ``model_name`` when it names a model of this provider.
+        """The stop reason as a Converse stop reason, and the response's model name when it can be trusted.
 
-        A gateway may answer with a different name than the one requested (a dated snapshot, a routed alias); using
-        it for usage and pricing only makes sense when the catalog declares it, otherwise the requested id stays.
+        An ``openai`` provider always keeps the requested id: OpenAI answers an alias such as ``gpt-4o`` with a dated
+        snapshot (``gpt-4o-2024-08-06``), and usage and prices are keyed by the model the administrator chose. An
+        ``openai_compatible`` gateway may answer with a different name (a dated snapshot, a routed alias); that is
+        used for usage and pricing only when the entry declares it, otherwise the requested id stays.
         """
-        finish_reason = response_metadata.get("finish_reason")
-        if isinstance(finish_reason, str):
-            stop_reason = _STOP_REASONS.get(finish_reason, finish_reason)
-        else:
-            stop_reason = _responses_stop_reason(response_metadata)
+        stop_reason = _stop_reason(response_metadata)
         name = response_metadata.get("model_name") or response_metadata.get("model")
-        declared = isinstance(name, str) and self.get_profile(ModelRef(self.id, name)) is not None
+        declared = (
+            self.type != "openai" and isinstance(name, str) and self.get_profile(ModelRef(self.id, name)) is not None
+        )
         return ResponseInfo(model_id=name if declared else None, stop_reason=stop_reason)
 
     def normalize_usage(self, usage_metadata: Any) -> dict[str, int]:

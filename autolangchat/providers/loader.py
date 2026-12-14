@@ -116,6 +116,11 @@ class _ModelEntry(BaseModel):
             raise ValueError("must not be blank")
         return value
 
+    @field_validator("family")
+    @classmethod
+    def _stripped_family(cls, value: str) -> str:
+        return value.strip()
+
     @field_validator("prompt_caching")
     @classmethod
     def _no_prompt_caching(cls, value: bool) -> bool:
@@ -272,7 +277,10 @@ def _parse_entry(raw: Any, position: int) -> ProviderConfig:
     )
     headers, secret_headers = _split_headers(entry.id, getattr(entry, "headers", {}))
     models = tuple(_model_profile(entry.id, model) for model in getattr(entry, "models", []))
-    model_fields = {model.id: frozenset(model.model_fields_set - {"id"}) for model in getattr(entry, "models", [])}
+    model_fields = {
+        model.id: frozenset(model.model_fields_set - {"id"} - (set() if model.family.strip() else {"family"}))
+        for model in getattr(entry, "models", [])
+    }
     # The declared catalog of an openai_compatible entry is its whole catalog, so it is what is offered unless
     # narrowed. An openai entry's declared models only add to or override the packaged catalog, so without
     # ``available_models`` its whole catalog is offered.
