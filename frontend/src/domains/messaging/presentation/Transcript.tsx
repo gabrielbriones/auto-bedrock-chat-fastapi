@@ -5,7 +5,7 @@ import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
 import type { TranscriptEntry } from '@/domains/messaging/domain/transcript'
 import { JumpToLatestButton } from '@/domains/messaging/presentation/JumpToLatestButton'
-import { MessageBubble } from '@/domains/messaging/presentation/MessageBubble'
+import { MessageBubble, type AnswerPresentation } from '@/domains/messaging/presentation/MessageBubble'
 import { VirtualEntries } from '@/domains/messaging/presentation/VirtualEntries'
 import { WelcomeState } from '@/domains/messaging/presentation/WelcomeState'
 import { useStickToBottom } from '@/domains/messaging/presentation/useStickToBottom'
@@ -45,14 +45,19 @@ export type TranscriptProps = {
   readonly welcome: string
   readonly presetArea?: ReactNode
   readonly renderFeedback?: (messageId: MessageId) => ReactNode
+  readonly answers?: AnswerPresentation | undefined
 }
 
 // FR-MSG-028. The container itself is not a live region: it would announce the whole transcript on
 // mount and every snapshot after it — and, once virtualised, announce scrolling as if it were new
 // content. The single throttled region below is the only thing that speaks.
-export function Transcript({ entries, welcome, presetArea, renderFeedback }: TranscriptProps) {
+export function Transcript({ entries, welcome, presetArea, renderFeedback, answers }: TranscriptProps) {
   const { stuck, unread, jumpToLatest, contentRef } = useStickToBottom(entries, entries.length)
   const announcement = useThrottledValue(announcementFor(entries), ANNOUNCE_INTERVAL_MS)
+  const decorations = {
+    ...(renderFeedback === undefined ? {} : { renderFeedback }),
+    ...(answers === undefined ? {} : { answers }),
+  }
 
   return (
     <section ref={contentRef} aria-label={COPY.label} className="mx-auto flex w-full max-w-[58rem] flex-1 flex-col gap-4 px-3 py-4 sm:px-4">
@@ -65,18 +70,9 @@ export function Transcript({ entries, welcome, presetArea, renderFeedback }: Tra
       ) : null}
 
       {entries.length > VIRTUALISE_ABOVE ? (
-        <VirtualEntries
-          entries={entries}
-          {...(renderFeedback === undefined ? {} : { renderFeedback })}
-        />
+        <VirtualEntries entries={entries} {...decorations} />
       ) : (
-        entries.map((entry) => (
-          <MessageBubble
-            entry={entry}
-            key={entry.key}
-            {...(renderFeedback === undefined ? {} : { renderFeedback })}
-          />
-        ))
+        entries.map((entry) => <MessageBubble entry={entry} key={entry.key} {...decorations} />)
       )}
 
       {awaitingFirstFrame(entries) ? (

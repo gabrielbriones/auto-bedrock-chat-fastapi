@@ -288,6 +288,7 @@ class TestChatConfigWithANonBedrockDefault:
             "name": "Qwen3 Coder",
             "model_family": "Acme",
             "supports_temperature": False,
+            "max_input_tokens": 32_768,
             "max_output_tokens": 4_096,
         }
         assert entries[f"bedrock:{SONNET}"]["name"] == get_model_profile(SONNET)["name"]

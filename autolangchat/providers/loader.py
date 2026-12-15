@@ -59,6 +59,8 @@ class _Entry(BaseModel):
     default_model: str = Field(min_length=1)
     fallback_model: str | None = None
     available_models: list[str] = Field(default_factory=list)
+    # Served on our own hardware: the chat UI shows no cost and its models always run with the default settings.
+    local_inference: bool = False
 
     @field_validator("id")
     @classmethod

@@ -14,6 +14,7 @@ const session = (overrides: Partial<SessionUsage> = {}): SessionUsage => ({
   unpricedAnswers: 0,
   answers: 4,
   pending: false,
+  costHidden: false,
   context: { usedTokens: 126_000, maxTokens: 1_000_000 },
   ...overrides,
 })
@@ -21,6 +22,16 @@ const session = (overrides: Partial<SessionUsage> = {}): SessionUsage => ({
 const trigger = () => screen.getByRole('button', { name: /^Conversation usage/ })
 
 describe('SessionUsageSummary', () => {
+  // XMGPLAT-12426
+  it('shows only tokens when every answer came from a local-inference provider', async () => {
+    const user = userEvent.setup()
+    render(<SessionUsageSummary usage={session({ estimatedCost: null, currency: null, costHidden: true })} />)
+
+    expect(trigger().getAttribute('aria-label')).not.toMatch(/price|estimate/i)
+    await user.hover(trigger())
+    expect(await screen.findByRole('dialog')).not.toHaveTextContent(/price|estimate/i)
+  })
+
   it('renders nothing before any answer reported usage', () => {
     const { container } = render(<SessionUsageSummary usage={null} />)
 

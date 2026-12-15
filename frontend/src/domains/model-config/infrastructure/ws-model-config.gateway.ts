@@ -4,6 +4,7 @@ import type { SendResult, SocketClient, Unsubscribe } from '@/shared/ws/socket-c
 import type {
   ConfigUpdatedEvent,
   ConfigurationGateway,
+  ConfigurationUpdate,
 } from '@/domains/model-config/application/ports'
 import {
   isOverrideKey,
@@ -54,7 +55,7 @@ export class WsModelConfigGateway implements ConfigurationGateway {
     this.#frames = frames
   }
 
-  update(overrides: Readonly<Partial<Record<OverrideKey, OverrideValue>>>): SendResult {
+  update(overrides: ConfigurationUpdate): SendResult {
     return this.#write({ type: 'config_update', config_overrides: overrides, override_mode: 'session' })
   }
 

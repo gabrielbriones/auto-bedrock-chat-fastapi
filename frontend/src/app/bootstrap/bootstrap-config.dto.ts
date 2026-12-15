@@ -23,12 +23,16 @@ const availableModelSchema = z
     name: z.string(),
     model_family: z.string(),
     supports_temperature: z.boolean(),
-    max_output_tokens: z.number(),
+    // Older backends omit it; null when the model's profile does not say.
+    max_input_tokens: z.number().nullable().default(null),
+    // Null when the model's profile is unknown (e.g. a custom OpenAI-compatible model).
+    max_output_tokens: z.number().nullable(),
   })
-  .transform(({ model_family, supports_temperature, max_output_tokens, ...rest }) => ({
+  .transform(({ model_family, supports_temperature, max_input_tokens, max_output_tokens, ...rest }) => ({
     ...rest,
     modelFamily: model_family,
     supportsTemperature: supports_temperature,
+    maxInputTokens: max_input_tokens,
     maxOutputTokens: max_output_tokens,
   }));
 
@@ -38,6 +42,11 @@ const availableModelGroupSchema = z
     models: z.array(availableModelSchema),
   })
   .transform(({ model_family, models }) => ({ modelFamily: model_family, models }));
+
+// Only `id`, `label` and `local_inference` are kept: any other provider detail is stripped, never stored or rendered.
+const providerSchema = z
+  .object({ id: z.string().min(1), label: z.string().min(1), local_inference: z.boolean().default(false) })
+  .transform(({ local_inference, ...rest }) => ({ ...rest, localInference: local_inference }));
 
 const bootstrapConfigSchema = z.object({
   websocketUrl: z.string(),
@@ -73,6 +82,10 @@ const bootstrapConfigSchema = z.object({
   allowedDynamicOverrides: z.array(z.string()).nullable(),
   availableModels: z.array(availableModelSchema),
   availableModelGroups: z.array(availableModelGroupSchema),
+  // Older backends omit the provider catalog: their single provider stays unnamed.
+  providers: z.array(providerSchema).default([]),
+  defaultProvider: z.string().nullable().default(null),
+  providerModels: z.record(z.string(), z.array(availableModelSchema)).default({}),
   overrideDefaults: z.record(z.string(), z.unknown()),
   uiTitle: z.string(),
   appTitle: z.string(),

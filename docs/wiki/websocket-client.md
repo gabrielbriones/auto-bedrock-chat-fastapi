@@ -268,10 +268,13 @@ used. The **conversation titler** uses `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID` wh
 cheap model can title every conversation), else the turn's own model.
 Admin feedback synthesis keeps using the default provider.
 
-The chat UI's bootstrap (`GET {chat}/config`) lists what can be selected: `providers` (`[{id, label}]`, in
-configuration order, available providers only), `defaultProvider` (id) and `providerModels`
-(`{provider id: [{id, name, model_family, supports_temperature, max_output_tokens}]}`, model ids as accepted by
-`model_id`). No other provider detail (type, URL, region, headers, credentials) is ever sent.
+The chat UI's bootstrap (`GET {chat}/config`) lists what can be selected: `providers` (`[{id, label, local_inference}]`,
+in configuration order, available providers only), `defaultProvider` (id) and `providerModels`
+(`{provider id: [{id, name, model_family, supports_temperature, max_input_tokens, max_output_tokens}]}`, model ids as
+accepted by `model_id`). No other provider detail (type, URL, region, headers, credentials) is ever sent.
+
+A turn on a `local_inference` provider runs with the default settings: session overrides other than `provider` and
+`model_id` stay stored (they apply again after switching back) but are ignored for that turn.
 
 **Conversation management** (only when [conversation persistence](conversation-persistence) is enabled and the session is authenticated — see that page for the full protocol, auth model, and REST equivalent):
 

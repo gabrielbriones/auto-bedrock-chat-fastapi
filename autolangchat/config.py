@@ -181,6 +181,7 @@ def _model_ui_entry(model_id: str, registry: ProviderRegistry) -> Dict[str, Any]
         "name": profile.name if profile else model_id,
         "model_family": get_model_family(model_id, registry),
         "supports_temperature": profile.supports_temperature if profile else True,
+        "max_input_tokens": profile.max_input_tokens if profile else None,
         "max_output_tokens": profile.max_output_tokens if profile else None,
     }
 
@@ -2084,7 +2085,7 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
     def get_provider_catalog_for_ui(self) -> Dict[str, Any]:
         """The providers a user can select and the model catalog of each, for the chat UI.
 
-        A provider is exposed only as ``{"id", "label"}`` (never its type, URL,
+        A provider is exposed only as ``{"id", "label", "local_inference"}`` (never its type, URL,
         region or credentials), in configuration order; providers whose type has
         no adapter are left out. The default provider offers
         ``get_available_models_for_ui()``; any other provider its entry's
@@ -2094,7 +2095,11 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
         """
         registry = get_catalog_registry(self)
         configs = {config.id: config for config in active_provider_configs()}
-        providers = [entry for entry in registry.describe() if getattr(registry.get(entry["id"]), "available", True)]
+        providers = [
+            {**entry, "local_inference": bool(configs.get(entry["id"]) and configs[entry["id"]].local_inference)}
+            for entry in registry.describe()
+            if getattr(registry.get(entry["id"]), "available", True)
+        ]
         provider_models: Dict[str, List[Dict[str, Any]]] = {}
         for entry in providers:
             provider_id = entry["id"]

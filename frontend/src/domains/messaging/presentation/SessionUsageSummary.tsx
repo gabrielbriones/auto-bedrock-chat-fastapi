@@ -27,7 +27,7 @@ const estimateText = (usage: SessionUsage): string =>
 
 const accessibleText = (usage: SessionUsage): string =>
   COPY.read([
-    estimateText(usage),
+    ...(usage.costHidden ? [] : [estimateText(usage)]),
     USAGE_COPY.readTokens(exact(usage.tokens.input), exact(usage.tokens.output)),
     ...(usage.context === null
       ? []
@@ -99,7 +99,7 @@ export function SessionUsageSummary({ usage }: { readonly usage: SessionUsage | 
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="w-auto min-w-64 gap-2 text-xs">
         <p className="border-b border-border pb-2 text-sm font-medium">{COPY.title}</p>
-        <p className="text-sm">{estimateText(usage)}</p>
+        {usage.costHidden ? null : <p className="text-sm">{estimateText(usage)}</p>}
         <dl className="space-y-1">
           <Row label={USAGE_COPY.total} value={USAGE_COPY.inOut(exact(usage.tokens.input), exact(usage.tokens.output))} />
           <Row label={USAGE_COPY.cacheRead} value={exact(usage.tokens.cacheRead)} />

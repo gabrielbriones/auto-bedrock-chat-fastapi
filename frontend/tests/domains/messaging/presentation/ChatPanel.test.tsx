@@ -75,7 +75,7 @@ const renderPanel = (
         citations: [],
         truncated: false,
         usage: null,
-        configuredModel: { id: 'claude', name: 'Claude' },
+        configuredModel: { id: 'claude', name: 'Claude', providerId: null },
       })
     },
     typing(text: string) {

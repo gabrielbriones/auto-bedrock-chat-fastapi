@@ -212,11 +212,12 @@ describe('ServerFrameSchema', () => {
         total_tool_calls: 0,
         preprocessing_applied: false,
         rejected_overrides: ["provider 'nope' is not a configured provider; the provider and model selection was not applied"],
+        provider_id: 'bedrock',
       },
       conversation_id: 'conversation-1',
     }
 
-    bus.receive(JSON.stringify({ ...frame, metadata: { ...frame.metadata, provider_id: 'bedrock' } }))
+    bus.receive(JSON.stringify(frame))
 
     expect(bus.invalidFrameCount('ai_response')).toBe(0)
     expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)

@@ -28,6 +28,7 @@ const metadataSchema = z
     timestamp: z.string().min(1).optional(),
     model_id: z.string(),
     model_name: z.string(),
+    provider_id: z.string().optional(),
     tool_call_rounds: z.number(),
     total_tool_calls: z.number(),
     preprocessing_applied: z.boolean(),

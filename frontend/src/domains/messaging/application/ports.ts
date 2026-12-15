@@ -28,7 +28,7 @@ export type MessagingEvent =
       readonly citations: readonly KbCitation[]
       readonly truncated: boolean
       readonly usage: TurnUsage | null
-      readonly configuredModel: { readonly id: string; readonly name: string }
+      readonly configuredModel: { readonly id: string; readonly name: string; readonly providerId: string | null }
     }
   /** The final usage of an answer that arrived with `final: false`, matched by its message id. */
   | { readonly kind: 'usage-updated'; readonly messageId: string; readonly usage: TurnUsage }

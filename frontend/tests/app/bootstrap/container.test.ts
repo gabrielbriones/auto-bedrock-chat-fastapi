@@ -36,6 +36,35 @@ describe('createContainer', () => {
     expect(container.logger).toBeDefined()
   })
 
+  // XMGPLAT-12426
+  it('builds the model catalog provider > family > model from the bootstrap providers', () => {
+    const bootstrap = chatBootstrap()
+    const container = createContainer(
+      {
+        ...bootstrap,
+        providers: [
+          { id: 'bedrock', label: 'Amazon Bedrock', localInference: false },
+          { id: 'local', label: 'Local models', localInference: true },
+        ],
+        defaultProvider: 'bedrock',
+        providerModels: {
+          local: [{ id: 'local:qwen3', name: 'Qwen 3', modelFamily: 'Qwen', supportsTemperature: true, maxInputTokens: null, maxOutputTokens: null }],
+        },
+      },
+      { logger: fakeLogger },
+    )
+
+    const { catalog } = container.modelConfig.getSnapshot().profile
+    expect(catalog.providers).toEqual([
+      { id: 'bedrock', label: 'Amazon Bedrock', localInference: false },
+      { id: 'local', label: 'Local models', localInference: true },
+    ])
+    expect(catalog.families.map((family) => [family.providerId, family.modelFamily])).toEqual([
+      ['bedrock', 'Anthropic'],
+      ['local', 'Qwen'],
+    ])
+  })
+
   // FR-CONV-002: the contexts never import each other, so this seam is the only place "New chat"
   // can reach the transcript.
   it('clears the transcript when a new conversation is started', () => {

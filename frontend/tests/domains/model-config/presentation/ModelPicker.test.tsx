@@ -1,9 +1,10 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, expect, it, jest } from '@jest/globals'
 
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu'
 import { buildModelCatalog } from '@/domains/model-config/domain/model-catalog'
+import { providerCatalog, withProviders } from '@/domains/model-config/domain/provider-catalog'
 import { ModelPicker } from '@/domains/model-config/presentation/ModelPicker'
 
 const catalog = buildModelCatalog(
@@ -123,5 +124,19 @@ describe('ModelPicker', () => {
     await user.click(screen.getByRole('button', { name: 'Claude' }))
     expect(await screen.findByRole('menuitem', { name: 'Model settings…' })).toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'openai' })).toBeNull()
+  })
+
+  it('heads a provider-scoped catalog with its provider: provider > family > model (XMGPLAT-12426)', async () => {
+    const user = userEvent.setup({ pointerEventsCheck: 0 })
+    const scoped = providerCatalog(
+      withProviders(catalog, [{ id: 'bedrock', label: 'Amazon Bedrock' }, { id: 'local', label: 'Local' }], 'bedrock', {}),
+      'bedrock',
+    )
+    render(<ModelPicker catalog={scoped} selectedModelId="claude" onSelect={jest.fn()} />)
+
+    await user.click(screen.getByRole('button', { name: 'Claude' }))
+
+    const group = await screen.findByRole('group', { name: 'Amazon Bedrock' })
+    expect(within(group).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['anthropic', 'openai'])
   })
 })

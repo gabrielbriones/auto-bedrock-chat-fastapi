@@ -286,19 +286,26 @@ def test_config_route_never_leaks_credentials_or_secrets():
     assert "fake-secret-key" not in str(body)
 
 
-def test_config_route_lists_providers_by_id_and_label_only(monkeypatch):
+def test_config_route_lists_providers_by_id_label_and_local_inference_only(monkeypatch):
     for _ in _install_providers(monkeypatch):
         body = TestClient(_make_bare_plugin(_make_config()).app).get("/chat/config").json()
 
     assert body["providers"] == [
-        {"id": "bedrock", "label": "Amazon Bedrock"},
-        {"id": "local", "label": "Local gateway"},
+        {"id": "bedrock", "label": "Amazon Bedrock", "local_inference": False},
+        {"id": "local", "label": "Local gateway", "local_inference": False},
     ]
     assert body["defaultProvider"] == "bedrock"
     assert [model["id"] for model in body["providerModels"]["local"]] == ["local:qwen3-coder", "local:qwen3-small"]
     assert body["providerModels"]["bedrock"] == body["availableModels"]
     for model in body["providerModels"]["local"]:
-        assert set(model) == {"id", "name", "model_family", "supports_temperature", "max_output_tokens"}
+        assert set(model) == {
+            "id",
+            "name",
+            "model_family",
+            "supports_temperature",
+            "max_input_tokens",
+            "max_output_tokens",
+        }
     text = str(body)
     for detail in ("gateway.internal", "tenant-7", LOCAL_KEY, "openai_compatible", "us-east-1", "credential"):
         assert detail not in text

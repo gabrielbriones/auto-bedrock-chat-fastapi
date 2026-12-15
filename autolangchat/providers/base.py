@@ -247,6 +247,7 @@ class ProviderConfig:
     default_model: str = ""
     fallback_model: str | None = None
     available_models: tuple[str, ...] = ()
+    local_inference: bool = False
     # Bedrock
     region: str | None = None
     default_region: str | None = None

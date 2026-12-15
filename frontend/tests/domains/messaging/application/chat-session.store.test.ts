@@ -87,7 +87,7 @@ const answered = (text: string, usage: TurnUsage | null = null): MessagingEvent 
   citations: [],
   truncated: false,
   usage,
-  configuredModel: { id: 'model-1', name: 'Model 1' },
+  configuredModel: { id: 'model-1', name: 'Model 1', providerId: null },
 })
 
 const usageOf = (input: number, final: boolean): TurnUsage => ({
@@ -105,7 +105,7 @@ describe('ChatSessionStore', () => {
 
     emit(answered('response'))
 
-    expect(store.getSnapshot().configuredModel).toEqual({ id: 'model-1', name: 'Model 1' })
+    expect(store.getSnapshot().configuredModel).toEqual({ id: 'model-1', name: 'Model 1', providerId: null })
   })
 
   describe('per-message usage', () => {

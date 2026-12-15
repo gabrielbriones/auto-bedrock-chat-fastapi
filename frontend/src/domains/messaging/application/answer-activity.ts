@@ -8,6 +8,7 @@ export const answeredActivity = (event: Extract<MessagingEvent, { kind: 'answere
   citations: event.citations,
   truncated: event.truncated,
   usage: event.usage,
+  ...(event.configuredModel.id === '' ? {} : { model: event.configuredModel }),
 })
 
 // `usage_updated` settles an answer after its turn resolved, so it patches rather than transitions.

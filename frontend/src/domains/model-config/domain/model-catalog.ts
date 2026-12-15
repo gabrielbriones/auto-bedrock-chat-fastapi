@@ -1,14 +1,28 @@
 import type { ModelDescriptor } from '@/domains/model-config/domain/model-descriptor'
 
+/** A selectable LLM provider. Only its id, display label and local-inference flag reach the browser. */
+export type ProviderOption = {
+  readonly id: string
+  readonly label: string
+  /** Served on our own hardware: no cost is shown and its models keep the default settings. */
+  readonly localInference?: boolean
+}
+
 export type ModelFamily = {
   readonly modelFamily: string
   readonly models: readonly ModelDescriptor[]
+  /** The provider serving these models; absent when the server names no providers. */
+  readonly providerId?: string
 }
 
+// Grouped provider > family > model: `families` lists each provider's families in `providers` order.
 export type ModelCatalog = {
   readonly families: readonly ModelFamily[]
   /** The server's `default_region`: the inference-profile prefix bare ids resolve to. */
   readonly defaultRegion?: string | null
+  /** In configuration order; empty or absent when the server names no providers. */
+  readonly providers?: readonly ProviderOption[]
+  readonly defaultProviderId?: string | null
 }
 
 // Parity fallback name for a model with no model family at all (blank string) — SPEC-014 §2 FR-CFG-003.

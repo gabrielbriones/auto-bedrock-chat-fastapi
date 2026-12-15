@@ -71,7 +71,7 @@ const renderAt = (path: string, permission: SystemNotificationPermission = 'gran
         citations: [],
         truncated: false,
         usage: null,
-        configuredModel: { id: 'm', name: 'M' },
+        configuredModel: { id: 'm', name: 'M', providerId: null },
       })
     })
   }

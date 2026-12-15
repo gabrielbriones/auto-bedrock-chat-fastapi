@@ -9,7 +9,7 @@ import type {
   MessagingEvent,
   MessagingGateway,
 } from '@/domains/messaging/application/ports'
-import type { KbCitation, ToolCall, ToolResult, TurnActivity, TurnUsage } from '@/domains/messaging/domain/turn'
+import type { AnswerModel, KbCitation, ToolCall, ToolResult, TurnActivity, TurnUsage } from '@/domains/messaging/domain/turn'
 import { createTokenCount } from '@/domains/telemetry/domain/public'
 import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
@@ -98,6 +98,25 @@ const historyUsage = (metadata: Record<string, unknown>): TurnUsage | null => {
   return parsed.success ? turnUsage(parsed.data) : null
 }
 
+// A stored answer keeps the id of the model that wrote it (a canonical key naming its provider).
+const historyModel = (metadata: Record<string, unknown>): AnswerModel | null =>
+  typeof metadata.model_id === 'string' && metadata.model_id !== ''
+    ? {
+        id: metadata.model_id,
+        name: null,
+        providerId: typeof metadata.provider_id === 'string' && metadata.provider_id !== '' ? metadata.provider_id : null,
+      }
+    : null
+
+// The tool rounds behind a stored answer plus what it says about itself; null when there is nothing to show.
+const historyActivity = (pending: TurnActivity, metadata: Record<string, unknown>): TurnActivity | null => {
+  const usage = historyUsage(metadata)
+  const model = historyModel(metadata)
+  return usage !== null || model !== null || hasActivity(pending)
+    ? { ...pending, usage, ...(model === null ? {} : { model }) }
+    : null
+}
+
 // The checkpoint is the graph's raw message list: the system prompt, then per turn a user message,
 // zero or more `assistant`(tool_calls) / `tool`(results) pairs, and the answering assistant message.
 // Only user and assistant text is transcript content (as the legacy client also rendered); tool rounds
@@ -137,14 +156,12 @@ const historyMessages = (
 
         // XMGPLAT-11977: a turn the server closed as interrupted shows as a notice, not its tool round.
         const interrupted = message.metadata.interrupted === true
-        const usage = interrupted ? null : historyUsage(message.metadata)
-        const keepActivity = !interrupted && (usage !== null || hasActivity(pending))
         loaded.push({
           id: message.message_id ?? null,
           role: 'assistant',
           text: interrupted ? '' : message.content,
           at,
-          activity: keepActivity ? { ...pending, usage } : null,
+          activity: interrupted ? null : historyActivity(pending, message.metadata),
           ...(interrupted ? { interrupted } : {}),
         })
         pending = emptyActivity()
@@ -259,6 +276,7 @@ const toMessagingEvent = (frame: ServerFrame): MessagingEvent | null => {
             configuredModel: {
               id: frame.metadata?.model_id ?? '',
               name: frame.metadata?.model_name ?? frame.metadata?.model_id ?? '',
+              providerId: frame.metadata?.provider_id ?? null,
             },
           }
     case 'error':
