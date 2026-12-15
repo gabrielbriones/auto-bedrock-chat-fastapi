@@ -36,6 +36,7 @@ import { ModelConfigStore } from '@/domains/model-config/application/model-confi
 import type { ConfigurationGateway } from '@/domains/model-config/application/ports'
 import { toConfigurationProfile } from '@/domains/model-config/domain/configuration-profile'
 import { buildModelCatalog } from '@/domains/model-config/domain/model-catalog'
+import { withProviders } from '@/domains/model-config/domain/provider-catalog'
 import { WsModelConfigGateway } from '@/domains/model-config/infrastructure/ws-model-config.gateway'
 import { FeedbackStore } from '@/domains/feedback/application/feedback.store'
 import type { FeedbackGateway, SubmittedFeedbackLog } from '@/domains/feedback/application/ports'
@@ -258,7 +259,12 @@ const createModelConfig = (
   notifications: NotificationPort,
 ) => {
   const configurationGateway = new WsModelConfigGateway(socket, messageBus)
-  const catalog = buildModelCatalog(bootstrap.availableModels, bootstrap.availableModelGroups, bootstrap.defaultRegion)
+  const catalog = withProviders(
+    buildModelCatalog(bootstrap.availableModels, bootstrap.availableModelGroups, bootstrap.defaultRegion),
+    bootstrap.providers,
+    bootstrap.defaultProvider,
+    bootstrap.providerModels,
+  )
   const modelConfig = new ModelConfigStore({
     profile: toConfigurationProfile(
       { model_id: bootstrap.modelId, ...bootstrap.overrideDefaults },

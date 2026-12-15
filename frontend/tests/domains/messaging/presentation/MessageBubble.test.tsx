@@ -7,8 +7,8 @@ import { Instant } from '@/shared/kernel/instant'
 import { messageId } from '@/shared/kernel/branded'
 import { isOk } from '@/shared/kernel/result'
 import type { TranscriptEntry } from '@/domains/messaging/domain/transcript'
-import type { TurnUsage } from '@/domains/messaging/domain/turn'
-import { MessageBubble } from '@/domains/messaging/presentation/MessageBubble'
+import type { AnswerModel, TurnUsage } from '@/domains/messaging/domain/turn'
+import { MessageBubble, type AnswerPresentation, type AnswerSource } from '@/domains/messaging/presentation/MessageBubble'
 import { createTokenCount } from '@/domains/telemetry/domain/public'
 
 const atResult = Instant.fromEpochMilliseconds(0)
@@ -421,6 +421,57 @@ describe('MessageBubble', () => {
       const results = await axe(container)
 
       expect(results.violations.map((violation) => violation.id)).toEqual([])
+    })
+  })
+
+  // XMGPLAT-12426
+  describe('answer source', () => {
+    const answered = (usage: TurnUsage | null, model?: AnswerModel) =>
+      entry({
+        message: { id: messageId('m-1'), role: 'assistant', raw: 'Answer', at, seq: 1 },
+        activity: { toolCalls: [], toolResults: [], citations: [], truncated: false, usage, ...(model === undefined ? {} : { model }) },
+      })
+    const renderSource = (source: AnswerSource) => (
+      <span data-testid="source">{`${source.name ?? source.id}|${source.providerId ?? '-'}|${String(source.unpriced)}`}</span>
+    )
+    const answers: AnswerPresentation = { renderSource, hidesCost: () => false }
+    const localAnswers: AnswerPresentation = { renderSource, hidesCost: (model) => model.providerId === 'local' }
+    const QWEN: AnswerModel = { id: 'local:qwen3', name: 'Qwen 3', providerId: 'local' }
+    const unpricedUsage: TurnUsage = {
+      tokens: createTokenCount(10, 5), byPurpose: [], estimatedCost: null, currency: null, final: true, context: null,
+    }
+
+    it('hands the answering model and provider to the renderer, flagging an unpriced answer', () => {
+      render(<MessageBubble entry={answered(unpricedUsage, QWEN)} answers={answers} />)
+
+      expect(screen.getByTestId('source')).toHaveTextContent('Qwen 3|local|true')
+      expect(screen.getByRole('button', { name: /^Token usage/ })).toBeInTheDocument()
+    })
+
+    it('does not flag an answer without usage as unpriced', () => {
+      render(<MessageBubble entry={answered(null, QWEN)} answers={answers} />)
+
+      expect(screen.getByTestId('source')).toHaveTextContent('Qwen 3|local|false')
+    })
+
+    it('renders no source when the server named no model', () => {
+      render(<MessageBubble entry={answered(unpricedUsage)} answers={answers} />)
+
+      expect(screen.queryByTestId('source')).not.toBeInTheDocument()
+    })
+
+    it('shows no cost at all for a local-inference answer, only its tokens', async () => {
+      const user = userEvent.setup()
+      render(<MessageBubble entry={answered(unpricedUsage, QWEN)} answers={localAnswers} />)
+
+      expect(screen.getByTestId('source')).toHaveTextContent('Qwen 3|local|false')
+      const label = screen.getByRole('button', { name: /^Token usage/ })
+      expect(label.getAttribute('aria-label')).not.toMatch(/price|estimate/i)
+
+      await user.hover(label)
+      const tooltip = await screen.findByRole('dialog')
+      expect(tooltip).toHaveTextContent('Total10 in / 5 out')
+      expect(tooltip).not.toHaveTextContent(/price|estimate/i)
     })
   })
 })

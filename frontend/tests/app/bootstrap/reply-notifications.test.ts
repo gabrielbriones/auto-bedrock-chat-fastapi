@@ -60,7 +60,7 @@ const harness = (activeId: ConversationId | null) => {
       citations: [],
       truncated: false,
       usage: null,
-      configuredModel: { id: 'm', name: 'M' },
+      configuredModel: { id: 'm', name: 'M', providerId: null },
     })
   }
 

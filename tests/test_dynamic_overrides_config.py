@@ -28,6 +28,12 @@ def _load_config(**env_overrides):
         return cfg_mod.ChatConfig()
 
 
+def _without_input_limit(models):
+    """UI entries minus ``max_input_tokens``, which follows the installed profile table."""
+    assert all("max_input_tokens" in model for model in models)
+    return [{key: value for key, value in model.items() if key != "max_input_tokens"} for model in models]
+
+
 class TestDynamicOverrideConfigFields:
     """New ChatConfig fields default and read correctly from env vars."""
 
@@ -204,7 +210,7 @@ class TestModelProfileRestriction:
         config = _load_config(
             **provider_env(available_models=["us.anthropic.claude-sonnet-5", "us.anthropic.claude-opus-4-8"])
         )
-        ui_models = config.get_available_models_for_ui()
+        ui_models = _without_input_limit(config.get_available_models_for_ui())
 
         assert {
             "id": "us.anthropic.claude-sonnet-5",
@@ -226,7 +232,7 @@ class TestModelProfileRestriction:
         models above -- confirms supports_temperature actually varies per model
         rather than being a constant."""
         config = _load_config(**provider_env(available_models=["openai.gpt-oss-120b-1:0"]))
-        ui_models = config.get_available_models_for_ui()
+        ui_models = _without_input_limit(config.get_available_models_for_ui())
 
         assert {
             "id": "openai.gpt-oss-120b-1:0",

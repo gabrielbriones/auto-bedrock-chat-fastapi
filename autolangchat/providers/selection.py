@@ -164,6 +164,12 @@ def scoped_model(configured: str | None, turn_model_id: str) -> str:
     return turn_model_id
 
 
+def is_local_inference(model_id: Any) -> bool:
+    """Whether ``model_id``'s provider is marked ``local_inference`` (its turns ignore setting overrides)."""
+    config = _configs().get(provider_of(model_id))
+    return bool(config and config.local_inference)
+
+
 def fallback_model_for(chat_config: Any) -> str | None:
     """Fallback model of the turn's provider, or ``None``; never a model of another provider.
 

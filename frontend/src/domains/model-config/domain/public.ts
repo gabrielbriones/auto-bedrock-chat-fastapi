@@ -14,7 +14,9 @@ export {
   modelDisplayName,
   type ModelCatalog,
   type ModelFamily,
+  type ProviderOption,
 } from '@/domains/model-config/domain/model-catalog'
+export { isLocalInference, providerLabel, providerOf } from '@/domains/model-config/domain/provider-catalog'
 export {
   effective,
   isAllowed,
@@ -23,6 +25,7 @@ export {
 } from '@/domains/model-config/domain/configuration-profile'
 export {
   effectiveModelId,
+  effectiveProviderId,
   resolveEffectiveModel,
   resolveModel,
 } from '@/domains/model-config/domain/effective-model'

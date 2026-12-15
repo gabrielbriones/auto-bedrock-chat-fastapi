@@ -6,7 +6,7 @@ import { isOk } from '@/shared/kernel/result'
 import { createMessage, type MessageRole } from '@/domains/messaging/domain/message'
 import { sessionUsage } from '@/domains/messaging/domain/session-usage'
 import type { TranscriptEntry } from '@/domains/messaging/domain/transcript'
-import type { TurnUsage } from '@/domains/messaging/domain/turn'
+import { NO_ACTIVITY, type AnswerModel, type TurnUsage } from '@/domains/messaging/domain/turn'
 import { createTokenCount } from '@/domains/telemetry/domain/public'
 
 const epoch = Instant.fromEpochMilliseconds(0)
@@ -100,6 +100,31 @@ describe('sessionUsage', () => {
     expect(sessionUsage([entry(older, 'assistant', 1), interrupted, transient])?.context).toEqual({
       usedTokens: 110,
       maxTokens: 1_000,
+    })
+  })
+
+  // XMGPLAT-12426
+  describe('local-inference answers', () => {
+    const fromModel = (value: TurnUsage, providerId: string, seq: number): TranscriptEntry => {
+      const base = entry(value, 'assistant', seq)
+      return { ...base, activity: { ...(base.activity ?? NO_ACTIVITY), model: { id: `${providerId}:m`, name: null, providerId } } }
+    }
+    const hidesCost = (model: AnswerModel) => model.providerId === 'local'
+
+    it('count toward tokens but are neither priced nor unpriced', () => {
+      const result = sessionUsage(
+        [fromModel(usage(), 'bedrock', 1), fromModel(usage({ estimatedCost: null, currency: null }), 'local', 2)],
+        hidesCost,
+      )
+
+      expect(result).toMatchObject({ estimatedCost: 0.01, unpricedAnswers: 0, answers: 2, costHidden: false })
+      expect(result?.tokens.input).toBe(2_000)
+    })
+
+    it('hide the cost when every answer is one', () => {
+      const result = sessionUsage([fromModel(usage({ estimatedCost: null, currency: null }), 'local', 1)], hidesCost)
+
+      expect(result).toMatchObject({ estimatedCost: null, unpricedAnswers: 0, costHidden: true })
     })
   })
 })

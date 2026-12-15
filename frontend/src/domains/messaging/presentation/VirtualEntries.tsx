@@ -6,7 +6,7 @@ import { shellScrollContainer } from '@/components/ui/composed/scroll-container'
 import type { MessageId } from '@/shared/kernel/branded'
 
 import type { TranscriptEntry } from '@/domains/messaging/domain/transcript'
-import { MessageBubble } from '@/domains/messaging/presentation/MessageBubble'
+import { MessageBubble, type AnswerPresentation } from '@/domains/messaging/presentation/MessageBubble'
 
 // A first guess only: every row is measured once it mounts, which is what keeps the scrollbar and
 // therefore the scroll position stable as rows of real height replace estimates.
@@ -16,12 +16,13 @@ const OVERSCAN_ROWS = 8
 export type VirtualEntriesProps = {
   readonly entries: readonly TranscriptEntry[]
   readonly renderFeedback?: (messageId: MessageId) => ReactNode
+  readonly answers?: AnswerPresentation
 }
 
 // NFR-PERF-005: a long transcript keeps a bounded number of bubbles in the DOM. It virtualises
 // against the shell's <main> rather than a scroller of its own (FR-DS-008), so `scrollMargin`
 // accounts for whatever the shell renders above the list.
-export function VirtualEntries({ entries, renderFeedback }: VirtualEntriesProps) {
+export function VirtualEntries({ entries, renderFeedback, answers }: VirtualEntriesProps) {
   const anchor = useRef<HTMLDivElement>(null)
 
   // TanStack Virtual owns its own memoisation, so the React Compiler skipping this component is
@@ -54,6 +55,7 @@ export function VirtualEntries({ entries, renderFeedback }: VirtualEntriesProps)
             <MessageBubble
               entry={entry}
               {...(renderFeedback === undefined ? {} : { renderFeedback })}
+              {...(answers === undefined ? {} : { answers })}
             />
           </div>
         )

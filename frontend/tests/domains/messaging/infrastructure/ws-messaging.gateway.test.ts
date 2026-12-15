@@ -121,9 +121,26 @@ describe('WsMessagingGateway', () => {
         citations: [],
         truncated: false,
         usage: null,
-        configuredModel: { id: 'claude', name: 'Claude' },
+        configuredModel: { id: 'claude', name: 'Claude', providerId: null },
       },
     ])
+  })
+
+  it('carries the provider that served an answer (XMGPLAT-12426)', () => {
+    const { emit, events } = createHarness()
+
+    emit(answer({
+      metadata: {
+        model_id: 'local:qwen3',
+        model_name: 'Qwen 3',
+        provider_id: 'local',
+        tool_call_rounds: 0,
+        total_tool_calls: 0,
+        preprocessing_applied: false,
+      },
+    }))
+
+    expect(events[0]).toMatchObject({ kind: 'answered', configuredModel: { id: 'local:qwen3', name: 'Qwen 3', providerId: 'local' } })
   })
 
   describe('per-message usage', () => {
@@ -277,6 +294,33 @@ describe('WsMessagingGateway', () => {
           { id: 'm-4', activity: null },
         ],
       })
+    })
+  })
+
+  it('keeps the model a loaded answer names, and its provider when stored (XMGPLAT-12426)', () => {
+    const { emit, events } = createHarness()
+    const stored = (id: string, metadata: Record<string, unknown>) => ({
+      message_id: id, role: 'assistant', content: 'Done.', timestamp: TIMESTAMP, tool_calls: [], tool_results: [], metadata,
+    })
+
+    emit({
+      type: 'conversation_loaded',
+      timestamp: TIMESTAMP,
+      conversation_id: 'c-2',
+      conversation: {},
+      messages: [
+        stored('m-1', { model_id: 'local:qwen3' }),
+        stored('m-2', { model_id: 'us.anthropic.claude-sonnet-5', provider_id: 'bedrock' }),
+        stored('m-3', { model_id: '' }),
+      ],
+    })
+
+    expect(events[0]).toMatchObject({
+      messages: [
+        { id: 'm-1', activity: { usage: null, model: { id: 'local:qwen3', name: null, providerId: null } } },
+        { id: 'm-2', activity: { model: { id: 'us.anthropic.claude-sonnet-5', name: null, providerId: 'bedrock' } } },
+        { id: 'm-3', activity: null },
+      ],
     })
   })
 

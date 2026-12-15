@@ -10,7 +10,10 @@ import { PendingTurnNotice } from '@/domains/conversation/presentation/PendingTu
 import { UnknownConversation } from '@/domains/conversation/presentation/UnknownConversation'
 import type { ComposerCommands } from '@/domains/messaging/presentation/useSlashCommandMenu'
 import { ChatPanel } from '@/domains/messaging/presentation/ChatPanel'
+import type { AnswerPresentation } from '@/domains/messaging/presentation/MessageBubble'
 import { FeedbackControls } from '@/domains/feedback/presentation/FeedbackControls'
+import { isLocalInference, providerOf } from '@/domains/model-config/domain/public'
+import { AnswerModelLabel } from '@/domains/model-config/presentation/AnswerModelLabel'
 import { ComposerModelPicker } from '@/domains/model-config/presentation/ComposerModelPicker'
 
 // A preset button chooses its skill in the composer: the draft becomes `/<name> `, whose fields take the ids.
@@ -28,6 +31,21 @@ const usePresetSkillDraft = (commands: ComposerCommands | undefined, deepLink: S
   return { skill, acknowledgeDraft, draftRequest: deepLink.draftRequest ?? presetDraft }
 }
 
+// The catalog never changes after bootstrap, so neither does this object (`MessageBubble` is memoised on it).
+const useAnswerPresentation = (): AnswerPresentation => {
+  const { catalog } = useContainerStore('modelConfig').profile
+
+  return useMemo(
+    () => ({
+      renderSource: (source) => (
+        <AnswerModelLabel modelId={source.id} modelName={source.name} providerId={source.providerId} unpriced={source.unpriced} />
+      ),
+      hidesCost: (model) => isLocalInference(catalog, model.providerId ?? providerOf(catalog, model.id)),
+    }),
+    [catalog],
+  )
+}
+
 export type ConversationViewProps = {
   /** Null at `/chat/ui`, which is a new, unsaved conversation (FR-CONV-011). */
   readonly conversationId: ConversationId | null
@@ -42,6 +60,7 @@ export function ConversationView({ conversationId }: ConversationViewProps) {
   const { pendingTurn, unknownId } = useContainerStore('conversations')
   const { configuredModel } = useContainerStore('chatSession')
   const commands = useSkillCommands()
+  const answers = useAnswerPresentation()
   const navigate = useNavigate()
 
   useConversationRoute(conversationId)
@@ -90,6 +109,7 @@ export function ConversationView({ conversationId }: ConversationViewProps) {
         onDraftRequestApplied={preset.acknowledgeDraft}
         composerToolbar={bootstrap.enableConfigSidebar ? <ComposerModelPicker configuredModel={configuredModel} /> : undefined}
         {...(renderFeedback === undefined ? {} : { renderFeedback })}
+        answers={answers}
       />
     </div>
   )

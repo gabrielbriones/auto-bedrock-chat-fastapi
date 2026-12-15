@@ -3,5 +3,8 @@ export type ModelDescriptor = {
   readonly name: string
   readonly modelFamily: string
   readonly supportsTemperature: boolean
-  readonly maxOutputTokens: number
+  /** Null or absent when unknown. */
+  readonly maxInputTokens?: number | null
+  /** Null when unknown: the max tokens field then keeps its own ceiling. */
+  readonly maxOutputTokens: number | null
 }

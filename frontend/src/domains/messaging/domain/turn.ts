@@ -69,6 +69,15 @@ export type TurnUsage = {
   readonly context: ContextFill | null
 }
 
+/** The model that wrote an answer, as the server reported it. */
+export type AnswerModel = {
+  readonly id: string
+  /** The server's display name; null for loaded history, whose metadata carries only the id. */
+  readonly name: string | null
+  /** Null when the server did not say (loaded history): the id's provider prefix tells then. */
+  readonly providerId: string | null
+}
+
 export type TurnActivity = {
   readonly toolCalls: readonly ToolCall[]
   readonly toolResults: readonly ToolResult[]
@@ -79,6 +88,8 @@ export type TurnActivity = {
   readonly toolDurationsMs?: Readonly<Record<string, number>>
   /** Null when the server reported none (older servers, failed turns). */
   readonly usage: TurnUsage | null
+  /** Absent when the server did not name the model (older servers). */
+  readonly model?: AnswerModel
 }
 
 export const NO_ACTIVITY: TurnActivity = {

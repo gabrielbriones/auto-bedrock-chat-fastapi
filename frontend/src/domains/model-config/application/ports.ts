@@ -8,8 +8,13 @@ export type ConfigUpdatedEvent = {
   readonly rejectedOverrides: readonly string[]
 }
 
+// `provider` is sent but never kept as an override: the confirmed `model_id` already names its provider.
+export type ConfigurationUpdate = Readonly<Partial<Record<OverrideKey, OverrideValue>>> & {
+  readonly provider?: string
+}
+
 export interface ConfigurationGateway {
-  update(overrides: Readonly<Partial<Record<OverrideKey, OverrideValue>>>): SendResult
+  update(overrides: ConfigurationUpdate): SendResult
   reset(): SendResult
   onUpdated(callback: (event: ConfigUpdatedEvent) => void): Unsubscribe
 }

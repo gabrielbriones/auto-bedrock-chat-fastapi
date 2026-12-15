@@ -23,7 +23,7 @@ from autolangchat.config import ChatConfig  # noqa: E402
 from autolangchat.session_manager import ChatSession  # noqa: E402
 from autolangchat.websocket_handler import WebSocketChatHandler  # noqa: E402
 
-from .multi_provider import QWEN, QWEN_SMALL, SONNET, install_providers  # noqa: E402
+from .multi_provider import BEDROCK, LOCAL, QWEN, QWEN_SMALL, SONNET, install_providers  # noqa: E402
 
 
 def _assistant_graph_state():
@@ -532,3 +532,33 @@ class TestProviderOverride:
 
         assert config.model_id == SONNET
         assert any("allowed_dynamic_overrides" in r for r in metadata["rejected_overrides"])
+
+
+class TestLocalInferenceProvider:
+    """A ``local_inference`` provider's turns run with the default settings, whatever the session overrides."""
+
+    @pytest.fixture(autouse=True)
+    def _providers(self, monkeypatch):
+        yield from install_providers(monkeypatch, BEDROCK, {**LOCAL, "local_inference": True})
+
+    def test_setting_overrides_are_ignored_on_a_local_inference_model(self):
+        handler, session = _make_handler()
+        session.metadata["config_overrides"] = {"temperature": 0.2, "max_tokens": 1_000}
+
+        asyncio.run(
+            handler._handle_chat_message(_websocket(), {"message": "hi", "config_overrides": {"provider": "local"}})
+        )
+
+        config = _effective_config(handler)
+        assert config.model_id == f"local:{QWEN}"
+        assert (config.temperature, config.max_tokens) == (handler.config.temperature, handler.config.max_tokens)
+        # Kept for when the user switches back to a provider that honours them.
+        assert session.metadata["config_overrides"] == {"temperature": 0.2, "max_tokens": 1_000}
+
+    def test_setting_overrides_still_apply_on_other_providers(self):
+        handler, session = _make_handler()
+        session.metadata["config_overrides"] = {"temperature": 0.2}
+
+        asyncio.run(handler._handle_chat_message(_websocket(), {"message": "hi"}))
+
+        assert _effective_config(handler).temperature == 0.2

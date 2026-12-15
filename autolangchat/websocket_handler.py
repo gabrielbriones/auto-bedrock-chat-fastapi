@@ -45,7 +45,12 @@ from .history import ends_mid_tool_loop, format_history_messages, has_recent_too
 from .message_preprocessor import is_artifact_marker_entry
 from .models import FeedbackEntry, Rating
 from .providers import ChatModelParams, capabilities_for, get_provider_registry
-from .providers.selection import model_unavailable_reason, provider_of, provider_unavailable_reason
+from .providers.selection import (
+    is_local_inference,
+    model_unavailable_reason,
+    provider_of,
+    provider_unavailable_reason,
+)
 from .session_manager import ChatSession, ChatSessionManager
 from .skills.service import SKILLS_UNAVAILABLE, SkillLoadError
 from .skills.slash import (
@@ -920,6 +925,9 @@ class WebSocketChatHandler:
                     override_rejections = [*override_rejections, stale_reason]
             # ``provider`` is persisted only; it is not a ChatConfig field.
             config_updates = {key: value for key, value in merged_overrides.items() if key != "provider"}
+            # A local-inference model always runs with the default settings; the overrides stay for other providers.
+            if is_local_inference(config_updates.get("model_id", turn_config.model_id)):
+                config_updates = {key: value for key, value in config_updates.items() if key == "model_id"}
             effective_config = turn_config.model_copy(update=config_updates) if config_updates else turn_config
             # NOTE: `valid_message_overrides` is only what arrived inline on *this*
             # chat message's `config_overrides` field -- it's normally empty when

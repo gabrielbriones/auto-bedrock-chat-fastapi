@@ -24,10 +24,10 @@ const labelText = (usage: TurnUsage): string => {
   return usage.final ? label : COPY.withPending(label)
 }
 
-const accessibleText = (usage: TurnUsage, purposes: readonly PurposeUsage[]): string => {
+const accessibleText = (usage: TurnUsage, purposes: readonly PurposeUsage[], showCost: boolean): string => {
   const amount = estimate(usage)
   return COPY.readAll([
-    amount === null ? COPY.unpriced : COPY.estimated(amount),
+    ...(showCost ? [amount === null ? COPY.unpriced : COPY.estimated(amount)] : []),
     COPY.readTokens(exact(usage.tokens.input), exact(usage.tokens.output)),
     ...purposes.map(({ purpose, tokens }) =>
       COPY.readPurpose(purposeName(purpose), exact(tokens.input), exact(tokens.output)),
@@ -46,7 +46,13 @@ function Row({ label, value }: { readonly label: string; readonly value: string 
   )
 }
 
-export function UsageLabel({ usage }: { readonly usage: TurnUsage | null }) {
+export type UsageLabelProps = {
+  readonly usage: TurnUsage | null
+  /** False for local-inference answers: no price, and no "unpriced" notice either. */
+  readonly showCost?: boolean
+}
+
+export function UsageLabel({ usage, showCost = true }: UsageLabelProps) {
   if (usage === null) {
     return null
   }
@@ -60,16 +66,18 @@ export function UsageLabel({ usage }: { readonly usage: TurnUsage | null }) {
       <PopoverTrigger
         openOnHover
         delay={150}
-        aria-label={accessibleText(usage, purposes)}
+        aria-label={accessibleText(usage, purposes, showCost)}
         className="ms-auto inline-flex max-w-full min-w-0 cursor-default items-center gap-1 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground data-popup-open:text-foreground"
       >
         <Coins className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="truncate underline decoration-dotted underline-offset-2">{labelText(usage)}</span>
       </PopoverTrigger>
       <PopoverContent side="top" align="end" className="w-auto min-w-60 gap-2 text-xs">
-        <p className="border-b border-border pb-2 text-sm font-medium">
-          {amount === null ? COPY.unpriced : COPY.estimated(amount)}
-        </p>
+        {showCost ? (
+          <p className="border-b border-border pb-2 text-sm font-medium">
+            {amount === null ? COPY.unpriced : COPY.estimated(amount)}
+          </p>
+        ) : null}
         <dl className="space-y-1">
           {purposes.map(({ purpose, tokens }) => (
             <Row

@@ -5,6 +5,17 @@ export const MODEL_CONFIG_COPY = {
     close: 'Close',
     open: 'Model settings…',
   },
+  info: {
+    open: 'Model information',
+    title: 'Model information',
+    close: 'Close',
+    defaults: 'This model runs on local hardware with its default settings.',
+    name: 'Name',
+    family: 'Family',
+    maxInputTokens: 'Max input tokens',
+    maxOutputTokens: 'Max output tokens',
+    unknown: 'Unknown',
+  },
   fields: {
     model_id: 'Model',
     temperature: 'Temperature',
@@ -26,6 +37,14 @@ export const MODEL_CONFIG_COPY = {
   },
   modelPicker: {
     trigger: 'Choose model',
+  },
+  provider: {
+    label: 'Provider',
+    trigger: (provider: string) => `Provider: ${provider}`,
+    current: (provider: string) => `Models served by ${provider}`,
+  },
+  answer: {
+    costUnavailable: 'Cost unavailable',
   },
   region: {
     label: 'Region',

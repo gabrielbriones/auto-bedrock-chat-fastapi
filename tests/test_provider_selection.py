@@ -7,10 +7,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from autolangchat.config import ChatConfig
-from autolangchat.exceptions import ContextWindowExceededError
+from autolangchat.exceptions import ConfigurationError, ContextWindowExceededError
 from autolangchat.graph.nodes.llm_call import llm_call_node
+from autolangchat.providers.registry import active_provider_configs
 from autolangchat.providers.selection import (
     fallback_model_for,
+    is_local_inference,
     model_unavailable_reason,
     provider_default_model,
     provider_of,
@@ -244,8 +246,8 @@ class TestProviderCatalogForUI:
         catalog = _config().get_provider_catalog_for_ui()
 
         assert catalog["providers"] == [
-            {"id": "bedrock", "label": "Amazon Bedrock"},
-            {"id": "local", "label": "Local gateway"},
+            {"id": "bedrock", "label": "Amazon Bedrock", "local_inference": False},
+            {"id": "local", "label": "Local gateway", "local_inference": False},
         ]
         assert catalog["default_provider"] == "bedrock"
         assert set(catalog["provider_models"]) == {"bedrock", "local"}
@@ -265,6 +267,7 @@ class TestProviderCatalogForUI:
                 "name": "Qwen3 Coder",
                 "model_family": "Qwen",
                 "supports_temperature": True,
+                "max_input_tokens": None,
                 "max_output_tokens": 8_192,
             },
             {
@@ -272,6 +275,7 @@ class TestProviderCatalogForUI:
                 "name": "Qwen3 Small",
                 "model_family": "Qwen",
                 "supports_temperature": True,
+                "max_input_tokens": None,
                 "max_output_tokens": 4_096,
             },
         ]
@@ -312,3 +316,32 @@ class TestProviderCatalogForUI:
 
         for secret in (LOCAL["base_url"], "gateway.internal", "tenant-7", LOCAL_KEY, "openai_compatible", "us-east-1"):
             assert secret not in text
+
+
+class TestLocalInference:
+    @pytest.fixture
+    def local_inference(self, monkeypatch):
+        yield from install_providers(monkeypatch, BEDROCK, {**LOCAL, "local_inference": True})
+
+    def test_the_flag_defaults_to_false(self):
+        assert not is_local_inference(SONNET)
+        assert not is_local_inference(f"local:{QWEN}")
+
+    def test_the_flag_follows_the_models_provider(self, local_inference):
+        assert is_local_inference(f"local:{QWEN}")
+        assert not is_local_inference(SONNET)
+
+    def test_the_ui_catalog_names_local_inference_providers(self, local_inference):
+        assert _config().get_provider_catalog_for_ui()["providers"] == [
+            {"id": "bedrock", "label": "Amazon Bedrock", "local_inference": False},
+            {"id": "local", "label": "Local gateway", "local_inference": True},
+        ]
+
+    def test_a_non_boolean_flag_is_rejected(self, monkeypatch):
+        gen = install_providers(monkeypatch, BEDROCK, {**LOCAL, "local_inference": "maybe"})
+        next(gen)
+        try:
+            with pytest.raises(ConfigurationError, match="local_inference"):
+                active_provider_configs()
+        finally:
+            next(gen, None)
