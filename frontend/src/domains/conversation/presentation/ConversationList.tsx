@@ -8,6 +8,8 @@ import { ConversationListItem } from '@/domains/conversation/presentation/Conver
 export type ConversationListProps = {
   readonly groups: readonly ConversationGroup[]
   readonly activeId: ConversationId | null
+  /** Conversations with a reply still running (XMGPLAT-12310). */
+  readonly running: ReadonlySet<ConversationId>
   readonly selection: ReadonlySet<ConversationId>
   readonly selectionMode: boolean
   readonly onOpen: (id: ConversationId) => void
@@ -22,6 +24,7 @@ export type ConversationListProps = {
 export function ConversationList({
   groups,
   activeId,
+  running,
   selection,
   selectionMode,
   onOpen,
@@ -53,6 +56,7 @@ export function ConversationList({
                 key={conversation.id}
                 conversation={conversation}
                 active={conversation.id === activeId}
+                running={running.has(conversation.id)}
                 selected={selection.has(conversation.id)}
                 selectionMode={selectionMode}
                 onOpen={onOpen}

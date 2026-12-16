@@ -59,12 +59,13 @@ import asyncio
 from autolangchat.rag.content_crawler import ContentCrawler
 from autolangchat.rag.embedding_pipeline import EmbeddingPipeline
 from autolangchat.db import create_kb_store
-from autolangchat.rag.bedrock_embeddings import BedrockEmbeddingClient
+from autolangchat.providers import get_provider_registry
 from autolangchat.config import ChatConfig
 
 async def build_kb():
     config = ChatConfig()
-    client = BedrockEmbeddingClient(aws_region=config.aws_region)
+    # Embeddings come from the provider that KB_EMBEDDING_MODEL names (Bedrock only for now)
+    client = get_provider_registry(config).build_embeddings(config.kb_embedding_model)
     db = create_kb_store(config)  # uses kb_storage_type from config
     crawler = ContentCrawler()
     pipeline = EmbeddingPipeline(embedding_client=client, kb_store=db, config=config)
@@ -140,7 +141,7 @@ docs = crawler.load_local_files(
 
 ## EmbeddingPipeline
 
-Chunks documents and generates vector embeddings via AWS Bedrock Titan.
+Chunks documents and generates vector embeddings via AWS Bedrock Titan. `KB_EMBEDDING_MODEL` is a model reference (`provider_id:model_id`; a bare id belongs to the default provider), and with `ENABLE_RAG=true` startup fails unless its provider supports embeddings (only `bedrock` today) — see [Configuration](configuration.md#llm-providers).
 
 ```python
 from autolangchat.rag.embedding_pipeline import EmbeddingPipeline, TextChunker

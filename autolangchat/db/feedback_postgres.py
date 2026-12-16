@@ -27,6 +27,7 @@ from ..models import (
     ReviewStatus,
     TagCount,
 )
+from ..providers.registry import default_provider_id
 from .feedback_base import BaseFeedbackStore
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ _FEEDBACK_COLUMNS: Tuple[str, ...] = (
     "user_comment",
     "kb_sources_used",
     "model_id",
+    "provider_id",
     "review_status",
     "reviewer_id",
     "reviewer_tags",
@@ -128,6 +130,7 @@ class PostgresFeedbackStore(BaseFeedbackStore):
         if self._init_schema:
             await self._apply_schema()
         await self._migrate_legacy_correction_rows()
+        await self._backfill_provider_id()
         logger.info("PostgresFeedbackStore ready (init_schema=%s)", self._init_schema)
 
     async def close(self) -> None:
@@ -141,6 +144,22 @@ class PostgresFeedbackStore(BaseFeedbackStore):
             async with conn.cursor() as cur:
                 await cur.execute(ddl)
             await conn.commit()
+
+    async def _backfill_provider_id(self) -> None:
+        """Set ``provider_id`` on pre-existing rows to the default provider (idempotent)."""
+        try:
+            async with self._pool.connection() as conn:
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "UPDATE feedback SET provider_id = %s WHERE provider_id IS NULL", (default_provider_id(),)
+                    )
+                    rowcount = cur.rowcount
+                await conn.commit()
+            if rowcount:
+                logger.info("Backfilled provider_id on %d feedback row(s)", rowcount)
+        except Exception as exc:  # pragma: no cover — defensive only
+            # Table or column missing (init_schema=False).
+            logger.debug("feedback provider_id backfill skipped: %s", exc)
 
     async def _migrate_legacy_correction_rows(self) -> None:
         """Rewrite legacy ``rating='correction'`` rows to ``'negative'``.
@@ -197,7 +216,7 @@ class PostgresFeedbackStore(BaseFeedbackStore):
             INSERT INTO feedback (
                 id, session_id, user_id, query, ai_response,
                 rating, score, correction_text, user_comment,
-                kb_sources_used, model_id,
+                kb_sources_used, model_id, provider_id,
                 review_status, reviewer_id, reviewer_tags,
                 conversation_history, entry_metadata, reviewer_comment,
                 reviewed_at, integrated_into_kb_id, integrated_at,
@@ -206,7 +225,7 @@ class PostgresFeedbackStore(BaseFeedbackStore):
             ) VALUES (
                 %s, %s, %s, %s, %s,
                 %s, %s, %s, %s,
-                %s, %s,
+                %s, %s, %s,
                 %s, %s, %s,
                 %s, %s, %s,
                 %s, %s, %s,
@@ -227,6 +246,7 @@ class PostgresFeedbackStore(BaseFeedbackStore):
             entry.user_comment,
             self._Jsonb(entry.kb_sources_used),
             entry.model_id,
+            entry.provider_id or default_provider_id(),
             entry.review_status.value,
             entry.reviewer_id,
             list(entry.reviewer_tags),

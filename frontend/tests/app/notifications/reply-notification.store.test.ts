@@ -36,7 +36,8 @@ const answered = (text: string, id: string | null = 'c-1'): MessagingEvent => ({
   toolResults: [],
   citations: [],
   truncated: false,
-  configuredModel: { id: 'model-1', name: 'Model 1' },
+  usage: null,
+  configuredModel: { id: 'model-1', name: 'Model 1', providerId: null },
 })
 
 type HarnessOptions = {

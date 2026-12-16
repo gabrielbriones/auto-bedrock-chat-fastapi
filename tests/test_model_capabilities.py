@@ -13,6 +13,8 @@ set fail the turn with a Bedrock ``ValidationException``.
 from __future__ import annotations
 
 import logging
+import re
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from autolangchat.config import ChatConfig
@@ -24,6 +26,7 @@ from autolangchat.model_capabilities import (
     get_prompt_cache_max_checkpoints,
     get_prompt_cache_max_tokens,
     get_prompt_cache_min_tokens,
+    has_model_profile,
     supports_prompt_cache_ttl,
     supports_prompt_caching,
     supports_temperature,
@@ -55,6 +58,21 @@ class TestGetModelProfile:
 
     def test_unknown_model_returns_empty_dict(self):
         assert get_model_profile("nope.not-a-model") == {}
+
+    def test_has_model_profile_follows_the_region_prefix_fallback(self):
+        with patch("autolangchat.model_capabilities._PROFILES", FAKE_PROFILES):
+            assert has_model_profile("vendor.prefixed-only")
+            assert has_model_profile("us.vendor.bare-only")
+            assert not has_model_profile("vendor.unknown")
+
+    def test_only_the_bedrock_adapter_imports_the_langchain_aws_profile_table(self):
+        package = Path(__file__).resolve().parents[1] / "autolangchat"
+        importers = {
+            path.relative_to(package).as_posix()
+            for path in package.rglob("*.py")
+            if re.search(r"^\s*from langchain_aws\.data\._profiles import", path.read_text(), re.MULTILINE)
+        }
+        assert importers == {"providers/bedrock_profiles.py"}
 
     def test_prefixed_id_falls_back_to_bare_profile(self):
         # The inference-profile retry in llm_call_node builds a "us."-prefixed
@@ -217,29 +235,17 @@ class TestBuildBedrockKwargs:
         kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(), max_tokens=None)
         assert "max_tokens" not in kwargs
 
-    def test_region_comes_from_config_and_can_be_overridden(self):
-        config = _config(aws_region="eu-central-1")
-        assert build_bedrock_kwargs(LLAMA_3_3, config)["region_name"] == "eu-central-1"
-        assert build_bedrock_kwargs(LLAMA_3_3, config, region_name="us-east-1")["region_name"] == "us-east-1"
+    def test_region_comes_from_the_provider_entry(self):
+        assert build_bedrock_kwargs(LLAMA_3_3, _config(), region_name="eu-central-1")["region_name"] == "eu-central-1"
 
     def test_works_without_a_config(self):
         kwargs = build_bedrock_kwargs(LLAMA_3_3)
         assert kwargs == {"model": LLAMA_3_3, "region_name": "us-east-1"}
 
-    def test_explicit_credentials_included_when_both_set(self):
-        config = _config(aws_access_key_id="AKIA", aws_secret_access_key="secret")
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, config)
-        assert kwargs["aws_access_key_id"] == "AKIA"
-        assert kwargs["aws_secret_access_key"] == "secret"
-
-    def test_partial_credentials_are_ignored(self):
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(aws_access_key_id="AKIA"))
+    def test_credentials_are_never_included(self):
+        kwargs = build_bedrock_kwargs(LLAMA_3_3, _config())
         assert "aws_access_key_id" not in kwargs
-
-    def test_credentials_can_be_suppressed(self):
-        config = _config(aws_access_key_id="AKIA", aws_secret_access_key="secret")
-        kwargs = build_bedrock_kwargs(LLAMA_3_3, config, include_credentials=False)
-        assert "aws_access_key_id" not in kwargs
+        assert "aws_secret_access_key" not in kwargs
 
     def test_read_timeout_is_floored_at_the_default(self):
         kwargs = build_bedrock_kwargs(LLAMA_3_3, _config(), read_timeout=30)
@@ -268,24 +274,22 @@ class TestBuildBedrockKwargs:
 
 class TestBuildLLMUsesCapabilities:
     def _build(self, model_id, config):
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls:
+        with patch("langchain_aws.ChatBedrockConverse") as mock_cls:
             mock_cls.return_value = MagicMock()
             from autolangchat.graph.nodes.llm_call import _build_llm
 
             _build_llm(model_id, config)
         return mock_cls.call_args.kwargs
 
-    def test_debug_log_does_not_include_explicit_aws_credentials(self, caplog):
+    def test_debug_log_names_the_model_and_region_only(self, caplog):
         import logging
 
-        config = _config(aws_access_key_id="example-access-id", aws_secret_access_key="example-secret")
-        with caplog.at_level(logging.DEBUG, logger="autolangchat.graph.nodes.llm_call"):
-            kwargs = self._build(SONNET_5, config)
+        with caplog.at_level(logging.DEBUG, logger="autolangchat.providers"):
+            kwargs = self._build(SONNET_5, _config())
 
-        assert kwargs["aws_access_key_id"] == "example-access-id"
-        assert kwargs["aws_secret_access_key"] == "example-secret"
-        assert "example-access-id" not in caplog.text
-        assert "example-secret" not in caplog.text
+        assert "aws_access_key_id" not in kwargs
+        assert "aws_secret_access_key" not in kwargs
+        assert "region=us-east-1" in caplog.text
 
     def test_temperature_dropped_for_models_that_reject_it(self):
         kwargs = self._build(SONNET_5, _config(temperature=0.7))
@@ -304,8 +308,8 @@ class TestBuildLLMUsesCapabilities:
         config = _config()
         config.langchain_tools = [MagicMock()]
         with (
-            patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls,
-            patch("autolangchat.graph.nodes.llm_call.supports_tool_calling", return_value=False),
+            patch("langchain_aws.ChatBedrockConverse") as mock_cls,
+            patch("autolangchat.providers.bedrock.supports_tool_calling", return_value=False),
         ):
             llm = MagicMock()
             mock_cls.return_value = llm
@@ -317,10 +321,16 @@ class TestBuildLLMUsesCapabilities:
     def test_tools_bound_when_model_supports_them(self):
         config = _config()
         config.langchain_tools = [MagicMock()]
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as mock_cls:
+        with patch("langchain_aws.ChatBedrockConverse") as mock_cls:
             llm = MagicMock()
             mock_cls.return_value = llm
             from autolangchat.graph.nodes.llm_call import _build_llm
 
             _build_llm(SONNET_5, config)
         llm.bind_tools.assert_called_once()
+
+    def test_provider_prefixed_id_builds_the_bare_bedrock_model(self):
+        prefixed = self._build(f"bedrock:{LLAMA_3_3}", _config())
+        bare = self._build(LLAMA_3_3, _config())
+        assert prefixed.pop("config").read_timeout == bare.pop("config").read_timeout
+        assert prefixed == bare

@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { MoreHorizontalIcon, PencilIcon, Trash2Icon } from 'lucide-react'
+import { LoaderCircleIcon, MoreHorizontalIcon, PencilIcon, Trash2Icon } from 'lucide-react'
 
 import '@/domains/conversation/presentation/conversation-list-item.css'
 
@@ -19,6 +19,8 @@ import type { Conversation } from '@/domains/conversation/domain/conversation'
 export type ConversationListItemProps = {
   readonly conversation: Conversation
   readonly active: boolean
+  /** A reply is still running in it, possibly while another conversation is shown. */
+  readonly running?: boolean
   readonly selected: boolean
   readonly selectionMode: boolean
   readonly onOpen: (id: ConversationId) => void
@@ -83,16 +85,28 @@ function ConversationOptions({ title, onRename, onDelete }: {
   )
 }
 
+// XMGPLAT-12310: a reply still running here while the user may be in another conversation.
+function RunningIndicator() {
+  return (
+    <LoaderCircleIcon
+      role="status"
+      aria-label={CONVERSATION_COPY.item.running}
+      className="conversation-running ml-auto size-3.5 shrink-0 animate-spin text-muted-foreground"
+    />
+  )
+}
+
 // FR-CONV-014 / FR-CONV-015. Three real controls side by side rather than one clickable row with
 // nested handlers: `Enter` and `Space` activate the title because it is a button, and a click on
-// the checkbox or the options trigger cannot reach it because it never contains them. On pointer
-// devices the stylesheet floats the trigger over the title's right end, so the title keeps the
+// the checkbox or the options trigger cannot reach it because it never contains them. On devices
+// that can hover the stylesheet floats the trigger over the title's right end, so the title keeps the
 // full row width until the row is hovered.
 // Memoised with id-taking callbacks: every store emission and route change re-renders the sidebar,
 // and a dropdown menu per row made that cost tens of milliseconds a commit.
 export const ConversationListItem = memo(function ConversationListItem({
   conversation,
   active,
+  running = false,
   selected,
   selectionMode,
   onOpen,
@@ -133,6 +147,7 @@ export const ConversationListItem = memo(function ConversationListItem({
         <span className="conversation-title-viewport">
           <span className="conversation-title-text">{title}</span>
         </span>
+        {running ? <RunningIndicator /> : null}
       </Button>
 
       <ConversationOptions

@@ -49,11 +49,11 @@ preprocess_messages(history)
 > (`AUTOCHAT_SINGLE_MSG_LENGTH_THRESHOLD`, `AUTOCHAT_SINGLE_MSG_TRUNCATION_TARGET`,
 > `AUTOCHAT_HISTORY_TOTAL_LENGTH_THRESHOLD`, `AUTOCHAT_HISTORY_MSG_LENGTH_THRESHOLD`,
 > `AUTOCHAT_HISTORY_MSG_TRUNCATION_TARGET`) are **no longer configurable**. They are
-> computed automatically from `AUTOCHAT_MODEL_ID`'s `max_input_tokens` (via
-> `langchain_aws.data._profiles`), scaled proportionally from the package's
+> computed automatically from the selected model's `max_input_tokens` (from its provider's
+> [model profile](configuration.md#model-profiles)), scaled proportionally from the package's
 > original defaults so a smaller-context model automatically gets a smaller
 > char budget instead of risking a Bedrock "Input is too long" overflow. To
-> change truncation behavior, change `AUTOCHAT_MODEL_ID` instead — there is no
+> change truncation behavior, change `default_model` (on the provider entry) instead — there is no
 > other lever.
 
 | Setting                                     | Default (1M-token model) | Description                                       |
@@ -182,7 +182,7 @@ model overrides, and reserves the tools actually bound to the model
 ### Content kind and chars/token ratios
 
 Tokens per character depend on the content and on the model's tokenizer, so
-the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
+the estimate is `ceil(chars / ratio)` with a ratio per **model family** and
 **content kind**:
 
 | Kind          | Detected when                                                                          | Typical chars/token |
@@ -194,10 +194,10 @@ the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
 - Only the first 64 KB is inspected, so classifying multi-MB payloads stays
   cheap.
 - Ratios are in `CONTEXT_BUDGET_CHARS_PER_TOKEN` in `autolangchat/defaults.py`,
-  keyed by the Bedrock provider in the model id (`anthropic`, `amazon`,
+  keyed by the Bedrock model family in the model id (`anthropic`, `amazon`,
   `openai`, `qwen`, ...). Anthropic prose is notably denser (3.40) than most
-  other providers (~5.0).
-- A provider without calibrated ratios uses the lowest ratio of any provider
+  other families (~5.0).
+- A model family without calibrated ratios uses the lowest ratio of any family
   for each kind, so it is over- rather than under-estimated.
 - Digit-heavy CSV is the densest content: some tokenizers split every digit
   (about 1 char/token). `log_tabular` ratios are set to cover it, so
@@ -206,8 +206,8 @@ the estimate is `ceil(chars / ratio)` with a ratio per **provider** and
 ### Calibration
 
 The ratios were measured against real Bedrock `input_tokens` for 40 models
-across 15 providers (2026-10-15, `langchain-aws` 1.8.1). Each ratio is the
-densest model of that provider, minus 5% headroom, so estimates run high
+across 15 model families (2026-10-15, `langchain-aws` 1.8.1). Each ratio is the
+densest model of that family, minus 5% headroom, so estimates run high
 rather than low. Raw measurements and fixtures are in
 `tests/fixtures/context_budget/`, and `tests/test_context_budget.py` checks
 that no measured model is underestimated by more than 5%.
@@ -272,7 +272,7 @@ AUTOCHAT_SUMMARIZATION_MAX_TOKENS=512
 AUTOCHAT_SUMMARIZATION_TOP_P=0.4
 ```
 
-- `AUTOCHAT_SUMMARIZATION_MODEL_ID` — falls back to `AUTOCHAT_MODEL_ID` when unset.
+- `AUTOCHAT_SUMMARIZATION_MODEL_ID` — falls back to the default model when unset.
 - `AUTOCHAT_SUMMARIZATION_MAX_TOKENS` — falls back to `AUTOCHAT_MAX_TOKENS` when unset.
 - `AUTOCHAT_SUMMARIZATION_TEMPERATURE` — when unset (and `AUTOCHAT_SUMMARIZATION_TOP_P` is also unset), falls back to `DEFAULT_SUMMARIZATION_TEMPERATURE` (`0.7`).
 - `AUTOCHAT_SUMMARIZATION_TOP_P` — only takes effect when no summarization temperature is in effect (an explicit `AUTOCHAT_SUMMARIZATION_TEMPERATURE` always wins), since Bedrock Converse rejects requests specifying both simultaneously.

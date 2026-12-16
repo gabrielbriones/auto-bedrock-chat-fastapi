@@ -120,9 +120,208 @@ describe('WsMessagingGateway', () => {
         toolResults: [],
         citations: [],
         truncated: false,
-        configuredModel: { id: 'claude', name: 'Claude' },
+        usage: null,
+        configuredModel: { id: 'claude', name: 'Claude', providerId: null },
       },
     ])
+  })
+
+  it('carries the provider that served an answer (XMGPLAT-12426)', () => {
+    const { emit, events } = createHarness()
+
+    emit(answer({
+      metadata: {
+        model_id: 'local:qwen3',
+        model_name: 'Qwen 3',
+        provider_id: 'local',
+        tool_call_rounds: 0,
+        total_tool_calls: 0,
+        preprocessing_applied: false,
+      },
+    }))
+
+    expect(events[0]).toMatchObject({ kind: 'answered', configuredModel: { id: 'local:qwen3', name: 'Qwen 3', providerId: 'local' } })
+  })
+
+  describe('per-message usage', () => {
+    const metadata = (usage: Record<string, unknown>) =>
+      ({
+        model_id: 'claude',
+        model_name: 'Claude',
+        tool_call_rounds: 0,
+        total_tool_calls: 0,
+        preprocessing_applied: false,
+        usage,
+      }) as Extract<ServerFrame, { type: 'ai_response' }>['metadata']
+
+    it('maps the turn usage summary of an answer, pending until final', () => {
+      const { emit, events } = createHarness()
+
+      emit(
+        answer({
+          metadata: metadata({
+            input_tokens: 1320,
+            output_tokens: 280,
+            cache_read: 400,
+            cache_write: 12,
+            by_purpose: {
+              chat: { input_tokens: 1200, output_tokens: 250 },
+              summarization: { input_tokens: 120, output_tokens: 30 },
+            },
+            estimated_cost: 0.00792,
+            currency: 'USD',
+            final: false,
+          }),
+        }),
+      )
+
+      expect(events[0]).toMatchObject({
+        kind: 'answered',
+        usage: {
+          tokens: { input: 1320, output: 280, cacheRead: 400, cacheWrite: 12, total: 1600 },
+          byPurpose: [
+            { purpose: 'chat', tokens: { input: 1200, output: 250 } },
+            { purpose: 'summarization', tokens: { input: 120, output: 30 } },
+          ],
+          estimatedCost: 0.00792,
+          currency: 'USD',
+          final: false,
+        },
+      })
+    })
+
+    it('reads a per-call usage without a ledger as final, with its cache subsets', () => {
+      const { emit, events } = createHarness()
+
+      emit(answer({ metadata: metadata({ input_tokens: 6143, output_tokens: 102, cache_read_tokens: 5120 }) }))
+
+      expect(events[0]).toMatchObject({
+        usage: {
+          tokens: { input: 6143, output: 102, cacheRead: 5120, cacheWrite: 0 },
+          byPurpose: [],
+          estimatedCost: null,
+          currency: null,
+          final: true,
+        },
+      })
+    })
+
+    it('reports no usage when neither token count is known', () => {
+      const { emit, events } = createHarness()
+
+      emit(answer({ metadata: metadata({ input_tokens: null, output_tokens: null }) }))
+
+      expect(events[0]).toMatchObject({ kind: 'answered', usage: null })
+    })
+
+    it('maps usage_updated to the final usage of its message', () => {
+      const { emit, events } = createHarness()
+
+      emit({
+        type: 'usage_updated',
+        timestamp: TIMESTAMP,
+        message_id: 'm-1',
+        usage: { input_tokens: 1410, output_tokens: 288, cache_read: 400, cache_write: 0, estimated_cost: null, currency: null, final: true },
+      })
+
+      expect(events).toEqual([
+        {
+          kind: 'usage-updated',
+          messageId: 'm-1',
+          usage: {
+            tokens: { input: 1410, output: 288, cacheRead: 400, cacheWrite: 0, total: 1698 },
+            byPurpose: [],
+            estimatedCost: null,
+            currency: null,
+            final: true,
+            context: null,
+          },
+        },
+      ])
+    })
+
+    it('maps the context fill when the server knows the model window', () => {
+      const { emit, events } = createHarness()
+
+      emit(
+        answer({
+          metadata: metadata({ input_tokens: 10, output_tokens: 5, context: { used_tokens: 126_000, max_tokens: 1_000_000 } }),
+        }),
+      )
+
+      expect(events[0]).toMatchObject({ usage: { context: { usedTokens: 126_000, maxTokens: 1_000_000 } } })
+    })
+
+    it('hydrates persisted usage on a loaded answer, even without tool activity', () => {
+      const { emit, events } = createHarness()
+
+      emit({
+        type: 'conversation_loaded',
+        timestamp: TIMESTAMP,
+        conversation_id: 'c-2',
+        conversation: {},
+        messages: [
+          {
+            message_id: 'm-3',
+            role: 'assistant',
+            content: 'Done.',
+            timestamp: TIMESTAMP,
+            tool_calls: [],
+            tool_results: [],
+            metadata: { usage: { input_tokens: 10, output_tokens: 5, estimated_cost: 0.0001, currency: 'USD', final: true } },
+          },
+          {
+            message_id: 'm-4',
+            role: 'assistant',
+            content: 'Older server.',
+            timestamp: TIMESTAMP,
+            tool_calls: [],
+            tool_results: [],
+            metadata: { usage: { unexpected: true } },
+          },
+        ],
+      })
+
+      expect(events[0]).toMatchObject({
+        messages: [
+          {
+            id: 'm-3',
+            activity: {
+              toolCalls: [],
+              usage: { tokens: { input: 10, output: 5 }, estimatedCost: 0.0001, currency: 'USD', final: true },
+            },
+          },
+          { id: 'm-4', activity: null },
+        ],
+      })
+    })
+  })
+
+  it('keeps the model a loaded answer names, and its provider when stored (XMGPLAT-12426)', () => {
+    const { emit, events } = createHarness()
+    const stored = (id: string, metadata: Record<string, unknown>) => ({
+      message_id: id, role: 'assistant', content: 'Done.', timestamp: TIMESTAMP, tool_calls: [], tool_results: [], metadata,
+    })
+
+    emit({
+      type: 'conversation_loaded',
+      timestamp: TIMESTAMP,
+      conversation_id: 'c-2',
+      conversation: {},
+      messages: [
+        stored('m-1', { model_id: 'local:qwen3' }),
+        stored('m-2', { model_id: 'us.anthropic.claude-sonnet-5', provider_id: 'bedrock' }),
+        stored('m-3', { model_id: '' }),
+      ],
+    })
+
+    expect(events[0]).toMatchObject({
+      messages: [
+        { id: 'm-1', activity: { usage: null, model: { id: 'local:qwen3', name: null, providerId: null } } },
+        { id: 'm-2', activity: { model: { id: 'us.anthropic.claude-sonnet-5', name: null, providerId: 'bedrock' } } },
+        { id: 'm-3', activity: null },
+      ],
+    })
   })
 
   it('maps an anonymous ai_response to an answer without a conversation id', () => {
@@ -172,6 +371,15 @@ describe('WsMessagingGateway', () => {
       { kind: 'failed', text: 'model unavailable' },
       { kind: 'failed', text: 'bad request' },
     ])
+  })
+
+  it('reports a skill_error as a rejected command and ignores skill_loaded', () => {
+    const { emit, events } = createHarness()
+
+    emit({ type: 'skill_loaded', timestamp: TIMESTAMP, name: 'job-triage', revision: 3, message_id: 'm-1', conversation_id: null })
+    emit({ type: 'skill_error', timestamp: TIMESTAMP, code: 'unknown_skill', message: "Unknown skill: 'x'" })
+
+    expect(events).toEqual([{ kind: 'command-rejected', text: "Unknown skill: 'x'" }])
   })
 
   it('surfaces typing frames verbatim so P1 can be observed without applying them', () => {
@@ -256,6 +464,7 @@ describe('WsMessagingGateway', () => {
             activity: null,
           },
         ],
+        live: false,
       },
     ])
   })
@@ -294,6 +503,7 @@ describe('WsMessagingGateway', () => {
             activity: null,
           },
         ],
+        live: false,
       },
     ])
   })
@@ -504,6 +714,42 @@ describe('WsMessagingGateway', () => {
     expect(events[1]).toMatchObject({ kind: 'answered', text: 'anonymous' })
   })
 
+  // XMGPLAT-12310: a reply runs in another conversation while this one has its own pending; that
+  // reply's error or final usage must not settle the one shown.
+  it('routes errors and usage updates by conversation like the rest of a reply', () => {
+    const send = jest.fn<(frame: string) => 'sent' | 'dropped-closed'>(() => 'sent')
+    let subscriber: ServerFrameSubscriber | undefined
+    const gateway = new WsMessagingGateway(
+      { send },
+      {
+        subscribe: (next) => {
+          subscriber = next
+          return () => { subscriber = undefined }
+        },
+      },
+      (conversationId) => conversationId === 'current',
+    )
+    const events: MessagingEvent[] = []
+    gateway.onEvent((event) => events.push(event))
+    const usage = { input_tokens: 10, output_tokens: 2, final: true }
+
+    subscriber?.({ type: 'error', timestamp: TIMESTAMP, message: 'elsewhere', conversation_id: 'other' })
+    subscriber?.({ type: 'usage_updated', timestamp: TIMESTAMP, message_id: 'm-9', usage, conversation_id: 'other' })
+    subscriber?.({
+      type: 'error',
+      timestamp: TIMESTAMP,
+      code: 'parallel_reply_limit',
+      message: 'too many',
+      conversation_id: 'current',
+    })
+    subscriber?.({ type: 'error', timestamp: TIMESTAMP, code: 'parallel_reply_limit', message: 'new chat', conversation_id: null })
+    subscriber?.({ type: 'usage_updated', timestamp: TIMESTAMP, message_id: 'm-1', usage, conversation_id: 'current' })
+
+    expect(events.map((event) => event.kind)).toEqual(['failed', 'failed', 'usage-updated'])
+    expect(events[0]).toMatchObject({ text: 'too many' })
+    expect(events[1]).toMatchObject({ text: 'new chat' })
+  })
+
   // The thread exists but its checkpoint is gone: the transcript treats that as an empty load.
   it('maps unavailable history to an empty history load for that conversation', () => {
     const { events, emit } = createHarness()
@@ -517,7 +763,15 @@ describe('WsMessagingGateway', () => {
     })
     emit({ type: 'conversation_error', timestamp: TIMESTAMP, code: 'conversation_not_found', message: 'nope' })
 
-    expect(events).toEqual([{ kind: 'history-loaded', conversationId: 'c-1', messages: [] }])
+    expect(events).toEqual([{ kind: 'history-loaded', conversationId: 'c-1', messages: [], live: false }])
+  })
+
+  it('marks a load whose running turn is replayed next as live', () => {
+    const { emit, events } = createHarness()
+
+    emit({ type: 'conversation_loaded', timestamp: TIMESTAMP, conversation_id: 'c-1', conversation: {}, messages: [], live: true })
+
+    expect(events).toEqual([expect.objectContaining({ kind: 'history-loaded', live: true })])
   })
 
   it('ignores frames owned by other contexts and ones this slice does not use', () => {

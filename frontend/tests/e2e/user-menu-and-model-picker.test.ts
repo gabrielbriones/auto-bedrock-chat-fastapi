@@ -49,8 +49,8 @@ describe('User menu and model picker', () => {
     await settings.click()
     const picker = await driver.wait(until.elementLocated(By.css('[data-slot="sheet-content"] [data-slot="dropdown-menu-trigger"]')), 10_000)
     await picker.click()
-    const provider = await driver.wait(until.elementLocated(By.css('[data-slot="dropdown-menu-sub-trigger"]')), 10_000)
-    if ((await driver.findElements(By.css('[data-slot="dropdown-menu-sub-content"]'))).length === 0) await provider.click()
+    const family = await driver.wait(until.elementLocated(By.css('[data-slot="dropdown-menu-sub-trigger"]')), 10_000)
+    if ((await driver.findElements(By.css('[data-slot="dropdown-menu-sub-content"]'))).length === 0) await family.click()
     await driver.wait(until.elementLocated(By.css('[data-slot="dropdown-menu-sub-content"]')), 10_000)
 
     const geometry = await driver.executeScript<{

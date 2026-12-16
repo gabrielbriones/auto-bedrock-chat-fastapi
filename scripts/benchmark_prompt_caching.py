@@ -48,6 +48,7 @@ from autolangchat.config import ChatConfig  # noqa: E402
 from autolangchat.graph.nodes.llm_call import llm_call_node  # noqa: E402
 from autolangchat.graph.nodes.rag import rag_node  # noqa: E402
 from autolangchat.model_capabilities import get_prompt_cache_min_tokens, supports_prompt_caching  # noqa: E402
+from autolangchat.providers import require_configured_providers  # noqa: E402
 
 
 @tool
@@ -148,7 +149,6 @@ async def _run_mode(args: argparse.Namespace, caching: bool, stable_prompt: str)
     config = ChatConfig().model_copy(
         update={
             "model_id": args.model,
-            "aws_region": args.region,
             "system_prompt": stable_prompt,
             "max_tokens": 300,
             "langchain_tools": [get_weather],
@@ -191,10 +191,10 @@ def _summary(rows: List[Dict[str, Any]], mode: str) -> Dict[str, Any]:
 
 
 async def main(argv: List[str]) -> int:
+    require_configured_providers()  # no implicit provider
     defaults = ChatConfig()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--model", default=defaults.model_id, help="Bedrock model id (default: configured model)")
-    parser.add_argument("--region", default=defaults.aws_region, help="AWS region")
     parser.add_argument("--warm-runs", type=int, default=3, help="Warm runs after the cold run (default 3)")
     parser.add_argument("--ttl", choices=["5m", "1h"], default="5m", help="Prompt-cache TTL")
     parser.add_argument("--compare", action="store_true", help="Also run with caching off as a baseline")

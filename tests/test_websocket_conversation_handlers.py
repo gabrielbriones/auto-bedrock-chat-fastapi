@@ -52,6 +52,7 @@ from autolangchat.artifacts import ArtifactError
 from autolangchat.config import ChatConfig
 from autolangchat.history import TOOL_LOOP_LEASE
 from autolangchat.session_manager import ChatSessionManager
+from autolangchat.usage.ledger import UsageLedger
 from autolangchat.websocket_handler import WebSocketChatHandler
 
 
@@ -875,7 +876,7 @@ async def test_title_and_rename_reach_every_tab_of_the_user():
         sender = await harness.connect("alice", "conv-1")
         other_tab = await harness.connect("alice")
         stranger = await harness.connect("bob")
-        harness.handler._build_title_llm_client = lambda: None
+        harness.handler._build_title_llm_client = lambda model_id=None: None
 
         created_by = websocket_handler._LiveTurn(origin=sender, user_id="alice", user_message="Tune L2", started_at="")
         await harness.handler._generate_and_apply_title(
@@ -886,6 +887,45 @@ async def test_title_and_rename_reach_every_tab_of_the_user():
         for ws in (sender, other_tab):
             assert [f["type"] for f in _sent(ws)] == ["conversation_titled", "conversation_renamed"]
             assert _sent(ws)[1]["title"] == "Mine"
+        assert _sent(stranger) == []
+    finally:
+        await harness.handler.shutdown()
+        await store.close()
+
+
+async def test_final_usage_reaches_every_tab_of_the_sender_but_no_stranger():
+    store = await _make_store()
+    harness = _LiveTurnHarness(store, _make_chat_graph())
+    try:
+        await store.create_conversation("conv-1", "alice")
+        sender = await harness.connect("alice", "conv-1")
+        other_tab = await harness.connect("alice")
+        stranger = await harness.connect("bob")
+        harness.handler._build_title_llm_client = lambda model_id=None: None
+        ledger = UsageLedger("turn-1")
+        ledger.record(
+            purpose="chat", model_family="anthropic", model_id="anthropic.m", input_tokens=10, output_tokens=2
+        )
+        turn_usage = websocket_handler._PendingTurnUsage(
+            ledger=ledger,
+            session_id="s",
+            user_id="alice",
+            model_id="anthropic.m",
+            chat_config=SimpleNamespace(pricing_table=None, token_usage_enabled=False, token_usage_write_timeout=1.0),
+        )
+
+        created_by = websocket_handler._LiveTurn(origin=sender, user_id="alice", user_message="Tune L2", started_at="")
+        await harness.handler._generate_and_apply_title(
+            sender, "conv-1", [{"role": "user", "content": "Tune L2"}], turn=created_by, turn_usage=turn_usage
+        )
+
+        for ws in (sender, other_tab):
+            (updated,) = _frames(ws, "usage_updated")
+            assert (updated["message_id"], updated["usage"]["input_tokens"], updated["usage"]["final"]) == (
+                "turn-1",
+                10,
+                True,
+            )
         assert _sent(stranger) == []
     finally:
         await harness.handler.shutdown()
@@ -1428,7 +1468,7 @@ async def test_follower_whose_sso_session_ends_mid_turn_is_told_to_sign_in_inste
 async def test_connection_that_only_claims_a_user_id_changes_nothing_for_that_users_tabs(change):
     store = await _make_store()
     harness = _LiveTurnHarness(store, _make_chat_graph())
-    harness.handler._build_title_llm_client = lambda: None
+    harness.handler._build_title_llm_client = lambda model_id=None: None
     try:
         await store.create_conversation("conv-1", "alice")
         # Anyone can open a socket with ``?user_id=alice``; nothing verified that it is alice.
@@ -1793,7 +1833,7 @@ async def test_title_of_a_conversation_is_not_sent_to_its_tab_once_that_tab_is_s
     harness = _LiveTurnHarness(store, _make_chat_graph())
     _, bobs_token = _sso_handler(harness, "bob")
     llm = _GatedTitleLLM()
-    harness.handler._build_title_llm_client = lambda: llm
+    harness.handler._build_title_llm_client = lambda model_id=None: llm
     try:
         origin = await harness.connect("alice", verified=verified)
         alices_tab = await harness.connect("alice")
@@ -2285,7 +2325,7 @@ async def test_chat_message_lazily_creates_conversation_once():
     try:
         session = _make_session()
         handler = _make_handler(session, conversation_store=store)
-        handler._build_title_llm_client = lambda: None  # keep titling on the fallback path
+        handler._build_title_llm_client = lambda model_id=None: None  # keep titling on the fallback path
 
         ws1 = _new_ws()
         await handler._handle_chat_message(ws1, {"message": "hello"})
@@ -2405,7 +2445,7 @@ async def test_conversation_titled_broadcast_after_background_task_completes():
             async def ainvoke(self, messages):
                 return _FakeAI()
 
-        handler._build_title_llm_client = lambda: _FakeLLM()
+        handler._build_title_llm_client = lambda model_id=None: _FakeLLM()
 
         ws = _new_ws()
         await handler._handle_chat_message(ws, {"message": "hello"})
@@ -2433,7 +2473,7 @@ async def test_conversation_titled_not_broadcast_on_second_turn():
     try:
         session = _make_session()
         handler = _make_handler(session, conversation_store=store)
-        handler._build_title_llm_client = lambda: None
+        handler._build_title_llm_client = lambda model_id=None: None
 
         ws1 = _new_ws()
         await handler._handle_chat_message(ws1, {"message": "hello"})
@@ -2461,7 +2501,7 @@ async def test_titling_failure_is_swallowed_and_does_not_affect_chat_delivery():
             async def ainvoke(self, messages):
                 raise RuntimeError("boom")
 
-        handler._build_title_llm_client = lambda: _FailingLLM()
+        handler._build_title_llm_client = lambda model_id=None: _FailingLLM()
 
         ws = _new_ws()
         await handler._handle_chat_message(ws, {"message": "hello"})
@@ -2501,7 +2541,7 @@ class _GatedTitleLLM:
 
 
 async def _start_conversation_with_gated_title(handler, llm):
-    handler._build_title_llm_client = lambda: llm
+    handler._build_title_llm_client = lambda model_id=None: llm
     ws = _new_ws()
     await handler._handle_chat_message(ws, {"message": "hello"})
     conv_id = next(m["conversation_id"] for m in _sent(ws) if m["type"] == "conversation_created")
@@ -2520,6 +2560,7 @@ async def test_ws_rename_during_title_generation_cancels_auto_title():
         await handler._handle_conversation_rename(ws, {"conversation_id": conv_id, "title": "My Title"})
         llm.release.set()
         await asyncio.gather(*handler._background_tasks, return_exceptions=True)
+        await asyncio.sleep(0)  # a task's done-callback (which discards it) can run after gather() returns
 
         assert title_task.cancelled()
         assert conv_id not in handler._pending_title_tasks
@@ -2559,7 +2600,7 @@ async def test_auto_title_skipped_when_conversation_already_titled():
         handler = _make_handler(_make_session(), conversation_store=store)
         llm = _GatedTitleLLM()
         llm.release.set()
-        handler._build_title_llm_client = lambda: llm
+        handler._build_title_llm_client = lambda model_id=None: llm
 
         ws = _new_ws()
         await handler._generate_and_apply_title(ws, "conv-1", [{"role": "user", "content": "hello"}])

@@ -11,7 +11,7 @@ import uuid
 import weakref
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 import httpx
 from fastapi import WebSocket, WebSocketDisconnect
@@ -40,17 +40,48 @@ from .exceptions import (
     WebSocketError,
 )
 from .graph.nodes.llm_call import _generate_message_preview
-from .graph.tools.manager import AuthInfo
-from .history import ends_mid_tool_loop, format_history_messages, has_recent_tool_loop
+from .graph.tools.manager import AuthInfo, ToolManager
+from .history import ends_mid_tool_loop, format_history_messages, has_recent_tool_loop, with_final_usage
 from .message_preprocessor import is_artifact_marker_entry
-from .model_capabilities import build_bedrock_kwargs
 from .models import FeedbackEntry, Rating
+from .providers import ChatModelParams, capabilities_for, get_provider_registry
+from .providers.selection import (
+    is_local_inference,
+    model_unavailable_reason,
+    provider_of,
+    provider_unavailable_reason,
+)
 from .session_manager import ChatSession, ChatSessionManager
+from .skills.service import SKILLS_UNAVAILABLE, SkillLoadError
+from .skills.slash import (
+    TOOLS_UNSUPPORTED,
+    DirectSkillLoad,
+    SlashCommand,
+    SlashCommandError,
+    is_literal_slash,
+    load_slash_command,
+    parse_slash_command,
+)
+from .usage import UsageLedger, persist_turn_usage, summarize_usage
+from .usage.ledger import model_ref_for
 
 if TYPE_CHECKING:
     from .sso.sso_session_store import SSOSessionStore
 
 logger = logging.getLogger(__name__)
+
+
+class _PendingTurnUsage(NamedTuple):
+    """A turn's ledger plus what is needed to finalize it after the response."""
+
+    ledger: UsageLedger
+    session_id: str
+    user_id: Optional[str]
+    model_id: str
+    chat_config: ChatConfig
+    # Conversation whose checkpointed assistant message carries the pending usage.
+    conversation_id: Optional[str] = None
+
 
 # Upper bound on conversation_list's ``limit`` — mirrors the REST
 # GET /chat/conversations endpoint's ``Query(50, ge=1, le=200)`` cap, so a
@@ -79,6 +110,18 @@ _FOLLOWER_SEND_TIMEOUT_SECONDS = 5.0
 # Longer, because a large history on a slow link is not a stalled tab, and closing it would only
 # make the client reconnect and ask for the same history again.
 _OWN_SEND_TIMEOUT_SECONDS = 30.0
+
+
+@dataclass
+class _Reply:
+    """One chat turn of a connection, as its message loop tracks it."""
+
+    # Set once the turn has resolved its thread (or ended without one): the loop reads frames again.
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once its ai_response is sent: its conversation accepts the next chat.
+    answered: asyncio.Event = field(default_factory=asyncio.Event)
+    thread_id: Optional[str] = None
+    conversation_id: Optional[str] = None
 
 
 @dataclass
@@ -221,6 +264,8 @@ class WebSocketChatHandler:
         conversation_store: Optional[BaseConversationStore] = None,
         user_settings_store: Optional[BaseUserSettingsStore] = None,
         sso_provider: Optional[Any] = None,
+        tool_manager: Optional[ToolManager] = None,
+        skill_service: Any | None = None,
     ):
         self.session_manager = session_manager
         self.config = config
@@ -237,6 +282,9 @@ class WebSocketChatHandler:
         self.conversation_store = conversation_store
         self.user_settings_store = user_settings_store
         self.sso_provider = sso_provider
+        self.tool_manager = tool_manager
+        # Loads the skill of a ``/<skill> ...`` chat message; ``None`` turns slash commands off (plain text).
+        self.skill_service = skill_service
         # Strong references to fire-and-forget background tasks (e.g.
         # conversation auto-titling) so they aren't garbage-collected
         # mid-flight; each task removes itself on completion.
@@ -249,6 +297,11 @@ class WebSocketChatHandler:
         self._in_flight_threads: Dict[str, int] = {}
         # conversation_id -> its running turn. Per-process, like ``_in_flight_threads``.
         self._live_turns: Dict[str, _LiveTurn] = {}
+        # (connection_id, thread_id) -> number of the connection's turns on that thread whose graph is running with
+        # its artifact scope.
+        self._artifact_turns: Dict[Tuple[str, str], int] = {}
+        # Verified user_id -> the replies of that user in this process; those not yet answered are still running.
+        self._user_replies: Dict[str, Set[asyncio.Event]] = {}
         # Serialises turn start against checkpoint repair for the same thread, and a
         # turn's frames against a tab joining it.
         self._thread_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
@@ -411,13 +464,15 @@ class WebSocketChatHandler:
         inline, a long turn starved the client's heartbeat (it closed the
         socket mid-turn) and every other frame waited until the turn ended.
 
-        The next ``chat`` is accepted as soon as the previous turn has sent its
-        ``ai_response`` — the client stops waiting at that point — even if
-        that turn is still finishing its post-response bookkeeping.
+        Turns on different conversations run in parallel, up to the configured
+        limits. A conversation accepts its next ``chat`` as soon as its previous
+        turn has sent its ``ai_response`` — the client stops waiting at that
+        point — even if that turn is still finishing its post-response bookkeeping.
         """
 
         turns: Set[asyncio.Task] = set()
-        answered: Optional[asyncio.Event] = None
+        # thread_id -> this connection's reply running on it.
+        replies: Dict[str, _Reply] = {}
         try:
             while True:
                 try:
@@ -433,14 +488,11 @@ class WebSocketChatHandler:
 
                     if message_type != "chat":
                         await self._dispatch(websocket, message_type, message_data)
-                    elif answered is not None and not answered.is_set():
-                        await self._send_error(
-                            websocket, "Still working on your previous request. Please wait for it to finish."
-                        )
                     else:
-                        turn, answered = await self._start_chat_turn(websocket, message_data)
-                        turns.add(turn)
-                        turn.add_done_callback(turns.discard)
+                        turn = await self._accept_chat(websocket, message_data, replies)
+                        if turn is not None:
+                            turns.add(turn)
+                            turn.add_done_callback(turns.discard)
 
                 except WebSocketDisconnect:
                     break
@@ -458,18 +510,141 @@ class WebSocketChatHandler:
         if turns:
             await asyncio.gather(*turns)
 
-    async def _start_chat_turn(self, websocket: WebSocket, data: Dict[str, Any]) -> Tuple[asyncio.Task, asyncio.Event]:
+    async def _accept_chat(
+        self, websocket: WebSocket, data: Dict[str, Any], replies: Dict[str, _Reply]
+    ) -> Optional[asyncio.Task]:
+        """Start a chat turn, or refuse it if its conversation already runs one or a parallel-reply limit is reached.
+
+        ``replies`` holds the connection's running replies by thread; the started one is added to it.
+        """
+        for thread_id in [thread_id for thread_id, reply in replies.items() if reply.answered.is_set()]:
+            del replies[thread_id]
+
+        session = await self.session_manager.get_session(websocket)
+        thread_id = self._active_thread_id(session) if session is not None else None
+        # A turn whose conversation could not be created runs on the session's own thread.
+        if thread_id is None and session is not None:
+            thread_id = session.session_id
+        if thread_id in replies:
+            await self._refuse_chat(
+                websocket,
+                replies[thread_id].conversation_id,
+                "reply_in_progress",
+                "A reply is still running in this conversation. Wait for it to finish.",
+            )
+            return None
+
+        user_id = self._verified_user_id(websocket, session) if session is not None else None
+        # Only running replies count, however many tabs they run in; an unverified tab counts its own.
+        running = len(self._running_user_replies(user_id)) if user_id is not None else len(replies)
+        limit = self.config.max_parallel_replies_per_user
+        if running >= limit:
+            # A reply already running in this conversation gets its usual refusal and replay, not the limit's.
+            if session is not None and await self._refuse_chat_into_live_turn(websocket, session):
+                return None
+            await self._refuse_chat(
+                websocket,
+                session.metadata.get("conversation_id") if session is not None else None,
+                "parallel_reply_limit",
+                f"You already have {limit} replies running. Wait for one to finish before starting another.",
+            )
+            return None
+
+        reply = _Reply()
+        # Counted before the turn starts, so another tab of the user checking meanwhile sees it.
+        if user_id is not None:
+            self._user_replies.setdefault(user_id, set()).add(reply.answered)
+        try:
+            turn = await self._start_chat_turn(websocket, data, reply)
+        except BaseException:
+            # A turn cancelled before it ran never sets it, and would count as running forever.
+            reply.answered.set()
+            self._forget_user_reply(user_id, reply.answered)
+            raise
+        turn.add_done_callback(lambda _: self._forget_user_reply(user_id, reply.answered))
+        if reply.thread_id is not None and not reply.answered.is_set():
+            replies[reply.thread_id] = reply
+        return turn
+
+    def _forget_user_reply(self, user_id: Optional[str], answered: asyncio.Event) -> None:
+        user_replies = self._user_replies.get(user_id) if user_id is not None else None
+        if user_replies is not None:
+            user_replies.discard(answered)
+            if not user_replies:
+                del self._user_replies[user_id]
+
+    async def _refuse_chat_into_live_turn(self, websocket: WebSocket, session: ChatSession) -> bool:
+        """Refuse a chat into a conversation whose turn runs in this process, as that turn would; False if none."""
+        if not self._conversation_persistence_active_for_session(session):
+            return False
+        conversation_id = session.metadata.get("conversation_id")
+        if conversation_id is None:
+            return False
+        async with self._thread_lock(conversation_id):
+            running = self._live_turns.get(conversation_id)
+            if running is None:
+                return False
+            await self._send_turn_refusal(websocket, conversation_id, running)
+        return True
+
+    async def _send_turn_refusal(self, websocket: WebSocket, conversation_id: str, running: _LiveTurn) -> None:
+        """Refuse a chat into ``running``'s conversation and replay ``running`` to a tab that may follow it.
+
+        Call with the conversation's thread lock held.
+        """
+        refusal: List[Dict[str, Any]] = [
+            {
+                "type": "error",
+                "code": "reply_in_progress",
+                "message": "A reply is still running in this conversation. Wait for it to finish.",
+                "conversation_id": conversation_id,
+                "timestamp": datetime.now().isoformat(),
+            }
+        ]
+        # Sent again because a tab that sent at the same time dropped it for its own pending message.
+        if (
+            websocket is not running.origin
+            and websocket not in running.caught_up
+            and self._can_follow(running, websocket)
+        ):
+            refusal += [self._turn_started_frame(conversation_id, running), *running.frames]
+        # Bounded: the running turn's lock is held, and this tab must not keep it. The
+        # replay stops if the tab signs out while it is being sent.
+        await self._send_to_viewers([websocket], refusal[:1])
+        await self._send_to_viewers([websocket], refusal[1:], user_id=running.user_id)
+
+    def _running_user_replies(self, user_id: Optional[str]) -> Set[asyncio.Event]:
+        """The unanswered replies of verified ``user_id`` in this process; empty for no user."""
+        if user_id is None:
+            return set()
+        running = {answered for answered in self._user_replies.get(user_id, ()) if not answered.is_set()}
+        if running:
+            self._user_replies[user_id] = running
+        else:
+            self._user_replies.pop(user_id, None)
+        return running
+
+    async def _refuse_chat(self, websocket: WebSocket, conversation_id: Optional[str], code: str, message: str) -> None:
+        await self._send_message(
+            websocket,
+            {
+                "type": "error",
+                "code": code,
+                "message": message,
+                "conversation_id": conversation_id,
+                "timestamp": datetime.now().isoformat(),
+            },
+        )
+
+    async def _start_chat_turn(self, websocket: WebSocket, data: Dict[str, Any], reply: _Reply) -> asyncio.Task:
         """Start a chat turn and return once it has resolved its thread.
 
         Until then the loop stays blocked, so a frame such as
         ``conversation_load`` cannot change which conversation the turn uses.
-        Returns the turn and an event set once its ``ai_response`` is sent.
         """
 
-        started = asyncio.Event()
-        answered = asyncio.Event()
-        turn = asyncio.create_task(self._run_chat_turn(websocket, data, started, answered))
-        waiter = asyncio.create_task(started.wait())
+        turn = asyncio.create_task(self._run_chat_turn(websocket, data, reply))
+        waiter = asyncio.create_task(reply.started.wait())
         try:
             await asyncio.wait({turn, waiter}, return_when=asyncio.FIRST_COMPLETED)
         except asyncio.CancelledError:
@@ -477,23 +652,23 @@ class WebSocketChatHandler:
             raise
         finally:
             waiter.cancel()
-        return turn, answered
+        return turn
 
-    async def _run_chat_turn(
-        self, websocket: WebSocket, data: Dict[str, Any], started: asyncio.Event, answered: asyncio.Event
-    ) -> None:
+    async def _run_chat_turn(self, websocket: WebSocket, data: Dict[str, Any], reply: _Reply) -> None:
         try:
-            await self._handle_chat_message(websocket, data, started=started, answered=answered)
+            await self._handle_chat_message(websocket, data, reply=reply)
         except Exception as e:
             logger.error(f"Error in message loop: {str(e)}")
             self._total_errors += 1
             try:
-                await self._send_error(websocket, f"Message processing error: {str(e)}")
+                await self._send_error(
+                    websocket, f"Message processing error: {str(e)}", conversation_id=reply.conversation_id
+                )
             except WebSocketError:
                 pass
         finally:
-            started.set()
-            answered.set()
+            reply.started.set()
+            reply.answered.set()
 
     async def _dispatch(self, websocket: WebSocket, message_type: str, message_data: Dict[str, Any]) -> None:
         """Route a non-chat client frame to its handler."""
@@ -530,6 +705,10 @@ class WebSocketChatHandler:
             await self._handle_config_reset(websocket, message_data)
         elif message_type == "refresh_session_token":
             await self._handle_refresh_session_token(websocket, message_data)
+        elif message_type == "skill_catalog":
+            await self._handle_skill_catalog(websocket)
+        elif message_type == "model_catalog":
+            await self._handle_model_catalog(websocket, message_data)
         else:
             await self._send_error(websocket, f"Unknown message type: {message_type}")
 
@@ -537,15 +716,15 @@ class WebSocketChatHandler:
         self,
         websocket: WebSocket,
         data: Dict[str, Any],
-        started: Optional[asyncio.Event] = None,
-        answered: Optional[asyncio.Event] = None,
+        reply: Optional[_Reply] = None,
     ):
         """Handle incoming chat message.
 
-        ``started`` is set once the turn's thread is resolved, right before the
-        graph runs; the message loop resumes reading from that point.
-        ``answered`` is set once the ``ai_response`` is sent, before the
-        post-response bookkeeping, so the client's next ``chat`` is accepted.
+        ``reply.started`` is set once the turn's thread is resolved, right
+        before the graph runs; the message loop resumes reading from that
+        point. ``reply.answered`` is set once the ``ai_response`` is sent,
+        before the post-response bookkeeping, so the conversation's next
+        ``chat`` is accepted.
         """
 
         session = await self.session_manager.get_session(websocket)
@@ -642,6 +821,8 @@ class WebSocketChatHandler:
         thread_id: Optional[str] = None
         conversation_id: Optional[str] = None
         live_turn: Optional[_LiveTurn] = None
+        # Set only while the graph runs: a failure then leaves calls the usage node never recorded.
+        unrecorded_turn_usage: Optional[_PendingTurnUsage] = None
         try:
             # Check if authentication is required before sending messages to LLM
             if self.config.require_tool_auth:
@@ -656,15 +837,32 @@ class WebSocketChatHandler:
             logger.info("Received user message (%d chars)", content_len)
             logger.debug("Received user message: %s", preview)
 
-            # Send typing indicator
-            await self._send_message(
-                websocket,
-                {
-                    "type": "typing",
-                    "message": "AI is thinking...",
-                    "timestamp": datetime.now().isoformat(),
-                },
-            )
+            command: SlashCommand | None = None
+            if getattr(self, "skill_service", None) is not None and is_literal_slash(user_message):
+                user_message = user_message[1:]
+            elif getattr(self, "skill_service", None) is not None:
+                try:
+                    command = parse_slash_command(user_message)
+                except SlashCommandError as error:
+                    await self._send_skill_error(websocket, error.code, error.message)
+                    return
+
+            # A slash command's typing indicator follows its skill_loaded, once its turn is reserved.
+            if command is None:
+                await self._send_message(
+                    websocket,
+                    {
+                        "type": "typing",
+                        "message": _THINKING_MESSAGE,
+                        # None until a new conversation is created for this turn.
+                        "conversation_id": (
+                            session.metadata.get("conversation_id")
+                            if self._conversation_persistence_active_for_session(session)
+                            else None
+                        ),
+                        "timestamp": datetime.now().isoformat(),
+                    },
+                )
 
             # Auth context: format verified-user info for injection into system prompt.
             # The rag_node (inside the graph) handles the actual injection.
@@ -681,6 +879,12 @@ class WebSocketChatHandler:
                 auth_handler=session.auth_handler,
                 metadata=session.metadata,
             )
+
+            # Before the config snapshot below: model_copy is shallow and freezes langchain_tools.
+            # The copy and the skill snapshot are taken with no await in between, so they match;
+            # another connection's rebind during this turn cannot change either.
+            turn_skill_snapshot = await self._refresh_turn_tools()
+            turn_config = self.config.model_copy()
 
             # ------------------------------------------------------------------
             # Dynamic parameter overrides.
@@ -713,7 +917,18 @@ class WebSocketChatHandler:
                 merged_overrides: Dict[str, Any] = {}
             else:
                 merged_overrides = {**session.metadata.get("config_overrides", {}), **valid_message_overrides}
-            effective_config = self.config.model_copy(update=merged_overrides) if merged_overrides else self.config
+                stale_reason = self._stale_selection_reason(merged_overrides)
+                if stale_reason:
+                    for key in ("provider", "model_id"):
+                        merged_overrides.pop(key, None)
+                        session.metadata.get("config_overrides", {}).pop(key, None)
+                    override_rejections = [*override_rejections, stale_reason]
+            # ``provider`` is persisted only; it is not a ChatConfig field.
+            config_updates = {key: value for key, value in merged_overrides.items() if key != "provider"}
+            # A local-inference model always runs with the default settings; the overrides stay for other providers.
+            if is_local_inference(config_updates.get("model_id", turn_config.model_id)):
+                config_updates = {key: value for key, value in config_updates.items() if key == "model_id"}
+            effective_config = turn_config.model_copy(update=config_updates) if config_updates else turn_config
             # NOTE: `valid_message_overrides` is only what arrived inline on *this*
             # chat message's `config_overrides` field -- it's normally empty when
             # overrides come from the settings sidebar, since those are sent as a
@@ -729,6 +944,12 @@ class WebSocketChatHandler:
                 session.metadata.get("config_overrides", {}),
                 merged_overrides,
             )
+
+            direct_load: DirectSkillLoad | None = None
+            if command is not None:
+                direct_load = await self._load_slash_command(websocket, session, command, effective_config)
+                if direct_load is None:
+                    return
 
             # Closure: send progress updates to the WebSocket client. Tagged
             # with the turn's conversation so a client that has since switched
@@ -770,6 +991,7 @@ class WebSocketChatHandler:
                     "artifact_store": artifact_store,
                     "artifact_scope": artifact_store.activate(session.connection_id, thread_id, session.user_id),
                 }
+            direct_frames = self._direct_load_frames(direct_load, conversation_id) if direct_load is not None else None
 
             # ------------------------------------------------------------------
             # Delegate entirely to LangGraph.
@@ -785,7 +1007,9 @@ class WebSocketChatHandler:
                     if conversation_id is not None:
                         # Registered before the first await, so a cancellation while the other tabs are
                         # told still finds the turn in ``live_turn`` and removes it.
-                        live_turn = self._register_live_turn(websocket, session, conversation_id, user_message)
+                        live_turn = self._register_live_turn(
+                            websocket, session, conversation_id, user_message, direct_frames
+                        )
                         await self._send_to_viewers(
                             self._turn_viewers(live_turn, conversation_id),
                             [self._turn_started_frame(conversation_id, live_turn), *live_turn.frames],
@@ -793,29 +1017,32 @@ class WebSocketChatHandler:
                         )
                     self._in_flight_threads[thread_id] = self._in_flight_threads.get(thread_id, 0) + 1
                 else:
-                    refusal: List[Dict[str, Any]] = [
-                        {
-                            "type": "error",
-                            "message": "A reply is still running in this conversation. Wait for it to finish.",
-                            "timestamp": datetime.now().isoformat(),
-                        }
-                    ]
-                    # Sent again because a tab that sent at the same time dropped it for its own pending message.
-                    if (
-                        websocket is not running.origin
-                        and websocket not in running.caught_up
-                        and self._can_follow(running, websocket)
-                    ):
-                        refusal += [self._turn_started_frame(conversation_id, running), *running.frames]
-                    # Bounded: the running turn's lock is held, and this tab must not keep it. The
-                    # replay stops if the tab signs out while it is being sent.
-                    await self._send_to_viewers([websocket], refusal[:1])
-                    await self._send_to_viewers([websocket], refusal[1:], user_id=running.user_id)
+                    await self._send_turn_refusal(websocket, conversation_id, running)
             if running is not None:
                 return
-            if started is not None:
-                started.set()
+            if reply is not None:
+                reply.thread_id = thread_id
+                reply.conversation_id = conversation_id
+                reply.started.set()
+            usage_ledger = UsageLedger()
+            title_pending = conversation_just_created and conversation_id is not None
+            unrecorded_turn_usage = _PendingTurnUsage(
+                ledger=usage_ledger,
+                session_id=session.session_id,
+                user_id=session.user_id,
+                model_id=effective_config.model_id,
+                chat_config=effective_config,
+            )
+            if artifact_config:
+                artifact_turn = (session.connection_id, thread_id)
+                self._artifact_turns[artifact_turn] = self._artifact_turns.get(artifact_turn, 0) + 1
             try:
+                # Inside the try: a cancellation while announcing still releases the thread reservation.
+                if direct_frames is not None:
+                    await self._announce_recorded_frames(websocket, conversation_id, live_turn, direct_frames)
+                elif conversation_just_created and live_turn is not None:
+                    # Its first typing went out before the conversation existed, so without an id.
+                    await self._announce_recorded_frames(websocket, conversation_id, live_turn, live_turn.frames[:1])
                 graph_state = await self.chat_graph.ainvoke(
                     {"user_message": user_message},
                     config={
@@ -827,10 +1054,14 @@ class WebSocketChatHandler:
                             "embedding_client": self.embedding_client,
                             "auth_context_text": auth_context_text,
                             "chat_config": effective_config,
+                            "skill_snapshot": turn_skill_snapshot,
                             "token_usage_store": self.token_usage_store,
                             "session_id": session.session_id,
                             "user_id": session.user_id,
                             **({"user_message_id": live_turn.user_message_id} if live_turn is not None else {}),
+                            **({"direct_messages": direct_load.messages} if direct_load is not None else {}),
+                            "usage_ledger": usage_ledger,
+                            "usage_finalized_later": title_pending,
                             **artifact_config,
                         }
                     },
@@ -841,6 +1072,9 @@ class WebSocketChatHandler:
                     self._in_flight_threads[thread_id] = remaining
                 else:
                     self._in_flight_threads.pop(thread_id, None)
+                if artifact_config:
+                    self._end_artifact_turn(session, thread_id)
+            unrecorded_turn_usage = None
             if live_turn is not None:
                 async with self._thread_lock(thread_id):
                     live_turn.answered = True
@@ -857,6 +1091,7 @@ class WebSocketChatHandler:
 
             response_metadata = final_response.get("metadata", {}).copy()
             response_metadata["model_id"] = effective_config.model_id
+            response_metadata["provider_id"] = provider_of(effective_config.model_id)
             # Human-readable name for the "Powered by ..." chat header.
             # Matches model_id above -- the *configured* model for this turn, not
             # necessarily whichever model actually answered (token_usage_node uses
@@ -903,9 +1138,11 @@ class WebSocketChatHandler:
 
             # Store per-turn feedback metadata in the live session so the
             # feedback handler can recover query / kb_sources by message_id.
+            # Tagged with its thread: the tab may be on another conversation by now.
             session.metadata.setdefault("feedback_meta", {})[message_id] = {
                 "query": user_message,
                 "kb_sources": response_metadata.get("kb_sources", []),
+                "thread_id": thread_id,
             }
 
             content_len, preview = _generate_message_preview(content, max_preview_len=500)
@@ -955,8 +1192,8 @@ class WebSocketChatHandler:
                     session.session_id,
                     conversation_id,
                 )
-            if answered is not None:
-                answered.set()
+            if reply is not None:
+                reply.answered.set()
 
             # Reactive-mode auth expiration: tool_node.py sets this when a
             # 401 couldn't be recovered via refresh-and-retry (no refresh
@@ -998,8 +1235,9 @@ class WebSocketChatHandler:
             # Auto-title a freshly created conversation in the background so
             # title-generation latency never delays the ai_response that was
             # just sent above. Fires once per conversation (only on the turn
-            # that created it).
-            if conversation_just_created and conversation_id is not None:
+            # that created it). The title call counts toward this turn, so the
+            # task also finalizes the turn's usage (``usage_updated``).
+            if title_pending:
                 self._spawn_title_task(
                     websocket,
                     conversation_id,
@@ -1008,12 +1246,20 @@ class WebSocketChatHandler:
                         {"role": "assistant", "content": content},
                     ],
                     turn=live_turn,
+                    turn_usage=_PendingTurnUsage(
+                        ledger=usage_ledger,
+                        session_id=session.session_id,
+                        user_id=session.user_id,
+                        model_id=graph_metadata.get("model_id") or effective_config.model_id,
+                        chat_config=effective_config,
+                        conversation_id=conversation_id,
+                    ),
                 )
 
-            # Token usage is now recorded inside the graph itself by
+            # Token usage is recorded inside the graph itself by
             # token_usage_node (runs for every chat_graph caller, not just
-            # this handler) — see token_usage_store in the ainvoke() config
-            # above. Nothing to do here.
+            # this handler) and attached to the final message as
+            # metadata["usage"], which response_metadata already carries.
 
         except asyncio.CancelledError:
             if live_turn is not None and self._live_turns.get(conversation_id) is live_turn:
@@ -1026,6 +1272,9 @@ class WebSocketChatHandler:
         except Exception as e:
             logger.error(f"Error processing chat message: {str(e)}")
             self._total_errors += 1
+
+            if unrecorded_turn_usage is not None:
+                await self._persist_failed_turn_usage(unrecorded_turn_usage)
 
             if thread_id is not None:
                 await self._close_interrupted_turn(thread_id)
@@ -1356,9 +1605,17 @@ class WebSocketChatHandler:
         }
 
     def _register_live_turn(
-        self, websocket: WebSocket, session: ChatSession, conversation_id: str, user_message: str
+        self,
+        websocket: WebSocket,
+        session: ChatSession,
+        conversation_id: str,
+        user_message: str,
+        first_frames: list[dict[str, Any]] | None = None,
     ) -> _LiveTurn:
-        """Register the turn ``websocket`` starts on ``conversation_id``. Call with its thread lock held."""
+        """Register the turn ``websocket`` starts on ``conversation_id``. Call with its thread lock held.
+
+        ``first_frames`` replace the initial ``typing`` frame followers are sent and replayed.
+        """
         now = datetime.now().isoformat()
         live = _LiveTurn(
             origin=websocket,
@@ -1368,9 +1625,10 @@ class WebSocketChatHandler:
             sender=session,
             sender_user_id=session.user_id,
         )
-        live.record(
+        for frame in first_frames or [
             {"type": "typing", "message": _THINKING_MESSAGE, "timestamp": now, "conversation_id": conversation_id}
-        )
+        ]:
+            live.record(frame)
         self._live_turns[conversation_id] = live
         return live
 
@@ -1382,21 +1640,23 @@ class WebSocketChatHandler:
         turn: Optional[_LiveTurn],
         log_errors: bool = True,
         finish: bool = False,
+        recorded: bool = False,
     ) -> None:
         """Send a frame of ``turn`` to the socket that started it and to every tab following it.
 
         ``turn`` is ``None`` for a request that never became a live turn (no conversation, or it
         failed before it was registered): its frame goes to ``origin`` alone, and never into the
         turn another tab may be running on the same conversation. ``finish`` says the frame ends
-        the turn; it stops being live. A send to ``origin`` that fails raises ``WebSocketError``
-        once the followers have had the frame.
+        the turn; it stops being live. ``recorded`` says the turn already holds the frame and its
+        followers were sent it when it was registered: it goes to ``origin`` alone. A send to
+        ``origin`` that fails raises ``WebSocketError`` once the followers have had the frame.
         """
         if conversation_id is None or turn is None:
             await self._send_message(origin, frame, log_errors=log_errors)
             return
         async with self._thread_lock(conversation_id):
             viewers: List[WebSocket] = []
-            if self._live_turns.get(conversation_id) is turn:
+            if not recorded and self._live_turns.get(conversation_id) is turn:
                 viewers = self._turn_viewers(turn, conversation_id)
                 if finish:
                     del self._live_turns[conversation_id]
@@ -1668,7 +1928,7 @@ class WebSocketChatHandler:
 
         kb_sources = fb_meta.get("kb_sources", [])
         model_id_from_msg = ai_message_dict.get("metadata", {}).get("model_id")
-
+        feedback_model_id = model_id_from_msg or self.config.model_id
         # Optional pluggable metadata enrichment (no-op when URL is unset).
         entry_metadata: Dict[str, Any] = {}
         if self.config.feedback_metadata_enrichment_url is not None:
@@ -1691,7 +1951,8 @@ class WebSocketChatHandler:
                 correction_text=data.get("correction_text"),
                 user_comment=data.get("user_comment"),
                 kb_sources_used=kb_sources,
-                model_id=model_id_from_msg or self.config.model_id,
+                model_id=feedback_model_id,
+                provider_id=model_ref_for(feedback_model_id).provider_id,
                 conversation_history=conversation_history,
                 entry_metadata=entry_metadata,
             )
@@ -1796,6 +2057,7 @@ class WebSocketChatHandler:
             (checkpoint_state.values or {}).get("messages", []) if checkpoint_state else []
         )
 
+        raw_messages = with_final_usage(raw_messages, await self._final_usage(session.metadata.get("conversation_id")))
         history = self._format_history_messages(raw_messages)
 
         await self._send_message(
@@ -1862,6 +2124,45 @@ class WebSocketChatHandler:
         if isinstance(store, ArtifactStore):
             store.deactivate(session.connection_id)
 
+    def _leave_conversation_artifacts(self, session: ChatSession) -> None:
+        """Revoke the scope of the conversation the tab leaves, unless a turn of this tab is still using it.
+
+        That turn revokes it when it ends (``_end_artifact_turn``); revoking it now would fail the turn as soon as
+        it archives a message.
+        """
+        store = getattr(self.session_manager, "artifact_store", None)
+        thread_id = self._active_thread_id(session)
+        if (
+            isinstance(store, ArtifactStore)
+            and thread_id is not None
+            and not self._artifact_turns.get((session.connection_id, thread_id))
+        ):
+            store.deactivate(session.connection_id, thread_id)
+
+    def _end_artifact_turn(self, session: ChatSession, thread_id: str) -> None:
+        """Release the artifact scope a turn ran with, revoking it if the tab has left the turn's conversation."""
+        key = (session.connection_id, thread_id)
+        remaining = self._artifact_turns.get(key, 1) - 1
+        if remaining > 0:
+            self._artifact_turns[key] = remaining
+            return
+        self._artifact_turns.pop(key, None)
+        store = getattr(self.session_manager, "artifact_store", None)
+        if isinstance(store, ArtifactStore) and self._active_thread_id(session) != thread_id:
+            store.deactivate(session.connection_id, thread_id)
+
+    @staticmethod
+    def _keep_feedback_meta(session: ChatSession, thread_id: Optional[str]) -> None:
+        """Drop the per-turn feedback cache of every conversation but ``thread_id`` (all of it for ``None``)."""
+        cached = session.metadata.pop("feedback_meta", None)
+        kept = {
+            message_id: meta
+            for message_id, meta in (cached or {}).items()
+            if thread_id is not None and meta.get("thread_id") == thread_id
+        }
+        if kept:
+            session.metadata["feedback_meta"] = kept
+
     def _reset_artifacts(self, session: ChatSession) -> None:
         store = getattr(self.session_manager, "artifact_store", None)
         if isinstance(store, ArtifactStore):
@@ -1898,12 +2199,29 @@ class WebSocketChatHandler:
         if override_mode not in ("message", "session"):
             return {}, [f"override_mode must be 'message' or 'session', got {override_mode!r}"]
 
-        valid_overrides, rejection_reasons = self.config.validate_overrides(raw_overrides)
+        session_overrides = session.metadata.get("config_overrides", {})
+        valid_overrides, rejection_reasons = self.config.validate_overrides(
+            raw_overrides, current_model_id=session_overrides.get("model_id")
+        )
 
         if override_mode == "session" and valid_overrides:
-            session.metadata.setdefault("config_overrides", {}).update(valid_overrides)
+            session_overrides = session.metadata.setdefault("config_overrides", {})
+            if "model_id" in valid_overrides and "provider" not in valid_overrides:
+                # The provider follows the newly selected model.
+                session_overrides.pop("provider", None)
+            session_overrides.update(valid_overrides)
 
         return valid_overrides, rejection_reasons
+
+    def _stale_selection_reason(self, overrides: Dict[str, Any]) -> Optional[str]:
+        """Notice when the selected provider or model is no longer available (e.g. removed from the provider list)."""
+        if "model_id" in overrides:
+            reason = model_unavailable_reason(overrides["model_id"], self.config)
+        elif "provider" in overrides:
+            reason = provider_unavailable_reason(overrides["provider"], self.config)
+        else:
+            return None
+        return f"{reason}; this turn uses the default provider and model" if reason else None
 
     async def _handle_config_update(self, websocket: WebSocket, data: Dict[str, Any]):
         """Handle a ``config_update`` message: validate dynamic parameter
@@ -2063,6 +2381,8 @@ class WebSocketChatHandler:
         """
         if not self._user_settings_persistence_active(session):
             return
+        if "model_id" in settings:
+            settings = {**settings, "provider": model_ref_for(settings["model_id"]).provider_id}
         try:
             await self.user_settings_store.set_settings(session.user_id, settings)
         except Exception:
@@ -2207,9 +2527,12 @@ class WebSocketChatHandler:
         conversation_id: str,
         messages: List[Dict[str, Any]],
         turn: Optional[_LiveTurn] = None,
+        turn_usage: Optional[_PendingTurnUsage] = None,
     ) -> None:
         """Start auto-titling for ``conversation_id``, tracked so a rename can cancel it."""
-        task = self._spawn_background_task(self._generate_and_apply_title(websocket, conversation_id, messages, turn))
+        task = self._spawn_background_task(
+            self._generate_and_apply_title(websocket, conversation_id, messages, turn, turn_usage)
+        )
         self._pending_title_tasks[conversation_id] = task
 
         def _forget(t: "asyncio.Task[Any]") -> None:
@@ -2229,37 +2552,32 @@ class WebSocketChatHandler:
         if task is not None and not task.done():
             task.cancel()
 
-    def _build_title_llm_client(self) -> Optional[Any]:
+    def _build_title_llm_client(self, model_id: Optional[str] = None) -> Optional[Any]:
         """Build a lightweight LLM client for conversation-title generation.
 
-        Uses ``conversation_title_model_id`` when configured, falling back
-        to the main chat ``model_id``. Returns ``None`` (triggering the
-        truncated-first-message fallback in
+        Uses ``model_id`` (see :meth:`_title_model_id`), or the configured
+        title model. Returns ``None`` (triggering the truncated-first-message
+        fallback in
         :func:`~autolangchat.conversation_titler.generate_conversation_title`)
-        when ``langchain-aws`` isn't installed or client construction fails.
+        when titles are turned off (``conversation_title_enabled``), when the
+        provider's SDK isn't installed or when client construction fails.
         """
+        if not self.config.conversation_title_enabled:
+            return None
+        # Titles are short (5-8 words); sampling parameters are omitted, since
+        # they don't help titles and some models reject temperature/top_p.
+        params = ChatModelParams(max_tokens=60)
         try:
-            from langchain_aws import ChatBedrockConverse
+            return get_provider_registry(self.config).build_chat_model(model_id or self._title_model_id(), params)
         except ImportError:
             return None
-
-        model_id = self.config.conversation_title_model_id or self.config.model_id
-        kwargs = build_bedrock_kwargs(
-            model_id,
-            self.config,
-            # Titles are short (5-8 words); keep the cap small.
-            max_tokens=60,
-            # Titles don't benefit from sampling tweaks, and passing them
-            # would break models that reject temperature/top_p.
-            temperature=None,
-            top_p=None,
-        )
-
-        try:
-            return ChatBedrockConverse(**kwargs)
         except Exception:
             logger.warning("Failed to build title-generation LLM client", exc_info=True)
             return None
+
+    def _title_model_id(self, chat_model: Optional[str] = None) -> str:
+        """The configured title model, else ``chat_model`` (the model of the turn being titled), else the default."""
+        return self.config.conversation_title_model_id or chat_model or self.config.model_id
 
     async def _generate_and_apply_title(
         self,
@@ -2267,6 +2585,7 @@ class WebSocketChatHandler:
         conversation_id: str,
         messages: List[Dict[str, Any]],
         turn: Optional[_LiveTurn] = None,
+        turn_usage: Optional[_PendingTurnUsage] = None,
     ) -> None:
         """Fire-and-forget: title a freshly created conversation and notify the client.
 
@@ -2286,13 +2605,24 @@ class WebSocketChatHandler:
         is still unset, and ``conversation_titled`` is not sent otherwise.
         ``asyncio.CancelledError`` (from ``_cancel_pending_title``)
         propagates so the task ends as cancelled.
+
+        With ``turn_usage``, the title call is recorded in the initiating
+        turn's ledger and the turn is finalized (``usage_updated``) whether
+        or not a title was generated. That frame reaches the same tabs as
+        ``conversation_titled``.
         """
         try:
             conversation = await self.conversation_store.get_conversation(conversation_id)
             if conversation is None or conversation.get("title"):
                 return
-            llm_client = self._build_title_llm_client()
-            title = await generate_conversation_title(llm_client, messages)
+            title_model = self._title_model_id(turn_usage.model_id if turn_usage else None)
+            llm_client = self._build_title_llm_client(title_model)
+            title = await generate_conversation_title(
+                llm_client,
+                messages,
+                usage_ledger=turn_usage.ledger if turn_usage else None,
+                model_id=title_model,
+            )
             owner = conversation.get("user_id")
             # Written and announced under the lock deletes take, so the title of a conversation
             # deleted meanwhile never reaches a tab after that delete's notice.
@@ -2316,6 +2646,95 @@ class WebSocketChatHandler:
                     await self._send_to_viewers([websocket], [titled], timeout=_OWN_SEND_TIMEOUT_SECONDS)
         except Exception:
             logger.warning("Conversation auto-titling failed for conversation_id=%s", conversation_id, exc_info=True)
+        finally:
+            if turn_usage is not None:
+                await asyncio.shield(
+                    self._spawn_background_task(self._finalize_turn_usage(websocket, turn_usage, turn))
+                )
+
+    async def _persist_failed_turn_usage(self, turn_usage: _PendingTurnUsage) -> None:
+        """Best-effort final usage row for the calls a failed turn made before it raised."""
+        chat_config = turn_usage.chat_config
+        ledger = turn_usage.ledger
+        if not ledger.events or self.token_usage_store is None or not chat_config.token_usage_enabled:
+            return
+        try:
+            _, estimate = summarize_usage(ledger, final=True, pricing_table=chat_config.pricing_table)
+            await persist_turn_usage(
+                self.token_usage_store,
+                ledger,
+                session_id=turn_usage.session_id,
+                user_id=turn_usage.user_id,
+                model_id=turn_usage.model_id,
+                provider_id=get_provider_registry(chat_config).resolve(turn_usage.model_id).provider_id,
+                estimate=estimate,
+                final=True,
+                timeout=chat_config.token_usage_write_timeout,
+            )
+        except Exception:
+            logger.warning("Failed to persist usage of failed turn_id=%s", ledger.turn_id, exc_info=True)
+
+    async def _finalize_turn_usage(
+        self, websocket: WebSocket, turn_usage: _PendingTurnUsage, turn: Optional[_LiveTurn] = None
+    ) -> None:
+        """Upsert the turn's final usage row (when enabled), keep the summary for history and send ``usage_updated``."""
+        ledger = turn_usage.ledger
+        if not ledger.events:
+            return
+        try:
+            chat_config = turn_usage.chat_config
+            summary, estimate = summarize_usage(ledger, final=True, pricing_table=chat_config.pricing_table)
+            await self._keep_final_usage(turn_usage.conversation_id, ledger.turn_id, summary)
+            if self.token_usage_store is not None and chat_config.token_usage_enabled:
+                await persist_turn_usage(
+                    self.token_usage_store,
+                    ledger,
+                    session_id=turn_usage.session_id,
+                    user_id=turn_usage.user_id,
+                    model_id=turn_usage.model_id,
+                    provider_id=get_provider_registry(chat_config).resolve(turn_usage.model_id).provider_id,
+                    estimate=estimate,
+                    final=True,
+                    timeout=chat_config.token_usage_write_timeout,
+                )
+            updated = {
+                "type": "usage_updated",
+                "message_id": ledger.turn_id,
+                "usage": summary,
+                "conversation_id": turn_usage.conversation_id,
+                "timestamp": datetime.now().isoformat(),
+            }
+            # Same audience as the turn's ai_response: the verified sender's other tabs, then the origin.
+            if turn is not None:
+                await self._send_to_other_sessions(turn.user_id, websocket, updated)
+            if turn is None or self._origin_is_still_sender(turn):
+                await self._send_to_viewers([websocket], [updated], timeout=_OWN_SEND_TIMEOUT_SECONDS)
+        except Exception:
+            logger.warning("Failed to finalize usage for turn_id=%s", ledger.turn_id, exc_info=True)
+
+    async def _keep_final_usage(self, conversation_id: Optional[str], message_id: str, usage: Dict[str, Any]) -> None:
+        """Store the final summary beside the conversation, where history loads pick it up.
+
+        The checkpointed message keeps its pending summary: rewriting the checkpoint here could
+        overwrite a turn another worker is checkpointing.
+        """
+        if conversation_id is None or self.conversation_store is None:
+            return
+        try:
+            await self.conversation_store.set_final_usage(conversation_id, message_id, usage)
+        except Exception:
+            logger.warning("Failed to keep final usage for turn_id=%s", message_id, exc_info=True)
+
+    async def _final_usage(self, conversation_id: Optional[str]) -> Dict[str, Dict[str, Any]]:
+        """Final usage summaries of ``conversation_id`` by message id; empty if unavailable."""
+        if conversation_id is None or self.conversation_store is None:
+            return {}
+        try:
+            final_usage = await self.conversation_store.get_final_usage(conversation_id)
+        except Exception:
+            logger.warning("Failed to read final usage for conversation_id=%s", conversation_id, exc_info=True)
+            return {}
+        return final_usage if isinstance(final_usage, dict) else {}
 
     async def _handle_conversation_list(self, websocket: WebSocket, data: Dict[str, Any]) -> None:
         """Handle a ``conversation_list`` request — return the user's conversations."""
@@ -2379,11 +2798,11 @@ class WebSocketChatHandler:
         if session is None:
             return
 
-        self._deactivate_artifacts(session)
+        self._leave_conversation_artifacts(session)
         session.metadata["conversation_id"] = None
         # Stale per-turn feedback cache from the previous conversation no
         # longer applies once we've detached from it.
-        session.metadata.pop("feedback_meta", None)
+        self._keep_feedback_meta(session, None)
 
     async def _handle_conversation_load(self, websocket: WebSocket, data: Dict[str, Any]) -> None:
         """Handle a ``conversation_load`` request — switch this connection to an existing conversation."""
@@ -2464,15 +2883,16 @@ class WebSocketChatHandler:
                             )
 
                 # A running turn is shown from its own frames below, not from what it has checkpointed so far.
+                raw_messages = with_final_usage(raw_messages, await self._final_usage(conversation_id))
                 history = self._format_history_messages(
                     raw_messages if live is None else _before_running_turn(raw_messages, live.user_message_id)
                 )
 
-                self._deactivate_artifacts(session)
+                self._leave_conversation_artifacts(session)
                 session.metadata["conversation_id"] = conversation_id
-                # Switching conversations invalidates the per-turn feedback cache
-                # collected against the previously active thread.
-                session.metadata.pop("feedback_meta", None)
+                # Only the loaded conversation's per-turn feedback cache still applies, including that of a
+                # reply which finished while the tab was elsewhere.
+                self._keep_feedback_meta(session, conversation_id)
 
                 loaded = {
                     "type": "conversation_loaded",
@@ -3235,17 +3655,121 @@ class WebSocketChatHandler:
                 logger.error(f"Failed to send message: {str(e)}")
             raise WebSocketError(f"Failed to send message: {str(e)}")
 
-    async def _send_error(self, websocket: WebSocket, error_message: str):
-        """Send error message to client"""
+    async def _send_error(self, websocket: WebSocket, error_message: str, conversation_id: Optional[str] = None):
+        """Send error message to client; ``conversation_id`` scopes it to the reply of that conversation."""
 
+        frame: Dict[str, Any] = {
+            "type": "error",
+            "message": error_message,
+            "timestamp": datetime.now().isoformat(),
+        }
+        if conversation_id is not None:
+            frame["conversation_id"] = conversation_id
+        await self._send_message(websocket, frame)
+
+    async def _send_skill_error(self, websocket: WebSocket, code: str, message: str) -> None:
+        """Refuse a slash command; it is sent before any turn starts, so nothing is checkpointed."""
         await self._send_message(
             websocket,
-            {
-                "type": "error",
-                "message": error_message,
-                "timestamp": datetime.now().isoformat(),
-            },
+            {"type": "skill_error", "code": code, "message": message, "timestamp": datetime.now().isoformat()},
         )
+
+    async def _handle_skill_catalog(self, websocket: WebSocket) -> None:
+        """Answer ``skill_catalog`` with the enabled skills, as ``GET {chat}/skills/catalog`` does.
+
+        Served on the socket so any credential the socket authenticated with (not only the SSO
+        cookie the HTTP route can see) is enough. A refusal is a ``skill_catalog`` frame with an
+        ``error`` and no items, never ``skill_error``, which would refuse a chat message.
+        """
+        session = await self.session_manager.get_session(websocket)
+        if not session:
+            await self._send_error(websocket, "Session not found")
+            return
+
+        frame: Dict[str, Any] = {"type": "skill_catalog", "items": [], "timestamp": datetime.now().isoformat()}
+        authenticated = session.credentials is not None and session.credentials.get_auth_type_string() != "none"
+        if self.config.require_tool_auth and not authenticated:
+            frame["error"] = {"code": "authentication_required", "message": "Authenticate to list skills."}
+        elif getattr(self, "skill_service", None) is None:
+            frame["error"] = {"code": SKILLS_UNAVAILABLE, "message": "Skills are not available right now."}
+        else:
+            try:
+                frame["items"] = [entry.model_dump(mode="json") for entry in await self.skill_service.list_catalog()]
+            except SkillLoadError as error:
+                frame["error"] = {"code": error.code, "message": error.message}
+        await self._send_message(websocket, frame)
+
+    async def _handle_model_catalog(self, websocket: WebSocket, data: Dict[str, Any]) -> None:
+        """Answer ``model_catalog`` with the configured providers and, for a ``provider_id``, its selectable models.
+
+        The ids in the reply are what a ``model_id`` override (``config_update``) accepts. Only ``id`` and ``label``
+        of a provider are exposed, as everywhere else. An unknown ``provider_id`` gets a ``model_catalog`` frame
+        with an ``error`` and no models; so does an unauthenticated socket when tool auth is required (as for
+        ``skill_catalog``), with no providers either.
+        """
+        session = await self.session_manager.get_session(websocket)
+        if not session:
+            await self._send_error(websocket, "Session not found")
+            return
+
+        frame: Dict[str, Any] = {"type": "model_catalog", "providers": [], "timestamp": datetime.now().isoformat()}
+        authenticated = session.credentials is not None and session.credentials.get_auth_type_string() != "none"
+        if self.config.require_tool_auth and not authenticated:
+            frame["error"] = {"code": "authentication_required", "message": "Authenticate to list models."}
+            await self._send_message(websocket, frame)
+            return
+
+        providers = self.config.get_providers_for_ui()
+        frame["providers"] = providers
+        provider_id = data.get("provider_id")
+        if provider_id is not None:
+            if isinstance(provider_id, str) and provider_id in {provider["id"] for provider in providers}:
+                frame["provider_id"] = provider_id
+                frame["models"] = self.config.get_provider_models_for_ui(provider_id)
+            else:
+                frame["error"] = {"code": "unknown_provider", "message": "That provider is not configured."}
+        await self._send_message(websocket, frame)
+
+    async def _load_slash_command(
+        self, websocket: WebSocket, session: ChatSession, command: SlashCommand, chat_config: ChatConfig
+    ) -> DirectSkillLoad | None:
+        """Load ``command``'s skill for a turn on ``chat_config``'s model; ``None`` once ``skill_error`` is sent.
+
+        A model without tool calling is refused: the load is replayed to it as a tool call and its result.
+        """
+        if not capabilities_for(chat_config.model_id, chat_config).tool_calling:
+            await self._send_skill_error(
+                websocket,
+                TOOLS_UNSUPPORTED,
+                f"The selected model cannot run skills. Choose a model with tool support to use /{command.name}.",
+            )
+            return None
+        try:
+            return await load_slash_command(self.skill_service, command, actor=session.user_id)
+        except SkillLoadError as error:
+            await self._send_skill_error(websocket, error.code, error.message)
+            return None
+
+    @staticmethod
+    def _direct_load_frames(load: DirectSkillLoad, conversation_id: str | None) -> list[dict[str, Any]]:
+        """The ``skill_loaded`` and first ``typing`` frames that open the turn ``load`` starts."""
+        common = {"timestamp": datetime.now().isoformat(), "conversation_id": conversation_id}
+        return [
+            {"type": "skill_loaded", "name": load.name, "revision": load.revision, "message_id": load.message_id}
+            | common,
+            {"type": "typing", "message": _THINKING_MESSAGE} | common,
+        ]
+
+    async def _announce_recorded_frames(
+        self, websocket: WebSocket, conversation_id: str | None, turn: _LiveTurn | None, frames: list[dict[str, Any]]
+    ) -> None:
+        """Send the reserved turn's first ``frames`` to its sender; followers had them at registration."""
+        try:
+            for frame in frames:
+                await self._send_turn_frame(websocket, conversation_id, frame, turn, recorded=True)
+        except WebSocketError:
+            # The turn runs anyway; its answer is checkpointed for when the conversation is reloaded.
+            logger.debug("Could not announce the slash command of a closed connection")
 
     def _get_client_ip(self, websocket: WebSocket) -> str:
         """Extract client IP address from WebSocket"""
@@ -3298,6 +3822,21 @@ class WebSocketChatHandler:
             "sessions": session_stats,
             "tools": {},
         }
+
+    async def _refresh_turn_tools(self) -> Optional[Any]:
+        """Rebind the tools if the skill catalog changed and return the snapshot they were bound from.
+
+        A failure keeps the current binding instead of failing the turn (returns ``None``).
+        """
+        # getattr: tests build handlers with __new__.
+        tool_manager = getattr(self, "tool_manager", None)
+        if tool_manager is None:
+            return None
+        try:
+            return await tool_manager.refresh()
+        except Exception:
+            logger.warning("Could not refresh the tools for this turn; keeping the current binding", exc_info=True)
+            return None
 
     def _format_auth_context(self, user_info: Optional[Dict[str, Any]]) -> str:
         """Format authenticated user information for injection into system prompt."""

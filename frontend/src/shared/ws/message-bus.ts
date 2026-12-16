@@ -1,9 +1,11 @@
 import { z } from 'zod'
 
 import type { LogContext, Logger } from '@/shared/logging/logger'
+import { skillFrameSchemas } from '@/shared/ws/skill-frames'
 import { toolCallEndFrameSchema, toolCallStartFrameSchema } from '@/shared/ws/tool-frames'
+import { usageSchema, usageUpdatedFrameSchema } from '@/shared/ws/usage-frames'
 
-export type ContextId = 'iam' | 'messaging' | 'feedback' | 'model-config' | 'conversation'
+export type ContextId = 'iam' | 'messaging' | 'feedback' | 'model-config' | 'conversation' | 'skills'
 
 const serverFrame = <Type extends string>(type: Type) =>
   z
@@ -22,25 +24,15 @@ const metadataSchema = z
     // against a live backend response). Kept optional: a rejected frame is dropped silently by
     // `receive`, which freezes the UI on "AI is typing", so metadata is never worth failing on.
     message_id: z.string().optional(),
-    usage: z
-      .object({
-        // Bedrock's usage_metadata is read with `.get()`, so either count can arrive as null.
-        input_tokens: z.number().nullable().optional(),
-        output_tokens: z.number().nullable().optional(),
-        // Prompt-caching subsets of input_tokens (XMGPLAT-11867); this object is `.strict()`, so
-        // they must be listed or every cached answer would be dropped.
-        cache_read_tokens: z.number().nullable().optional(),
-        cache_write_tokens: z.number().nullable().optional(),
-      })
-      .strict()
-      .optional(),
+    usage: usageSchema.optional(),
     timestamp: z.string().min(1).optional(),
     model_id: z.string(),
     model_name: z.string(),
+    provider_id: z.string().optional(),
     tool_call_rounds: z.number(),
     total_tool_calls: z.number(),
     preprocessing_applied: z.boolean(),
-    rejected_overrides: z.record(z.string(), z.unknown()).optional(),
+    rejected_overrides: z.array(z.unknown()).optional(),
     input_tokens: z.number().optional(),
     output_tokens: z.number().optional(),
     cache_read_tokens: z.number().optional(),
@@ -144,7 +136,10 @@ export const ServerFrameSchema = z.discriminatedUnion('type', [
   toolCallStartFrameSchema,
   toolCallEndFrameSchema,
   aiResponseFrameSchema,
-  serverFrame('error').extend({ message: z.string() }),
+  usageUpdatedFrameSchema,
+  // A chat refusal carries a `code`; an error of a reply carries its conversation, like its progress.
+  serverFrame('error').extend({ message: z.string(), code: z.string().optional(), conversation_id: z.string().nullable().optional() }),
+  ...skillFrameSchemas,
   serverFrame('pong'),
   serverFrame('history').extend({ messages: z.array(messageSchema) }),
   serverFrame('history_cleared').extend({ message: z.string() }),
@@ -217,7 +212,11 @@ export const FRAME_OWNER = {
   tool_call_start: 'messaging',
   tool_call_end: 'messaging',
   ai_response: 'messaging',
+  usage_updated: 'messaging',
   error: 'messaging',
+  skill_loaded: 'messaging',
+  skill_error: 'messaging',
+  skill_catalog: 'skills',
   pong: 'messaging',
   history: 'messaging',
   history_cleared: 'messaging',

@@ -51,15 +51,18 @@ describe('toChatBootstrap', () => {
       expect(result.value.availableModels[0]).toEqual({
         id: 'us.anthropic.claude-sonnet-5',
         name: 'Claude Sonnet 5 (US)',
-        provider: 'Anthropic',
+        modelFamily: 'Anthropic',
         supportsTemperature: false,
+        maxInputTokens: null,
         maxOutputTokens: 128000,
       });
+      expect(result.value.availableModelGroups[0]?.modelFamily).toBe('Anthropic');
       expect(result.value.availableModelGroups[0]?.models[0]).toEqual({
         id: 'us.anthropic.claude-sonnet-5',
         name: 'Claude Sonnet 5 (US)',
-        provider: 'Anthropic',
+        modelFamily: 'Anthropic',
         supportsTemperature: false,
+        maxInputTokens: null,
         maxOutputTokens: 128000,
       });
     }
@@ -125,6 +128,41 @@ describe('toChatBootstrap', () => {
     const result = toChatBootstrap({ ...bootstrapConfig, ssoSessionRenewalIntervalSeconds: interval });
 
     expect(isErr(result)).toBe(true);
+  });
+
+  // XMGPLAT-12426: only a provider's id, label and local_inference flag are ever kept.
+  it('parses the provider catalog, keeping only provider ids, labels and the local-inference flag', () => {
+    const result = toChatBootstrap({
+      ...bootstrapConfig,
+      providers: [
+        { id: 'bedrock', label: 'Amazon Bedrock' },
+        { id: 'local', label: 'Local models', local_inference: true, type: 'openai_compatible', base_url: 'http://10.0.0.1:8000/v1' },
+      ],
+      defaultProvider: 'bedrock',
+      providerModels: {
+        local: [{ id: 'local:qwen3', name: 'Qwen 3', model_family: 'Qwen', supports_temperature: true, max_input_tokens: 32768, max_output_tokens: null }],
+      },
+    });
+
+    expect(isOk(result)).toBe(true);
+    if (isOk(result)) {
+      expect(result.value.providers).toEqual([
+        { id: 'bedrock', label: 'Amazon Bedrock', localInference: false },
+        { id: 'local', label: 'Local models', localInference: true },
+      ]);
+      expect(result.value.defaultProvider).toBe('bedrock');
+      expect(result.value.providerModels.local).toEqual([
+        { id: 'local:qwen3', name: 'Qwen 3', modelFamily: 'Qwen', supportsTemperature: true, maxInputTokens: 32768, maxOutputTokens: null },
+      ]);
+    }
+  });
+
+  it('defaults the provider catalog to empty when an older bootstrap omits it', () => {
+    const result = toChatBootstrap(bootstrapConfig);
+
+    expect(isOk(result) && result.value.providers).toEqual([]);
+    expect(isOk(result) && result.value.defaultProvider).toBeNull();
+    expect(isOk(result) && result.value.providerModels).toEqual({});
   });
 
   it('returns err (never throws) for a completely malformed payload', () => {

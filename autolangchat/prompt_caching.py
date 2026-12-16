@@ -36,16 +36,15 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, Iterable, List, Optional
 
-from .context_budget import estimate_tokens, estimate_tool_schema_tokens, provider_for_model
+from .context_budget import estimate_tokens, estimate_tool_schema_tokens, family_for_model
 from .model_capabilities import (
     get_model_profile,
     get_prompt_cache_max_checkpoints,
     get_prompt_cache_max_tokens,
     get_prompt_cache_min_tokens,
     supports_prompt_cache_ttl,
-    supports_prompt_caching,
-    supports_tool_calling,
 )
+from .providers import capabilities_for, get_catalog_registry
 
 logger = logging.getLogger(__name__)
 
@@ -56,10 +55,20 @@ SYSTEM_PREFIX_CHARS_KEY = "cache_prefix_chars"
 DEFAULT_PROMPT_CACHE_TTL = "5m"
 
 
+def _provider_model_id(model_id: str) -> str:
+    """``model_id`` without its provider prefix, as the Bedrock cachePoint limit tables are keyed."""
+    try:
+        return get_catalog_registry().resolve(model_id).model_id
+    except ValueError:
+        return model_id
+
+
 def prompt_caching_active(chat_config: Any, model_id: Optional[str]) -> bool:
     """Whether cachePoint blocks may be sent to ``model_id`` under ``chat_config``."""
     return bool(
-        model_id and getattr(chat_config, "prompt_caching_enabled", False) is True and supports_prompt_caching(model_id)
+        model_id
+        and getattr(chat_config, "prompt_caching_enabled", False) is True
+        and capabilities_for(model_id, chat_config).prompt_caching
     )
 
 
@@ -71,7 +80,7 @@ def cache_point_block(model_id: str, ttl: Optional[str]) -> Dict[str, Any]:
     """
     cache_point: Dict[str, Any] = {"type": "default"}
     if ttl and ttl != DEFAULT_PROMPT_CACHE_TTL:
-        if supports_prompt_cache_ttl(model_id, ttl):
+        if supports_prompt_cache_ttl(_provider_model_id(model_id), ttl):
             cache_point["ttl"] = ttl
         else:
             logger.debug("Model %s doesn't support prompt-cache ttl=%s; using the 5m default", model_id, ttl)
@@ -110,10 +119,10 @@ def _content_text(content: Any) -> str:
     return str(content or "")
 
 
-def _message_tokens(message: Any, provider: str) -> int:
-    tokens = estimate_tokens(_content_text(getattr(message, "content", "")), provider=provider)
+def _message_tokens(message: Any, family: str) -> int:
+    tokens = estimate_tokens(_content_text(getattr(message, "content", "")), family=family)
     for tool_call in getattr(message, "tool_calls", None) or []:
-        tokens += estimate_tokens(str(tool_call.get("args") or ""), provider=provider)
+        tokens += estimate_tokens(str(tool_call.get("args") or ""), family=family)
     return tokens
 
 
@@ -147,17 +156,18 @@ def apply_cache_points(
     """
     from langchain_core.messages import AIMessage, SystemMessage, ToolMessage
 
-    budget = get_prompt_cache_max_checkpoints(model_id)
-    min_tokens = get_prompt_cache_min_tokens(model_id) or 0
-    max_tokens = get_prompt_cache_max_tokens(model_id)
+    bedrock_model_id = _provider_model_id(model_id)
+    budget = get_prompt_cache_max_checkpoints(bedrock_model_id)
+    min_tokens = get_prompt_cache_min_tokens(bedrock_model_id) or 0
+    max_tokens = get_prompt_cache_max_tokens(bedrock_model_id)
     if budget <= 0:
         return 0
 
-    provider = provider_for_model(model_id)
+    family = family_for_model(model_id)
     cache_point = cache_point_block(model_id, ttl)
-    tool_results_cacheable = bool(get_model_profile(model_id).get("prompt_cache_tool_results", True))
-    bound_tools = tools if tools and supports_tool_calling(model_id) else None
-    prefix_tokens = estimate_tool_schema_tokens(bound_tools, provider=provider) if bound_tools else 0
+    tool_results_cacheable = bool(get_model_profile(bedrock_model_id).get("prompt_cache_tool_results", True))
+    bound_tools = tools if tools and capabilities_for(model_id).tool_calling else None
+    prefix_tokens = estimate_tool_schema_tokens(bound_tools, family=family) if bound_tools else 0
     placed = 0
 
     # Bedrock sends one merged system block list; the stable prefix is the
@@ -169,7 +179,7 @@ def apply_cache_points(
         if text:
             split = len(text) if system_prefix is None else min(system_prefix, len(text))
             stable, variable = text[:split], text[split:]
-            stable_tokens = prefix_tokens + estimate_tokens(stable, provider=provider)
+            stable_tokens = prefix_tokens + estimate_tokens(stable, family=family)
             if stable.strip() and _cacheable_size(stable_tokens, min_tokens, max_tokens):
                 blocks: List[Any] = [{"type": "text", "text": stable}, cache_point]
                 if variable.strip():
@@ -184,7 +194,7 @@ def apply_cache_points(
                     min_tokens,
                     model_id,
                 )
-        prefix_tokens += sum(_message_tokens(m, provider) for m in lc_messages if isinstance(m, SystemMessage))
+        prefix_tokens += sum(_message_tokens(m, family) for m in lc_messages if isinstance(m, SystemMessage))
 
     # Cumulative prefix size at the end of every conversation message.
     cumulative: Dict[int, int] = {}
@@ -192,7 +202,7 @@ def apply_cache_points(
     for index, message in enumerate(lc_messages):
         if isinstance(message, SystemMessage):
             continue
-        running += _message_tokens(message, provider)
+        running += _message_tokens(message, family)
         cumulative[index] = running
 
     # Newest request boundary first: the last message, then the message just

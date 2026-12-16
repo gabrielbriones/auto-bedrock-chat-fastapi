@@ -22,6 +22,9 @@ from autolangchat.plugin import AutoLangChatPlugin, _build_bootstrap_payload
 from autolangchat.session_manager import ChatSessionManager
 from autolangchat.websocket_handler import WebSocketChatHandler
 
+from .multi_provider import LOCAL_KEY
+from .multi_provider import install_providers as _install_providers
+
 
 class _FakeSessionStore:
     """Minimal test double for ``SSOSessionStore`` — see
@@ -269,8 +272,6 @@ def test_config_route_never_leaks_credentials_or_secrets():
         _make_config(
             sso_enabled=True,
             sso_session_secret="s3cr3t",
-            aws_access_key_id="AKIAFAKE",
-            aws_secret_access_key="fake-secret-key",
         )
     )
     client = TestClient(plugin.app)
@@ -283,6 +284,31 @@ def test_config_route_never_leaks_credentials_or_secrets():
         assert forbidden not in serialized_keys
     assert "s3cr3t" not in str(body).lower()
     assert "fake-secret-key" not in str(body)
+
+
+def test_config_route_lists_providers_by_id_label_and_local_inference_only(monkeypatch):
+    for _ in _install_providers(monkeypatch):
+        body = TestClient(_make_bare_plugin(_make_config()).app).get("/chat/config").json()
+
+    assert body["providers"] == [
+        {"id": "bedrock", "label": "Amazon Bedrock", "local_inference": False},
+        {"id": "local", "label": "Local gateway", "local_inference": False},
+    ]
+    assert body["defaultProvider"] == "bedrock"
+    assert [model["id"] for model in body["providerModels"]["local"]] == ["local:qwen3-coder", "local:qwen3-small"]
+    assert body["providerModels"]["bedrock"] == body["availableModels"]
+    for model in body["providerModels"]["local"]:
+        assert set(model) == {
+            "id",
+            "name",
+            "model_family",
+            "supports_temperature",
+            "max_input_tokens",
+            "max_output_tokens",
+        }
+    text = str(body)
+    for detail in ("gateway.internal", "tenant-7", LOCAL_KEY, "openai_compatible", "us-east-1", "credential"):
+        assert detail not in text
 
 
 def test_build_bootstrap_payload_maps_all_contract_001_keys():
@@ -315,10 +341,16 @@ def test_build_bootstrap_payload_maps_all_contract_001_keys():
         "admin_prefix": "",
         "dashboard_url": "",
         "conversation_persistence_enabled": False,
+        "skills_enabled": True,
         "enable_config_sidebar": False,
         "allowed_dynamic_overrides": None,
         "available_models": [{"id": "m1", "name": "Model 1"}],
         "available_model_groups": None,
+        "provider_catalog": {
+            "providers": [{"id": "bedrock", "label": "Amazon Bedrock"}],
+            "default_provider": "bedrock",
+            "provider_models": {"bedrock": [{"id": "m1", "name": "Model 1"}]},
+        },
         "override_defaults": {},
     }
 
@@ -332,6 +364,7 @@ def test_build_bootstrap_payload_maps_all_contract_001_keys():
     assert payload["appTitle"] == "Test App"
     assert payload["modelDisplayName"] == "Claude Sonnet 5 (US)"
     assert payload["uiWelcomeMessage"] == "Welcome"
+    assert payload["skillsEnabled"] is True
     # Published rather than derived by the client from ssoLoginUrl (CONTRACT-002 BC-009).
     assert payload["ssoLogoutUrl"] == "/chat/auth/sso/logout"
     assert payload["ssoRefreshUrl"] == "/chat/auth/sso/refresh"
@@ -339,3 +372,6 @@ def test_build_bootstrap_payload_maps_all_contract_001_keys():
     assert payload["ssoSessionRenewalIntervalSeconds"] == 900
     # available_model_groups=None (matches chat.html's `default([], true)` filter)
     assert payload["availableModelGroups"] == []
+    assert payload["providers"] == [{"id": "bedrock", "label": "Amazon Bedrock"}]
+    assert payload["defaultProvider"] == "bedrock"
+    assert payload["providerModels"] == {"bedrock": [{"id": "m1", "name": "Model 1"}]}

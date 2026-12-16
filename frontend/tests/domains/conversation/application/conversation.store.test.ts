@@ -451,3 +451,77 @@ describe('ConversationStore offline and error handling', () => {
     expect(notifications.messages()).toEqual(['Something new went wrong'])
   })
 })
+
+// XMGPLAT-12310: a reply keeps running in its conversation while the user is in another one.
+describe('ConversationStore running replies', () => {
+  const running = (store: Store) => [...store.getSnapshot().running]
+
+  it('shows a reply of this tab running until its conversation reports it ended', () => {
+    const { store, gateway } = createHarness()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emit(anEvent.loaded('b'))
+    gateway.emitReply({ kind: 'progress', id: id('b') })
+
+    expect(running(store)).toEqual([id('a'), id('b')])
+
+    gateway.emitReply({ kind: 'ended', id: id('a') })
+
+    expect(running(store)).toEqual([id('b')])
+  })
+
+  it('drops a followed reply once the tab leaves its conversation, whose frames then stop', () => {
+    const { store, gateway } = createHarness()
+
+    gateway.emit(anEvent.loaded('a'))
+    gateway.emitReply({ kind: 'followed', id: id('a') })
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emitReply({ kind: 'progress', id: id('mine') })
+
+    gateway.emit(anEvent.loaded('b'))
+
+    expect(running(store)).toEqual([id('mine')])
+  })
+
+  it("keeps this tab's own reply when it comes back to it and the reply is replayed", () => {
+    const { store, gateway } = createHarness()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emit(anEvent.loaded('a'))
+    gateway.emitReply({ kind: 'followed', id: id('a') })
+    store.startNew()
+
+    expect(running(store)).toEqual([id('a')])
+  })
+
+  it('ends a reply of this tab when reloading its conversation reports nothing running', () => {
+    const { store, gateway } = createHarness()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emitReply({ kind: 'progress', id: id('b') })
+    gateway.emit(anEvent.loaded('a', ['user', 'assistant'], false))
+    gateway.emit(anEvent.loaded('b', ['user'], null))
+
+    expect(running(store)).toEqual([id('b')])
+  })
+
+  it('forgets every running reply when the socket closes', () => {
+    const { store, gateway, connection } = createHarness()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    connection.set(closedState)
+
+    expect(running(store)).toEqual([])
+  })
+
+  it('does not emit for activity that changes nothing', () => {
+    const { store, gateway } = createHarness()
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    const before = store.getSnapshot()
+
+    gateway.emitReply({ kind: 'progress', id: id('a') })
+    gateway.emitReply({ kind: 'ended', id: id('b') })
+
+    expect(store.getSnapshot()).toBe(before)
+  })
+})

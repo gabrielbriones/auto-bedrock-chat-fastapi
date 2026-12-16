@@ -22,11 +22,19 @@ from .graph.graph import build_chat_graph
 from .graph.tools.artifact_tools import build_artifact_tools
 from .graph.tools.generator import ToolsGenerator
 from .graph.tools.manager import ToolManager
-from .model_capabilities import build_bedrock_kwargs
-from .rag.bedrock_embeddings import BedrockEmbeddingClient
+from .graph.tools.skill_tools import build_skill_tools
+from .model_capabilities import DEFAULT_AWS_REGION
+from .providers import active_provider_configs, default_provider_config, get_provider_registry
 from .session_manager import ChatSessionManager
+from .skills.service import SkillService
 from .spa import dashboard_path, mount_spa
 from .websocket_handler import WebSocketChatHandler
+
+
+def _default_provider_region() -> str:
+    """Region of the default provider entry (Bedrock's default when the entry sets none)."""
+    return default_provider_config().region or DEFAULT_AWS_REGION
+
 
 # SSO imports are deferred — only loaded when sso_enabled=True at runtime.
 # Install with the [sso] extra to get PyJWT[crypto] and passlib[bcrypt].
@@ -212,10 +220,15 @@ def _build_bootstrap_payload(context: Dict[str, Any]) -> Dict[str, Any]:
         "adminPrefix": context["admin_prefix"],
         "dashboardUrl": context["dashboard_url"],
         "conversationPersistenceEnabled": context["conversation_persistence_enabled"],
+        "skillsEnabled": context["skills_enabled"],
         "enableConfigSidebar": context["enable_config_sidebar"],
         "allowedDynamicOverrides": context["allowed_dynamic_overrides"],
         "availableModels": context["available_models"],
         "availableModelGroups": context["available_model_groups"] or [],
+        # Providers are exposed as id and label only; see ChatConfig.get_provider_catalog_for_ui().
+        "providers": context["provider_catalog"]["providers"],
+        "defaultProvider": context["provider_catalog"]["default_provider"],
+        "providerModels": context["provider_catalog"]["provider_models"],
         "overrideDefaults": context["override_defaults"],
         "uiTitle": context["ui_title"],
         "appTitle": context["app_title"],
@@ -266,19 +279,41 @@ class AutoLangChatPlugin:
         if not self._preset_variables:
             self._preset_variables = self._infer_variables_from_templates()
 
-        # Give every preset prompt a stable, unique id so it can be targeted
-        # by a deep-link query string (?prompt=<id>&VAR=value...).
-        self._assign_preset_prompt_ids()
-
         # Setup logging configuration
         _setup_logging(self.config)
+
+        # Give every preset prompt a stable, unique id so it can be targeted
+        # by a deep-link query string (?prompt=<id>&VAR=value...) and seeded
+        # as the default skill of the same name.
+        self._assign_preset_prompt_ids()
+        if self._preset_prompts:
+            logger.warning(
+                "Preset prompts (preset_prompts / preset_prompts_file) are deprecated and will be removed in a "
+                "future major release. Each preset is seeded as a default skill; users can run it with "
+                "/<skill> key=value. %d preset prompt(s) are still served to the chat UI.",
+                len(self._preset_prompts),
+            )
 
         # Validate configuration
         validate_config(self.config)
 
         # Initialize components
         self.session_manager = ChatSessionManager(self.config)
-        self.embedding_client = BedrockEmbeddingClient(self.config)
+        # The knowledge base is the only user of embeddings; validate_config() has already checked that
+        # its provider supports them when RAG is enabled. With RAG off, the client is still built when a
+        # session/message ``enable_rag`` override could turn it on (and the provider can serve embeddings);
+        # otherwise ``ChatConfig.validate_overrides`` rejects that override.
+        self.embedding_client = None
+        if self.config.enable_rag or (self.config.enable_dynamic_overrides and self.config.embeddings_available()):
+            self.embedding_client = get_provider_registry(self.config).build_embeddings(self.config.kb_embedding_model)
+
+        # Admin-managed skill store. Like the user-settings store, the backend
+        # is inferred from the app's existing database; ``None`` when skills
+        # are disabled or no usable backend exists. Opened in startup(). Built
+        # before the tools so ``load_skill`` can be registered.
+        from .db import create_skill_store
+
+        self._skill_store = create_skill_store(self.config)
 
         self._init_tools()
         self.app_base_url = self.tool_manager.base_url
@@ -430,6 +465,8 @@ class AutoLangChatPlugin:
             token_usage_store=self._token_usage_store,
             conversation_store=self._conversation_store,
             user_settings_store=self._user_settings_store,
+            tool_manager=self.tool_manager,
+            skill_service=self._skill_service,
         )
 
         # Check knowledge base status if RAG is enabled
@@ -452,10 +489,19 @@ class AutoLangChatPlugin:
 
         The generator parses the OpenAPI spec and produces execution metadata;
         the manager dispatches those over HTTP and the in-process internal
-        tools (session artifacts) by name. Internal names are reserved so a
-        colliding OpenAPI operation is skipped.
+        tools (session artifacts, ``load_skill``) by name. Internal names are
+        reserved so a colliding OpenAPI operation is skipped. ``load_skill`` is
+        registered whenever a skill store exists, but only bound to the model
+        while at least one skill is enabled (see :meth:`ToolManager.refresh`).
         """
         internal_tools = build_artifact_tools() if self.config.artifact_enabled else []
+        self._skill_service = None
+        if getattr(self, "_skill_store", None) is not None:
+            self._skill_service = SkillService(
+                lambda: getattr(self, "_skill_store", None),
+                param_value_max_chars=self.config.skill_param_value_max_chars,
+            )
+            internal_tools += build_skill_tools(self._skill_service)
         self._tools_generator = ToolsGenerator(  # retained for update_tools()
             app=self.app,
             config=self.config,
@@ -466,6 +512,7 @@ class AutoLangChatPlugin:
             config=self.config,
             base_url=self._tools_generator.get_api_base_url(),
             internal_tools=internal_tools,
+            skill_service=self._skill_service,
         )
 
     def _infer_variables_from_templates(self) -> list:
@@ -487,26 +534,30 @@ class AutoLangChatPlugin:
         return list(seen.values())
 
     def _assign_preset_prompt_ids(self) -> None:
-        """Ensure every preset prompt has a stable, unique ``id``.
+        """Give every preset prompt a stable, unique ``id`` derived from its ``label``.
 
-        The ``id`` is what deep-link query strings (``?prompt=<id>``) use to
-        select a preset prompt from the client, so it must be predictable
-        and stable across restarts. When a prompt dict already defines an
-        ``id`` (e.g. set explicitly in the YAML file), it is kept as-is.
-        Otherwise one is derived by slugifying the ``label``. Collisions
-        (duplicate explicit ids, or duplicate slugs from identical/similar
-        labels) are disambiguated with a numeric suffix.
+        The ``id`` is both the deep-link key (``?prompt=<id>``) and the name of
+        the default skill seeded from the preset, so it is always the slug of
+        the label; an explicit ``id`` in the preset is ignored. Duplicate slugs
+        are disambiguated with a numeric suffix.
         """
         used_ids: set[str] = set()
         for prompt in self._preset_prompts:
-            raw_id = str(prompt.get("id") or "").strip()
-            base_id = raw_id or self._slugify(prompt.get("label", "prompt"))
+            base_id = self._slugify(prompt.get("label", "prompt"))
             candidate = base_id
             suffix = 2
             while candidate in used_ids:
                 candidate = f"{base_id}-{suffix}"
                 suffix += 1
             used_ids.add(candidate)
+            explicit_id = str(prompt.get("id") or "").strip()
+            if explicit_id and explicit_id != candidate:
+                logger.warning(
+                    "Ignoring explicit id %r of preset prompt %r; using %r derived from its label.",
+                    explicit_id,
+                    prompt.get("label"),
+                    candidate,
+                )
             prompt["id"] = candidate
 
     @staticmethod
@@ -642,6 +693,8 @@ class AutoLangChatPlugin:
             "admin_prefix": (f"{self.config.chat_endpoint}/admin" if self.config.admin_enabled else ""),
             "dashboard_url": dashboard_path(self.config.ui_endpoint) if self.config.admin_enabled else "",
             "conversation_persistence_enabled": conversation_persistence_enabled,
+            # Same gate as ``/admin/_capabilities``; the SPA swaps the preset bar for slash commands.
+            "skills_enabled": getattr(self, "_skill_store", None) is not None,
             # Dynamic parameter overrides settings sidebar.
             "enable_config_sidebar": bool(self.config.enable_config_sidebar and self.config.enable_dynamic_overrides),
             "allowed_dynamic_overrides": self.config.allowed_dynamic_overrides,
@@ -650,10 +703,11 @@ class AutoLangChatPlugin:
             # catalog). Each entry is {"id": model_id, "name": display_name,
             # ...} -- the UI only ever renders "name"; the backend keeps using
             # "id" (model_id). The grouped variant drives the two-level
-            # provider -> model dropdown; the flat list is still used for
+            # model_family -> model dropdown; the flat list is still used for
             # per-model capability lookups by id.
             "available_models": self.config.get_available_models_for_ui(),
             "available_model_groups": self.config.get_available_models_grouped_for_ui(),
+            "provider_catalog": self.config.get_provider_catalog_for_ui(),
             # Current global values for every overridable parameter, so the
             # sidebar's controls start at the actual effective defaults rather
             # than an arbitrary client-side fallback.
@@ -688,33 +742,21 @@ class AutoLangChatPlugin:
         @self.app.get(f"{self.config.chat_endpoint}/health")
         async def chat_health():
             """Health check for autolangchat service"""
+            region = _default_provider_region()
             try:
-                from langchain_aws import ChatBedrockConverse
-                from langchain_core.messages import HumanMessage
-
-                _llm = ChatBedrockConverse(
-                    **build_bedrock_kwargs(
-                        self.config.model_id,
-                        self.config,
-                        # The probe only needs to prove the model answers.
-                        max_tokens=10,
-                        temperature=None,
-                        top_p=None,
-                    )
-                )
-                await _llm.ainvoke([HumanMessage(content="Hello")])
+                await get_provider_registry(self.config).health(self.config.model_id)
                 llm_status = {
                     "status": "healthy",
                     "model": self.config.model_id,
-                    "region": self.config.aws_region,
+                    "region": region,
                     "response_received": True,
                 }
             except Exception as _hc_err:
                 llm_status = {
                     "status": "unhealthy",
-                    "error": str(_hc_err),
+                    "error": get_provider_registry(self.config).redact_error(self.config.model_id, _hc_err),
                     "model": self.config.model_id,
-                    "region": self.config.aws_region,
+                    "region": region,
                 }
                 return JSONResponse(
                     {
@@ -722,7 +764,7 @@ class AutoLangChatPlugin:
                         "llm": llm_status,
                         "config": {
                             "model_id": self.config.model_id,
-                            "region": self.config.aws_region,
+                            "region": region,
                             "ui_enabled": self.config.enable_ui,
                             "max_sessions": self.config.max_sessions,
                         },
@@ -735,7 +777,7 @@ class AutoLangChatPlugin:
                     "llm": llm_status,
                     "config": {
                         "model_id": self.config.model_id,
-                        "region": self.config.aws_region,
+                        "region": region,
                         "ui_enabled": self.config.enable_ui,
                         "max_sessions": self.config.max_sessions,
                     },
@@ -915,6 +957,22 @@ class AutoLangChatPlugin:
             logger.info(
                 "Conversation REST routes skipped: conversation_persistence_enabled=False " "or backend not configured"
             )
+
+        # User skill catalog (enabled skills, never their instructions). Only
+        # registered when a skill store is wired; independent of
+        # ``admin_enabled`` like the conversation routes above. The store is
+        # resolved per request because it is opened later, in startup().
+        if getattr(self, "_skill_store", None) is not None:
+            from .skill_catalog_routes import register_skill_catalog_route
+
+            register_skill_catalog_route(
+                self.app,
+                prefix=self.config.chat_endpoint,
+                get_skill_store=lambda: getattr(self, "_skill_store", None),
+                require_catalog_user=self._build_require_skill_catalog_user(),
+            )
+        else:
+            logger.info("Skill catalog route skipped: skills disabled or backend not configured")
 
         # Admin endpoints. Reserve the
         # ``/admin/synthesis/*`` prefix for the synthesis provenance endpoint(s).
@@ -1660,6 +1718,23 @@ class AutoLangChatPlugin:
 
         return require_conversation_user
 
+    def _build_require_skill_catalog_user(self) -> Callable[[Request], Any]:
+        """Build the auth dependency for ``GET {chat_endpoint}/skills/catalog``.
+
+        Same identity resolution as the conversation endpoints (401 when no
+        identity can be resolved), except that when ``require_tool_auth`` is
+        False no authentication is configured at all, so no identity is
+        required — mirroring the anonymous-admin behaviour of the admin API.
+        """
+        require_conversation_user = self._build_require_conversation_user()
+
+        async def require_catalog_user(request: Request) -> Any:
+            if not self.config.require_tool_auth:
+                return None
+            return await require_conversation_user(request)
+
+        return require_catalog_user
+
     def _setup_admin_routes(self):
         """Register the ``/admin/*`` HTTP block for the Expert Review API.
 
@@ -1906,7 +1981,7 @@ class AutoLangChatPlugin:
         # Capability probe — GET /admin/_capabilities
         #
         # Always returns 200 {is_admin, anonymous, token_usage_enabled,
-        # kb_source_ingestion_enabled}. Never raises a 403 so the Chat UI
+        # kb_source_ingestion_enabled, skills_enabled}. Never raises a 403 so the Chat UI
         # can silently hide the Dashboard button rather than surfacing an
         # error to non-admin users.  When ``require_tool_auth=False``, the
         # anonymous-admin escape hatch is unconditional: identity is
@@ -1924,6 +1999,10 @@ class AutoLangChatPlugin:
         # KB Sources nav item: it reflects whether ``_kb_store`` is
         # configured, matching the condition under which
         # ``/admin/kb/sources/*`` is registered at all.
+        #
+        # ``skills_enabled`` reflects whether ``_skill_store`` is configured
+        # and open, matching the condition under which the skill routes are
+        # registered.
         # ----------------------------------------------------------------
 
         @self.app.get(
@@ -1932,7 +2011,7 @@ class AutoLangChatPlugin:
             summary="Capability probe — is the current caller an admin?",
         )
         async def get_admin_capabilities(request: Request) -> JSONResponse:
-            """Return ``{is_admin, anonymous, token_usage_enabled, kb_source_ingestion_enabled}`` — always 200, never 403.
+            """Return ``{is_admin, anonymous, token_usage_enabled, kb_source_ingestion_enabled, skills_enabled}`` — always 200, never 403.
 
             Used by the Chat UI on page load to decide whether to show
             the Dashboard button.  When ``require_tool_auth=False``, the
@@ -1943,13 +2022,16 @@ class AutoLangChatPlugin:
             ``kb_source_ingestion_enabled`` are independent of the
             admin/auth outcome — they reflect whether a token-usage store
             and a KB store (respectively) are configured on this plugin
-            instance.
+            instance. ``skills_enabled`` likewise reflects whether the skill
+            store is configured and open.
             """
             token_usage_enabled = getattr(self, "_token_usage_store", None) is not None
             kb_source_ingestion_enabled = getattr(self, "_kb_store", None) is not None
+            skills_enabled = getattr(self, "_skill_store", None) is not None
             caps = {
                 "token_usage_enabled": token_usage_enabled,
                 "kb_source_ingestion_enabled": kb_source_ingestion_enabled,
+                "skills_enabled": skills_enabled,
             }
             if not self.config.require_tool_auth:
                 return JSONResponse({"is_admin": True, "anonymous": True, **caps})
@@ -2066,6 +2148,23 @@ class AutoLangChatPlugin:
                 "Admin token routes skipped: token_usage_store is not configured "
                 "(token_usage_enabled=False or backend init failed)"
             )
+
+        # Skill management endpoints. Only registered when a skill store is
+        # wired; the store is resolved per request (it is opened later, in
+        # startup(), and may be disabled if that fails).
+        if getattr(self, "_skill_store", None) is not None:
+            from .admin.admin_skill_routes import register_admin_skill_routes
+
+            register_admin_skill_routes(
+                self.app,
+                prefix=admin_prefix,
+                get_skill_store=lambda: getattr(self, "_skill_store", None),
+                require_admin=require_admin,
+                chat_config=self.config,
+                on_change=self._skill_service.mark_changed if getattr(self, "_skill_service", None) else None,
+            )
+        else:
+            logger.info("Admin skill routes skipped: skills disabled or backend not configured")
 
         logger.info("Admin routes registered (prefix=%s)", admin_prefix)
 
@@ -2236,6 +2335,10 @@ class AutoLangChatPlugin:
         # 6b. Open the user-settings-store connection pool
         await self._startup_open_user_settings_store()
 
+        # 6b'. Open the skill store and seed the default skills from the presets
+        await self._startup_open_skill_store()
+        await self._startup_seed_preset_skills()
+
         # 6c. Schedule the background checkpoint-expiry sweep. Scheduled only
         # now (after the conversation store is opened, above) so its
         # per-thread conversation cleanup never races against store startup
@@ -2295,48 +2398,87 @@ class AutoLangChatPlugin:
             logger.info("MCP session manager started")
 
     async def _startup_discover_models(self) -> None:
-        """Filter the sidebar model catalog down to what this account can invoke.
+        """Filter the sidebar model catalog down to what each provider can actually invoke.
 
-        ``DEFAULT_AVAILABLE_MODELS`` comes from langchain-aws's static profile
-        table, which lists models that may not exist in this account/region --
-        selecting one fails with "The provided model identifier is invalid"
-        (XMGPLAT-11193). Ask the Bedrock control plane once and intersect.
+        A provider's catalog may list models that don't exist for this account or backend: for Bedrock,
+        langchain-aws's static profile table, where selecting one fails with "The provided model identifier is
+        invalid" (XMGPLAT-11193); for OpenAI-style providers, the declared ``models``. Each provider whose entry
+        has ``discovery`` on (Bedrock: also ``AUTOCHAT_MODEL_DISCOVERY_ENABLED``) is asked once for the ids it
+        serves, and its models are intersected with them.
 
-        Never raises: ``discover_invocable_model_ids()`` returns ``None`` on
-        any failure, which leaves the catalog unfiltered exactly as it behaved
-        before discovery existed.
+        Never raises: a provider's ``discover_models()`` returns ``None`` on any failure, which leaves its
+        catalog unfiltered exactly as it behaved before discovery existed.
         """
-        if not getattr(self.config, "model_discovery_enabled", False):
-            logger.debug("Bedrock model discovery disabled; using the static model catalog.")
+        registry = get_provider_registry(self.config)
+        configs = {config.id: config for config in active_provider_configs()}
+        targets = []
+        for provider_id in registry.ids:
+            config = configs.get(provider_id)
+            if config is None or not config.discovery:
+                continue
+            if config.type == "bedrock" and not getattr(self.config, "model_discovery_enabled", False):
+                logger.debug("Bedrock model discovery disabled; using the static model catalog.")
+                continue
+            targets.append(config)
+        if not targets:
+            return
+        # Only a provider with models in the offered catalog has anything to filter.
+        catalog = self.config.get_provider_catalog_for_ui()["provider_models"]
+        contributing = set(catalog) | {
+            registry.resolve(model).provider_id for model in self.config.get_available_models()
+        }
+        targets = [config for config in targets if config.id in contributing]
+        if not targets:
             return
 
-        from .model_capabilities import discover_invocable_model_ids
-
-        before = len(self.config.get_available_models())
-        invocable = await discover_invocable_model_ids(self.config)
-        if invocable is None:
-            return
-
-        self.config.set_invocable_model_ids(invocable)
-        after = len(self.config.get_available_models())
-        logger.info(
-            "Bedrock model discovery: %d of %d catalog model(s) invocable in %s",
-            after,
-            before,
-            self.config.aws_region,
+        results = await asyncio.gather(
+            *(registry.get(config.id).discover_models() for config in targets), return_exceptions=True
         )
-        if before > after:
-            logger.debug(
-                "Model discovery dropped %d model(s) not offered in this account/region.",
-                before - after,
+
+        def own_models(provider_id: str) -> int:
+            offered = self.config.get_provider_catalog_for_ui()["provider_models"].get(provider_id)
+            if offered is not None and provider_id != registry.default_id:
+                return len(offered)
+            return sum(
+                1 for model in self.config.get_available_models() if registry.resolve(model).provider_id == provider_id
             )
-        if self.config.model_id not in invocable:
-            logger.warning(
-                "Configured model '%s' is not listed as invocable in %s; it remains "
-                "selected and may fail at call time.",
-                self.config.model_id,
-                self.config.aws_region,
+
+        for config, invocable in zip(targets, results):
+            if isinstance(invocable, BaseException):
+                logger.warning(
+                    "Model discovery failed for provider '%s' (%s); its catalog stays unfiltered.",
+                    config.id,
+                    type(invocable).__name__,
+                )
+                continue
+            if invocable is None:
+                continue
+            before = own_models(config.id)
+            self.config.set_invocable_model_ids(invocable, config.id)
+            after = own_models(config.id)
+            where = f" in {config.region}" if config.region else ""
+            logger.info(
+                "Model discovery for provider '%s': %d of %d offered model(s) invocable%s",
+                config.id,
+                after,
+                before,
+                where,
             )
+            if before > after:
+                logger.debug("Model discovery dropped %d model(s) the provider does not offer.", before - after)
+            default_model = (
+                self.config.model_id
+                if config.id == registry.default_id
+                else registry.resolve(config.default_model).model_id
+            )
+            if default_model not in invocable:
+                logger.warning(
+                    "Configured model '%s' of provider '%s' is not listed as invocable%s; it remains "
+                    "selected and may fail at call time.",
+                    default_model,
+                    config.id,
+                    where,
+                )
 
     async def _startup_open_feedback_store(self) -> None:
         """Open the FeedbackStore pool; on failure, close the partial pool and disable the feature.
@@ -2447,6 +2589,52 @@ class AutoLangChatPlugin:
                 logger.exception("Error while closing partially-opened UserSettingsStore")
             self._user_settings_store = None
             self.websocket_handler.user_settings_store = None
+
+    async def _startup_open_skill_store(self) -> None:
+        """Open the SkillStore; on failure, close it and disable skills.
+
+        A failure only disables the skills feature (``skills_enabled`` is
+        false); chat is unaffected.
+        """
+        if self._skill_store is None:
+            return
+        try:
+            await self._skill_store.open()
+            logger.info("SkillStore opened")
+        except Exception as exc:
+            logger.error(
+                "Failed to open SkillStore: %s; disabling skills.",
+                exc,
+                exc_info=True,
+            )
+            try:
+                await self._skill_store.close()
+            except Exception:  # pragma: no cover - defensive
+                logger.exception("Error while closing partially-opened SkillStore")
+            self._skill_store = None
+
+    async def _startup_seed_preset_skills(self) -> None:
+        """Create the default skill of every preset prompt that has none.
+
+        A failure is logged and leaves chat and the other skills untouched.
+        """
+        if self._skill_store is None or not self._preset_prompts:
+            return
+        from .skills.seeding import seed_preset_skills
+
+        try:
+            await seed_preset_skills(
+                self._skill_store,
+                self._preset_prompts,
+                self._preset_variables,
+                instructions_max_chars=self.config.skill_instructions_max_chars,
+                description_max_chars=self.config.skill_description_max_chars,
+                max_parameters=self.config.skill_max_parameters,
+            )
+        except Exception as exc:
+            logger.error("Failed to seed default skills from preset prompts: %s", exc, exc_info=True)
+        if self._skill_service is not None:
+            self._skill_service.mark_changed()
 
     async def _purge_conversations_for_threads(self, thread_ids: List[str]) -> None:
         """Delete the conversation metadata row for each purged checkpoint thread_id.
@@ -2562,6 +2750,10 @@ class AutoLangChatPlugin:
                 await self._user_settings_store.close()
                 self._user_settings_store = None
 
+            if getattr(self, "_skill_store", None) is not None:
+                await self._skill_store.close()
+                self._skill_store = None
+
             from .graph.checkpointer import close_checkpointer as _close_cp
 
             await _close_cp(self.chat_graph.checkpointer)
@@ -2650,7 +2842,6 @@ class AutoLangChatPlugin:
 def add_autolangchat(
     app: FastAPI,
     model_id: Optional[str] = None,
-    aws_region: Optional[str] = None,
     system_prompt: Optional[str] = None,
     temperature: Optional[float] = None,
     enable_ui: Optional[bool] = None,
@@ -2675,7 +2866,6 @@ def add_autolangchat(
     Args:
         app: FastAPI application instance
         model_id: LLM model ID to use (e.g. us.anthropic.claude-sonnet-5)
-        aws_region: AWS region for Bedrock inference
         system_prompt: Custom system prompt
         temperature: Model temperature (0.0-1.0)
         enable_ui: Whether to enable built-in chat UI
@@ -2714,8 +2904,6 @@ def add_autolangchat(
 
         if model_id is not None:
             config_overrides["model_id"] = model_id
-        if aws_region is not None:
-            config_overrides["aws_region"] = aws_region
         if system_prompt is not None:
             config_overrides["system_prompt"] = system_prompt
         if temperature is not None:

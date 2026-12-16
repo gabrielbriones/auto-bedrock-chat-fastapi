@@ -76,14 +76,17 @@ python interactive.py \
 
 Once connected, type any of these commands:
 
-| Command     | Description                   |
-| ----------- | ----------------------------- |
-| `<message>` | Send a chat message           |
-| `/history`  | Retrieve conversation history |
-| `/clear`    | Clear conversation history    |
-| `/ping`     | Test connection               |
-| `/logout`   | Log out                       |
-| `/quit`     | Disconnect and exit           |
+| Command                      | Description                                                                  |
+| ---------------------------- | ---------------------------------------------------------------------------- |
+| `<message>`                  | Send a chat message                                                          |
+| `/history`                   | Retrieve conversation history                                                |
+| `/clear`                     | Clear conversation history                                                   |
+| `/model [provider_id:]model` | Switch the model/provider for this session (no argument: the server default) |
+| `/providers`                 | List the configured providers                                                |
+| `/models <provider_id>`      | List the models selectable on a provider, as written after `/model`          |
+| `/ping`                      | Test connection                                                              |
+| `/logout`                    | Log out                                                                      |
+| `/quit`                      | Disconnect and exit                                                          |
 
 ---
 
@@ -153,28 +156,46 @@ client = WebSocketChatClient(
 { "type": "chat", "message": "Your question here" }
 ```
 
+A message starting with `/<skill>` is a [slash command](skills#slash-commands): the server loads that skill
+before the turn and answers with `skill_loaded`, or refuses it with `skill_error` and starts no turn. Start the
+message with `//` to send a leading slash as plain text.
+
 While a turn is running, the server keeps reading the socket: `ping` and the
 `conversation_*` frames are answered straight away, so a long tool-calling turn
-does not starve a client heartbeat. Only one turn runs per connection; a second
-`chat` sent before the first turn's `ai_response` is refused with an `error`
-frame (one sent after it is accepted, even while the server is still recording
-the previous turn). A `clear` sent while a turn is running on that conversation
+does not starve a client heartbeat. One turn runs per conversation: a second
+`chat` into a conversation sent before that conversation's `ai_response` is
+refused with an `error` frame whose `code` is `reply_in_progress` (one sent after
+it is accepted, even while the server is still recording the previous turn). A
+`chat` into a **different** conversation of the same connection starts its own
+turn, which runs in parallel with the first. The number of running turns is
+capped per user (`AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER`, default 6), however
+many connections they run in (an unverified connection counts its own); a `chat`
+over the limit is refused with an `error` frame whose `code` is `parallel_reply_limit`,
+and is accepted again once one of the running turns has answered. Without
+conversation persistence a connection has a single conversation, so it runs one
+turn at a time.
+A `clear` sent while a turn is running on that conversation
 is refused with a `conversation_error` whose `code` is `turn_in_progress`, since
 the running turn would otherwise restore the cleared history when it finishes.
 If the client disconnects mid-turn, the turn still finishes and is checkpointed —
 reload the conversation to see the answer.
 
 A turn keeps running if the client opens another conversation meanwhile, so its
-progress (`typing`) and `ai_response` frames — including the error variant —
-carry the turn's `conversation_id` (`null` without conversation persistence).
-Ignore those that don't match the conversation on screen; the answer is in that
-conversation's history when it is reloaded.
+progress (`typing`, `tool_call_*`), `ai_response` (including the error variant),
+`usage_updated` and turn `error` frames carry the turn's `conversation_id`
+(`null` without conversation persistence, and on the first `typing` of a turn
+that creates its conversation, which is sent again with the new id once the
+conversation exists). Route each one to its conversation and ignore
+those for conversations not on screen; the answer is in that conversation's
+history when it is reloaded. A refusal's `error` frame names the conversation
+the refused `chat` was for.
 
 Other connections of the same user that have the conversation open (another tab
 or window) follow the turn too: see
 [Running turns in other tabs](conversation-persistence#running-turns-in-other-tabs).
 A `chat` sent into a conversation whose turn is still running, from any of the
-user's connections, is refused with an `error` frame, followed by a replay of the
+user's connections, is refused with an `error` frame (`code`: `reply_in_progress`),
+followed by a replay of the
 running turn (`turn_started` and its frames so far) so the client can follow it.
 
 **Authenticate session:**
@@ -193,7 +214,67 @@ running turn (`turn_started` and its frames so far) so the client can follow it.
 { "type": "get_history" }
 { "type": "clear_history" }
 { "type": "logout" }
+{ "type": "skill_catalog" }
+{ "type": "model_catalog" }
+{ "type": "model_catalog", "provider_id": "openai" }
 ```
+
+`skill_catalog` asks for the enabled skills; the reply is a [`skill_catalog`](#skill_catalog) frame. `model_catalog`
+asks for the configured providers and, with a `provider_id`, the models selectable on that provider; the reply is a
+[`model_catalog`](#model_catalog) frame.
+
+**Dynamic overrides and provider selection** (when `AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES` is on):
+
+```json
+{ "type": "chat", "message": "Hi", "config_overrides": { "provider": "local" }, "override_mode": "session" }
+{ "type": "config_update", "config_overrides": { "provider": "local", "model_id": "qwen3-coder" } }
+{ "type": "config_reset" }
+```
+
+`override_mode` is `message` (this turn only, the default on `chat`) or `session` (kept for the next turns, the
+default on `config_update`). Both answer with the applied overrides; reasons for anything not applied arrive in
+`rejected_overrides` (`ai_response` metadata, or the `config_updated` frame).
+
+A model is the pair (provider, model id). `provider` is the `id` of a configured
+[LLM provider](configuration.md#llm-providers) and shares the `model_id` entry of `AUTOCHAT_ALLOWED_DYNAMIC_OVERRIDES`:
+
+- **No `provider` or `model_id` override:** the turn runs on the default provider and its default model.
+- **Only `provider`:** the turn runs on that provider's default model. Re-selecting the provider of the current
+  model keeps the current model.
+- **Only `model_id`:** a bare id is a model of the current provider (that of the session's model, else the
+  default provider); `provider_id:model_id` names another provider explicitly.
+- **Both:** a bare `model_id` is a model of `provider`.
+- **Rejected:** a provider that is not configured, or whose type has no adapter (unavailable), and a model that
+  belongs to another provider or is not in the provider's catalog. Both keys are then dropped with one reason, and
+  the turn keeps its current model (the default one unless the session selected another).
+- **Stale selection:** when a session's provider or model is no longer available (e.g. removed from the provider
+  list), the turn runs on the default provider and model, the selection is dropped from the session, and
+  `rejected_overrides` says so. Persisted settings are reconciled the same way on connect.
+
+Session overrides store `model_id` as a canonical key (bare on the default provider, `provider_id:model_id`
+otherwise) and keep `provider` only when the client sent it.
+
+Switching providers mid-conversation keeps the history. When a turn runs on a provider other than the one that
+wrote an earlier answer, the request is built from a sanitized copy: content is reduced to plain text
+(provider-specific blocks such as Bedrock `cachePoint` or reasoning content are dropped), tool calls keep only
+`name`/`args`/`id`, tool results only their id, name and output, and tool-call ids another provider would reject
+(longer than 40 characters, or with other characters than letters, digits, `_` and `-`) are renamed consistently.
+The stored conversation is not changed.
+
+The secondary models of a turn follow its provider: the **fallback model** (context-window overflow) is the
+fallback of the turn's provider entry and never a model of another provider; the **summarizer**
+(`AUTOCHAT_SUMMARIZATION_MODEL_ID`) is used when it is a model of the turn's provider, else the turn's own model is
+used. The **conversation titler** uses `AUTOCHAT_CONVERSATION_TITLE_MODEL_ID` whatever the turn's provider (so a
+cheap model can title every conversation), else the turn's own model.
+Admin feedback synthesis keeps using the default provider.
+
+The chat UI's bootstrap (`GET {chat}/config`) lists what can be selected: `providers` (`[{id, label, local_inference}]`,
+in configuration order, available providers only), `defaultProvider` (id) and `providerModels`
+(`{provider id: [{id, name, model_family, supports_temperature, max_input_tokens, max_output_tokens}]}`, model ids as
+accepted by `model_id`). No other provider detail (type, URL, region, headers, credentials) is ever sent.
+
+A turn on a `local_inference` provider runs with the default settings: session overrides other than `provider` and
+`model_id` stay stored (they apply again after switching back) but are ignored for that turn.
 
 **Conversation management** (only when [conversation persistence](conversation-persistence) is enabled and the session is authenticated — see that page for the full protocol, auth model, and REST equivalent):
 
@@ -232,7 +313,17 @@ running turn (`turn_started` and its frames so far) so the client can follow it.
   "metadata": {
     "message_id": "f1c2…",
     "model_id": "us.anthropic.claude-sonnet-5",
-    "usage": { "input_tokens": 120, "output_tokens": 240, "cache_read_tokens": 0, "cache_write_tokens": 0 },
+    "provider_id": "bedrock",
+    "usage": {
+      "input_tokens": 1320,
+      "output_tokens": 280,
+      "cache_read": 400,
+      "cache_write": 0,
+      "by_purpose": { "chat": { "input_tokens": 1320, "output_tokens": 280 } },
+      "estimated_cost": 0.00792,
+      "currency": "USD",
+      "final": false
+    },
     "timestamp": "2026-01-01T10:00:05",
     "tool_call_rounds": 1,
     "total_tool_calls": 2,
@@ -261,28 +352,29 @@ final LLM message (`message_id`, `usage`, `timestamp`) and the WebSocket handler
 
 **Always present:**
 
-| Key                     | Type                     | Description                                                                                                                                                                                |
-| ----------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `message_id`            | `string` (UUID)          | Stable per-turn ID, also present at the top level of the `ai_response` payload.                                                                                                            |
-| `model_id`              | `string`                 | Active model ID. Written directly from server config and overwrites any value returned by the LLM.                                                                                         |
-| `usage`                 | `object`                 | Token usage for the **final** LLM call only: `{ "input_tokens": int\|null, "output_tokens": int\|null }`, plus `cache_read_tokens` / `cache_write_tokens` when the provider reports prompt-cache details. For multi-round totals use the top-level keys below. |
-| `timestamp`             | `string` (ISO 8601)      | Timestamp of the final LLM call.                                                                                                                                                           |
-| `tool_call_rounds`      | `int` (default `0`)      | Number of tool-call loop iterations for this turn.                                                                                                                                         |
-| `total_tool_calls`      | `int` (default `0`)      | Total individual tool calls executed across all rounds.                                                                                                                                    |
-| `spilled_artifacts`     | `int` (default `0`)      | Oversized tool results replaced by a [session artifact marker](session-artifacts.md#tool-result-markers) this turn (a replaced user message is not counted).                               |
-| `preprocessing_applied` | `bool` (default `false`) | Whether message preprocessing ran on the user input.                                                                                                                                       |
+| Key                     | Type                     | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `message_id`            | `string` (UUID)          | Stable per-turn ID, also present at the top level of the `ai_response` payload.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `model_id`              | `string`                 | Active model ID. Written directly from server config and overwrites any value returned by the LLM.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `provider_id`           | `string`                 | Id of the provider of `model_id` (see [provider selection](#messages-you-send)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `usage`                 | `object`                 | Usage of **every** AI call caused by this turn (chat rounds, retries, summarization chunks): `input_tokens`, `output_tokens`, `cache_read`, `cache_write` (subsets of `input_tokens`), `by_purpose` (`{purpose: {input_tokens, output_tokens}}` for each purpose that made a call: `chat`, `summarization`, `retry`, `title`, `embedding`), `context` (`{used_tokens, max_tokens}`: the latest chat call's prompt plus answer against the model's input window; absent when the window is unknown), `estimated_cost` (`float\|null` — `null` when any model used is unpriced), `currency` (`string\|null`) and `final`. `final: false` means a later call (conversation title) will still be added; the updated totals then arrive in a [`usage_updated`](#usage_updated) frame. Absent when no call reported usage. See [Token Usage Tracking](token-usage-tracking.md#per-turn-usage-and-cost). |
+| `timestamp`             | `string` (ISO 8601)      | Timestamp of the final LLM call.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `tool_call_rounds`      | `int` (default `0`)      | Number of tool-call loop iterations for this turn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `total_tool_calls`      | `int` (default `0`)      | Total individual tool calls executed across all rounds.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `spilled_artifacts`     | `int` (default `0`)      | Oversized tool results replaced by a [session artifact marker](session-artifacts.md#tool-result-markers) this turn (a replaced user message is not counted).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `preprocessing_applied` | `bool` (default `false`) | Whether message preprocessing ran on the user input.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 **Conditional — token totals (only when the model returns usage):**
 
-These are accumulated across all tool-call rounds. Note they are distinct from the
-nested `usage` dict, which reflects only the final LLM call.
+These are accumulated across all tool-call rounds of the chat model only. The
+nested `usage` object above also counts summarization, retries and the title call.
 
-| Key             | Type  | Condition                            | Description                                                      |
-| --------------- | ----- | ------------------------------------ | ---------------------------------------------------------------- |
-| `input_tokens`  | `int` | Present when the model returns usage | Total input tokens consumed across all LLM calls in this turn.   |
-| `output_tokens` | `int` | Present when the model returns usage | Total output tokens generated across all LLM calls in this turn. |
+| Key                  | Type  | Condition                                              | Description                                                                                                                  |
+| -------------------- | ----- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
+| `input_tokens`       | `int` | Present when the model returns usage                   | Total input tokens consumed across all LLM calls in this turn.                                                               |
+| `output_tokens`      | `int` | Present when the model returns usage                   | Total output tokens generated across all LLM calls in this turn.                                                             |
 | `cache_read_tokens`  | `int` | Present when the provider reports prompt-cache details | Input tokens read from the [prompt cache](configuration.md#prompt-caching) across all LLM calls. A subset of `input_tokens`. |
-| `cache_write_tokens` | `int` | Present when the provider reports prompt-cache details | Input tokens written to the prompt cache across all LLM calls. A subset of `input_tokens`. |
+| `cache_write_tokens` | `int` | Present when the provider reports prompt-cache details | Input tokens written to the prompt cache across all LLM calls. A subset of `input_tokens`.                                   |
 
 **Conditional — stop reason (present whenever Bedrock returns a stopReason):**
 
@@ -306,6 +398,93 @@ as `null`) when Bedrock doesn't return one.
 > (`bool`), `fallback_model` (`string`, present only when `fallback_model_used` is
 > `true`), and `context_window_retries` (`int`). These are intentionally **not**
 > forwarded in the `ai_response` payload — clients will never receive them.
+
+#### `skill_loaded` and `skill_error`
+
+Sent in reply to a `chat` frame holding a [slash command](skills#slash-commands). The command's turn sends no
+`typing` frame before them.
+
+```json
+{ "type": "skill_loaded", "name": "job-triage", "revision": 3, "message_id": "9b1e…", "conversation_id": "b16d…", "timestamp": "2026-01-01T10:00:00" }
+{ "type": "skill_error", "code": "unknown_skill", "message": "Unknown skill: 'job-triag'", "timestamp": "2026-01-01T10:00:00" }
+```
+
+- `skill_loaded`: the skill was loaded and its turn is reserved; the turn follows (`typing`, tool frames,
+  `ai_response`). `revision` is the skill's stored revision; `message_id` is the id of the synthetic `load_skill`
+  assistant message in history; `conversation_id` is the turn's (`null` without conversation persistence), and
+  other tabs following the turn get the frame too, right after `turn_started` and before its `typing` (also when
+  they join late and the turn is replayed). A conversation already answering refuses the command with an
+  `error` frame instead, and no `skill_loaded` is sent.
+- `skill_error`: the command was refused and **no turn runs**, so no `ai_response` follows. `code` is
+  `invalid_command`, `tools_unsupported` (the selected model cannot call tools), `unknown_skill`, `skill_disabled`,
+  `skills_unavailable` (no skill store, or reading it failed) or `invalid_arguments`; `message` is meant for the
+  user.
+
+#### `skill_catalog`
+
+The reply to a `skill_catalog` request: the same `items` as
+[`GET {chat_endpoint}/skills/catalog`](skills#user-catalog), read from the store on every request. It is
+authorized by the socket's own session, so any credential the session authenticated with works (the HTTP route
+only sees the SSO cookie or `Authorization` / `X-API-Key` headers).
+
+```json
+{ "type": "skill_catalog", "items": [{ "name": "job-triage", "display_name": "Job triage", "description": "", "parameters": [], "revision": 3 }], "timestamp": "2026-01-01T10:00:00" }
+{ "type": "skill_catalog", "items": [], "error": { "code": "authentication_required", "message": "Authenticate to list skills." }, "timestamp": "2026-01-01T10:00:00" }
+```
+
+A refusal carries `error` and no items: `authentication_required` (tool auth is required and the session has not
+authenticated) or `skills_unavailable` (no skill store, or reading it failed). It is never a `skill_error`, which
+refuses a chat message.
+
+#### `model_catalog`
+
+The reply to a `model_catalog` request: every configured provider (`id`, `label`, `default`) and, when the request
+named a `provider_id`, that provider's selectable models. Each model's `key` is what a `model_id` override
+(`config_update`, or `/model` in the example client) accepts: `provider_id:model_id`, bare for the default provider.
+The list is the provider's model catalog (for `openai`, the langchain-openai models plus the entry's `models`), narrowed
+to the ids the provider serves when its startup discovery ran; it can be longer than the models the settings sidebar
+offers. Only a provider's `id` and `label` are exposed.
+
+```json
+{ "type": "model_catalog", "providers": [{ "id": "bedrock", "label": "Amazon Bedrock", "default": true }, { "id": "openai", "label": "OpenAI", "default": false }], "timestamp": "2026-01-01T10:00:00" }
+{ "type": "model_catalog", "providers": [], "provider_id": "openai", "models": [{ "key": "openai:gpt-4o", "id": "gpt-4o", "name": "GPT-4o", "model_family": "OpenAI", "tool_calling": true, "reasoning": false, "supports_temperature": true, "max_input_tokens": 128000, "max_output_tokens": 16384 }], "timestamp": "2026-01-01T10:00:00" }
+{ "type": "model_catalog", "providers": [], "error": { "code": "unknown_provider", "message": "That provider is not configured." }, "timestamp": "2026-01-01T10:00:00" }
+```
+
+An unknown `provider_id` gets an `error` and no `models`. When tool auth is required and the socket has not
+authenticated, the frame carries `error.code` `authentication_required` and no providers or models, as for
+[`skill_catalog`](#skill_catalog).
+
+#### `usage_updated`
+
+Sent after an `ai_response` whose `metadata.usage.final` was `false`, once the
+turn's remaining AI calls (currently the conversation title on the turn that
+created a conversation) have finished. `message_id` matches the earlier
+`ai_response.message_id`; `usage` has the same shape with `final: true` and
+replaces the earlier totals. Sent whether or not a title was generated.
+`conversation_id` is the turn's conversation, like on its `ai_response`.
+
+```json
+{
+  "type": "usage_updated",
+  "message_id": "f1c2…",
+  "conversation_id": "b16d7f4e-…",
+  "usage": {
+    "input_tokens": 1410,
+    "output_tokens": 288,
+    "cache_read": 400,
+    "cache_write": 0,
+    "by_purpose": {
+      "chat": { "input_tokens": 1320, "output_tokens": 280 },
+      "title": { "input_tokens": 90, "output_tokens": 8 }
+    },
+    "estimated_cost": 0.00831,
+    "currency": "USD",
+    "final": true
+  },
+  "timestamp": "2026-01-01T10:00:06"
+}
+```
 
 **Conversation lifecycle** (only sent when [conversation persistence](conversation-persistence) is enabled — see that page for the full protocol):
 
@@ -348,9 +527,14 @@ user's connections made the delete; the reply to this connection's own
 **Typing indicator:**
 
 ```json
-{ "type": "typing", "message": "AI is thinking...", "timestamp": "..." }
+{ "type": "typing", "message": "AI is thinking...", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 { "type": "typing", "message": "Calling get_jobs... (1/1)", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
+
+While the model streams its answer, `typing` frames carry the **whole text so far** (each replaces the previous one),
+not just the new words. A client that wants a streaming effect prints the part after what it already showed (the
+[example client](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/blob/main/examples/websockets/interactive.py)
+does); the final `ai_response` repeats the complete message.
 
 **Tool call progress:** sent alongside the `typing` notices above, one frame as each
 tool call starts and one as it finishes (calls in a round run concurrently, so ends
@@ -375,7 +559,12 @@ required arguments, or a call skipped by `max_tool_calls`.
 
 ```json
 { "type": "error", "message": "Error description" }
+{ "type": "error", "code": "parallel_reply_limit", "message": "You already have 6 replies running. Wait for one to finish before starting another.", "conversation_id": "b16d7f4e-…", "timestamp": "..." }
 ```
+
+`code` is present on a refused `chat` (`reply_in_progress`, `parallel_reply_limit`, `invalid_message`); the
+refused message started no turn, and any turn already running is unaffected. `conversation_id`, when present,
+names the conversation the error belongs to; a turn's `error` without a `code` means that turn has ended.
 
 ---
 

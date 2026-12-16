@@ -33,6 +33,7 @@ from ..models import (
     ReviewStatus,
     TagCount,
 )
+from ..providers.registry import default_provider_id
 from .feedback_base import BaseFeedbackStore
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ _FEEDBACK_COLUMNS = (
     "user_comment",
     "kb_sources_used",
     "model_id",
+    "provider_id",
     "review_status",
     "reviewer_id",
     "reviewer_tags",
@@ -211,12 +213,23 @@ class SQLiteFeedbackStore(BaseFeedbackStore):
             "ALTER TABLE feedback ADD COLUMN rolled_back_at TEXT",
             "ALTER TABLE feedback ADD COLUMN rolled_back_by TEXT",
             "ALTER TABLE feedback ADD COLUMN rollback_reason TEXT",
+            "ALTER TABLE feedback ADD COLUMN provider_id TEXT",
         ):
             try:
                 conn.execute(col_ddl)
                 conn.commit()
             except sqlite3.OperationalError:
                 pass  # column already exists or table not yet created
+        # Pre-existing rows came from the default provider; idempotent.
+        try:
+            cur = conn.execute(
+                "UPDATE feedback SET provider_id = ? WHERE provider_id IS NULL", (default_provider_id(),)
+            )
+            if cur.rowcount > 0:
+                logger.info("Backfilled provider_id on %d feedback row(s)", cur.rowcount)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass  # table not created yet (init_schema=False on a fresh DB)
         self._conn = conn
 
     async def close(self) -> None:
@@ -245,6 +258,7 @@ class SQLiteFeedbackStore(BaseFeedbackStore):
             entry.user_comment,
             json.dumps(entry.kb_sources_used),
             entry.model_id,
+            entry.provider_id or default_provider_id(),
             entry.review_status.value,
             entry.reviewer_id,
             json.dumps(list(entry.reviewer_tags)),

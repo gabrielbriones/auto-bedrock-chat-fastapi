@@ -31,6 +31,7 @@ export const CONVERSATION_COPY = {
     rename: 'Rename',
     delete: 'Delete',
     messageCount: (count: number) => (count === 1 ? '1 message' : `${count} messages`),
+    running: 'Reply in progress',
   },
 
   // FR-CONV-004.

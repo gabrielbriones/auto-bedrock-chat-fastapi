@@ -15,6 +15,8 @@ feature and the knowledge base. It exposes two route groups under
 - **Token Usage Analytics** — `/admin/tokens/*` — query recorded
   per-turn token usage (see [Token Usage Tracking](token-usage-tracking)
   for how the underlying data gets recorded).
+- **Skill Management** — `/admin/skills/*` — create, edit, enable/disable
+  and delete admin-managed [skills](skills).
 - **Capability probe** — `GET /admin/_capabilities` — tells the Chat UI
   whether the current caller is an admin; always 200.
 
@@ -166,14 +168,20 @@ All endpoints sit under `/admin/`. Responses use a flat error envelope:
 
 ### Capability probe
 
-| Method | Path                   | Description                                                                                                           |
-| ------ | ---------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| GET    | `/admin/_capabilities` | Returns `{is_admin, anonymous, token_usage_enabled, kb_source_ingestion_enabled}` — **always 200**, never 403 or 401. |
+| Method | Path                   | Description                                                                                                                           |
+| ------ | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/admin/_capabilities` | Returns `{is_admin, anonymous, token_usage_enabled, kb_source_ingestion_enabled, skills_enabled}` — **always 200**, never 403 or 401. |
 
 Response shape:
 
 ```json
-{ "is_admin": true, "anonymous": false, "token_usage_enabled": true, "kb_source_ingestion_enabled": true }
+{
+  "is_admin": true,
+  "anonymous": false,
+  "token_usage_enabled": true,
+  "kb_source_ingestion_enabled": true,
+  "skills_enabled": true
+}
 ```
 
 | Field                         | Type    | Notes                                                                                                                                                                                                                                                                         |
@@ -182,6 +190,8 @@ Response shape:
 | `anonymous`                   | boolean | `true` when `require_tool_auth=false` — the escape hatch is unconditional; identity resolution is bypassed entirely.                                                                                                                                                          |
 | `token_usage_enabled`         | boolean | `true` when a token-usage store is configured (`_token_usage_store is not None`), independent of admin/auth outcome. Used by the Admin Dashboard to hide the Token Usage nav item when no store is configured.                                                                |
 | `kb_source_ingestion_enabled` | boolean | `true` when a KB store is configured (`_kb_store is not None`), independent of admin/auth outcome. Used by the Admin Dashboard to hide the KB Sources nav item when KB ingestion isn't set up (matches the condition under which `/admin/kb/sources/*` is registered at all). |
+
+| `skills_enabled` | boolean | `true` when the skill store is configured and opened successfully (`_skill_store is not None`), independent of admin/auth outcome. Used by the Admin Dashboard to hide skill management when skills are unavailable (see [Skills](skills)). |
 
 The Chat UI calls this endpoint on page load. If `is_admin=true` it
 reveals the Dashboard button in the header; otherwise the button stays
@@ -519,24 +529,26 @@ settings) — when `token_usage_enabled=false` or the backend failed to
 open, these routes are not mounted and return a clean 404, mirroring the
 Feedback/KB route groups above.
 
-| Method | Path                      | Description                                                                                           |
-| ------ | ------------------------- | ----------------------------------------------------------------------------------------------------- |
-| GET    | `/admin/tokens/summary`   | Aggregate token usage per model. Returns `TokenSummaryResponse`.                                      |
-| GET    | `/admin/tokens/by-user`   | Per-turn token usage rows for one user. Returns `TokenByUserResponse`.                                |
-| GET    | `/admin/tokens/by-day`    | Aggregate token usage per UTC calendar day within a range. Returns `TokenByDayResponse`.              |
-| GET    | `/admin/tokens/top-users` | Top users ranked by combined (`input_tokens + output_tokens`) usage. Returns `TokenTopUsersResponse`. |
+| Method | Path                        | Description                                                                                           |
+| ------ | --------------------------- | ----------------------------------------------------------------------------------------------------- |
+| GET    | `/admin/tokens/summary`     | Aggregate token usage per provider and model. Returns `TokenSummaryResponse`.                         |
+| GET    | `/admin/tokens/by-user`     | Per-turn token usage rows for one user. Returns `TokenByUserResponse`.                                |
+| GET    | `/admin/tokens/by-day`      | Aggregate token usage per UTC calendar day within a range. Returns `TokenByDayResponse`.              |
+| GET    | `/admin/tokens/top-users`   | Top users ranked by combined (`input_tokens + output_tokens`) usage. Returns `TokenTopUsersResponse`. |
+| GET    | `/admin/tokens/by-provider` | Aggregate token usage per provider. Returns `TokenByProviderResponse`.                                |
 
 Query parameters:
 
-| Endpoint    | Param     | Type                     | Notes                                       |
-| ----------- | --------- | ------------------------ | ------------------------------------------- |
-| `by-user`   | `user_id` | string, **required**     | Exact match. 422 if omitted.                |
-| `by-user`   | `limit`   | int, default 50, max 200 | 422 on out-of-bounds.                       |
-| `by-user`   | `offset`  | int, default 0           | 422 on negative.                            |
-| `by-day`    | `start`   | ISO-8601, **required**   | Inclusive lower bound. 422 if omitted.      |
-| `by-day`    | `end`     | ISO-8601, **required**   | Exclusive upper bound. 422 if omitted.      |
-| `by-day`    | —         | —                        | 400 `invalid_date_range` if `end <= start`. |
-| `top-users` | `limit`   | int, default 10, max 100 | 422 on out-of-bounds.                       |
+| Endpoint                                    | Param         | Type                     | Notes                                       |
+| ------------------------------------------- | ------------- | ------------------------ | ------------------------------------------- |
+| `summary`, `by-user`, `by-day`, `top-users` | `provider_id` | string, optional         | Only count turns served by this provider.   |
+| `by-user`                                   | `user_id`     | string, **required**     | Exact match. 422 if omitted.                |
+| `by-user`                                   | `limit`       | int, default 50, max 200 | 422 on out-of-bounds.                       |
+| `by-user`                                   | `offset`      | int, default 0           | 422 on negative.                            |
+| `by-day`                                    | `start`       | ISO-8601, **required**   | Inclusive lower bound. 422 if omitted.      |
+| `by-day`                                    | `end`         | ISO-8601, **required**   | Exclusive upper bound. 422 if omitted.      |
+| `by-day`                                    | —             | —                        | 400 `invalid_date_range` if `end <= start`. |
+| `top-users`                                 | `limit`       | int, default 10, max 100 | 422 on out-of-bounds.                       |
 
 Day buckets in `by-day` are computed in **UTC**, enforced at query time by
 each backend regardless of DB session timezone settings; `top-users`
@@ -551,6 +563,15 @@ uncached input is `input_tokens - cache_read_tokens - cache_write_tokens`
 and the `top-users` ranking already accounts for cached tokens. Turns
 recorded before these columns existed (or by providers that report no cache
 usage) report `0`.
+
+`summary` rows are grouped by `(provider_id, model_id)` and `by-user` rows carry
+their turn's `provider_id`; both add a `provider_label`, resolved from the
+provider configuration. The stored id is kept as-is, so rows of a provider that
+has since been removed still render, with the raw id as their label. `by-provider`
+returns one row per stored `provider_id` with the same token and cost fields as the
+other aggregates (`provider_label` included). Cost fields are `null` for turns on
+an unpriced model (for example a custom model missing from the pricing table),
+never `0`; see [Token Usage Tracking](token-usage-tracking.md#pricing).
 
 ```bash
 curl -sS -b cookies.txt \
@@ -570,6 +591,66 @@ curl -sS -b cookies.txt \
     }
   ]
 }
+```
+
+### Skill Management
+
+Registered only when `admin_enabled=true` **and** the skill store is configured (see [Skills](skills) for the
+model, limits and `AUTOCHAT_SKILL*` settings). If the store is disabled after startup (for example because it
+failed to open), the routes stay mounted but answer `503 skills_unavailable`.
+
+| Method | Path                                        | Description                                                                                                          |
+| ------ | ------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| GET    | `/admin/skills`                             | List all skills (enabled or not) **without** `instructions`. Returns `{items: [SkillSummary], limits: SkillLimits}`. |
+| POST   | `/admin/skills`                             | Create a skill at revision 1. Returns `201` with the `Skill`. `409 skill_exists` if the name is taken.               |
+| GET    | `/admin/skills/{name}`                      | One skill, including `instructions`.                                                                                 |
+| PUT    | `/admin/skills/{name}`                      | Replace the whole content (`display_name`, `description`, `instructions`, `parameters`) as a new revision.           |
+| PATCH  | `/admin/skills/{name}`                      | Change some content fields as a new revision. `expected_revision` is required.                                       |
+| GET    | `/admin/skills/{name}/revisions`            | List revisions newest first: `{items: [{revision, updated_at, updated_by}]}` (no content).                           |
+| GET    | `/admin/skills/{name}/revisions/{revision}` | The full content of one revision (`SkillRevision`). `404 not_found` if it is not stored.                             |
+| POST   | `/admin/skills/{name}/rollback`             | Body `{revision, expected_revision?}`. Restores that revision's content as a new revision; returns the `Skill`.      |
+| DELETE | `/admin/skills/{name}`                      | Permanently delete a skill and its history. Returns `204`.                                                           |
+| POST   | `/admin/skills/{name}/enable`               | Enable a skill. Returns the `Skill` (revision unchanged).                                                            |
+| POST   | `/admin/skills/{name}/disable`              | Disable a skill. Returns the `Skill` (revision unchanged).                                                           |
+
+Behaviour worth knowing:
+
+- Every `Skill`, `SkillSummary` and catalog entry carries `revision`: `1` on creation, incremented on every content
+  write (`PUT`, `PATCH`, rollback). See [Skills — Versioning](skills#versioning).
+- `PUT` is a **full replace**: omitted optional fields reset to their defaults. The body may not contain `name`, so
+  a skill cannot be renamed. `enabled` and `created_at` are preserved; use the enable/disable routes to toggle
+  availability. Without `expected_revision` the last write wins.
+- `PATCH` changes only the content fields it sends (`null` means unchanged) and needs at least one of them.
+- **Revision conflicts:** when `expected_revision` (on `PUT`, `PATCH` or rollback) differs from the stored revision,
+  nothing is written and the response is `409` with the standard envelope plus the stored skill:
+
+  ```json
+  {
+    "code": "revision_conflict",
+    "detail": "Skill 'job-triage' is at revision 4, not 3",
+    "current": { "name": "job-triage", "revision": 4, "instructions": "...", "...": "..." }
+  }
+  ```
+
+- Rollback never rewrites history: rolling back to revision 1 from revision 3 creates revision 4.
+- `limits` on the list response is `{skill_instructions_max_chars, skill_description_max_chars, skill_max_parameters}`.
+- Request bodies reject unknown fields (`422`). Exceeding a configured limit (`skill_instructions_max_chars`,
+  `skill_description_max_chars`, `skill_max_parameters`) returns `400 invalid_skill`, including on rollback.
+- A name that cannot be a valid skill name is simply `404 not_found` in the path.
+- `updated_by` records the admin's `user_id`; with `require_tool_auth=false` every caller is the anonymous admin
+  (see [Anonymous admin escape hatch](#anonymous-admin-escape-hatch-development-only)).
+
+The user-facing counterpart, `GET {chat_endpoint}/skills/catalog`, is **not** an admin route; see
+[Skills — User catalog](skills#user-catalog).
+
+```bash
+curl -sS -X PATCH -H 'Content-Type: application/json' -b cookies.txt \
+  https://app.example.com/chat/admin/skills/job-triage \
+  -d '{"expected_revision": 3, "instructions": "Investigate job {{job_id}}."}'
+
+curl -sS -X POST -H 'Content-Type: application/json' -b cookies.txt \
+  https://app.example.com/chat/admin/skills/job-triage/rollback \
+  -d '{"revision": 1, "expected_revision": 4}'
 ```
 
 ---
@@ -631,15 +712,19 @@ All admin errors share a single flat shape:
 | HTTP | `code`                                                             | When                                                                                                                    |
 | ---- | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
 | 400  | `invalid_filters`                                                  | Bad date window, malformed query value.                                                                                 |
+| 400  | `invalid_skill`                                                    | A skill write exceeds a configured limit (instructions / description length, parameter count).                          |
 | 401  | `not_authenticated`                                                | No identity source resolved the caller.                                                                                 |
 | 403  | `not_admin`                                                        | Identity resolved but `AdminAuthorizer` rejected it.                                                                    |
 | 404  | `not_found` / `kb_source_not_found`                                | Target document id doesn't exist / no documents match a source name.                                                    |
 | 409  | `invalid_status_transition`                                        | Feedback PATCH attempts a forbidden review-status transition.                                                           |
 | 409  | `kb_source_run_already_in_progress`                                | Another KB source-ingestion run is already in flight, or the same source is being deleted.                              |
+| 409  | `skill_exists`                                                     | `POST /admin/skills` with a name that is already taken.                                                                 |
+| 409  | `revision_conflict`                                                | A skill write's `expected_revision` is stale; the body also carries the stored skill under `current`.                   |
 | 422  | (validation error from FastAPI)                                    | Body / path / query failed Pydantic validation.                                                                         |
 | 422  | `no_files_uploaded` / `invalid_file_encoding` / `invalid_pdf_file` | KB source file upload has no files, one isn't UTF-8 text (and isn't a recognized PDF), or a PDF is corrupted/encrypted. |
 | 422  | `upload_too_large`                                                 | KB source file upload exceeds the per-file (10MB) or aggregate (50MB) cap.                                              |
 | 503  | `kb_source_ingestion_unavailable`                                  | KB source-ingestion routes called without an embedding client/model wired.                                              |
+| 503  | `skills_unavailable`                                               | A skill route was called but the skill store is unavailable (it failed to open at startup).                             |
 
 ---
 
@@ -650,16 +735,22 @@ Every state-changing admin request emits a structured log line on the
 up. Storage in a dedicated DB table is out of scope; a host that wants
 persistence can attach a logging handler.
 
-| Action                   | Where          | Payload                                                                                                   |
-| ------------------------ | -------------- | --------------------------------------------------------------------------------------------------------- |
-| `feedback.review.update` | PATCH feedback | `actor_user_id`, `target_id`, full before/after `{status, tags, comment}`, `ts`                           |
-| `kb.document.update`     | PATCH KB doc   | `actor_user_id`, `target_id`, `content_hash` before/after, `content_changed`, `ts`                        |
-| `kb.document.delete`     | DELETE KB doc  | `actor_user_id`, `target_id`, before-hash + `{title, source, topic, tags}`, `ts`                          |
-| `kb.source.delete`       | DELETE source  | `actor_user_id`, `target_id` (source), `deleted_count`, `chunks_deleted`, `ts`                            |
-| `kb.source.populate`     | POST KB source | `actor_user_id`, `target_id` (`run_id`), `source_name`, `source_type`, `phase` (`start`/`complete`), `ts` |
+| Action                           | Where           | Payload                                                                                                   |
+| -------------------------------- | --------------- | --------------------------------------------------------------------------------------------------------- |
+| `feedback.review.update`         | PATCH feedback  | `actor_user_id`, `target_id`, full before/after `{status, tags, comment}`, `ts`                           |
+| `kb.document.update`             | PATCH KB doc    | `actor_user_id`, `target_id`, `content_hash` before/after, `content_changed`, `ts`                        |
+| `kb.document.delete`             | DELETE KB doc   | `actor_user_id`, `target_id`, before-hash + `{title, source, topic, tags}`, `ts`                          |
+| `kb.source.delete`               | DELETE source   | `actor_user_id`, `target_id` (source), `deleted_count`, `chunks_deleted`, `ts`                            |
+| `kb.source.populate`             | POST KB source  | `actor_user_id`, `target_id` (`run_id`), `source_name`, `source_type`, `phase` (`start`/`complete`), `ts` |
+| `skill.create`                   | POST skill      | `actor_user_id`, `target_id` (skill name), `revision`, `enabled`, `ts`                                    |
+| `skill.replace` / `skill.patch`  | PUT/PATCH skill | `actor_user_id`, `target_id` (skill name), `revision` (the new one), `ts`                                 |
+| `skill.rollback`                 | POST rollback   | `actor_user_id`, `target_id` (skill name), `revision` (the new one), `restored_revision`, `ts`            |
+| `skill.enable` / `skill.disable` | POST skill      | `actor_user_id`, `target_id` (skill name), `revision`, `ts`                                               |
+| `skill.delete`                   | DELETE skill    | `actor_user_id`, `target_id` (skill name), `revision` (the last one), `ts`                                |
 
 `content_hash` is SHA-256; full content is **not** logged so log lines
-stay bounded.
+stay bounded. Skill audit records never include a skill's `instructions`, and
+failed writes (validation errors, 404/409) are not audited.
 
 ---
 
@@ -705,6 +796,8 @@ ergonomic, but it is a foot-gun:
   side; the admin API is the reviewer side of the same loop.
 - [Feedback Synthesis](feedback-synthesis) — the
   `/admin/synthesis/*` routes that turn approved entries into KB articles.
+- [Skills](skills) — the model, limits and user catalog behind the
+  `/admin/skills/*` routes.
 - [Authentication](authentication) — `auth_verification_endpoint`
   contract, used here as one of the two admin identity sources.
 - [SSO](sso) — cookie-based identity, used here as the other admin

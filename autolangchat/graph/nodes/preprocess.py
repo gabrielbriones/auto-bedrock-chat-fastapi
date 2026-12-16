@@ -17,6 +17,7 @@ from ...artifacts import ArtifactError, ArtifactScope, ArtifactStore
 from ...context_budget import ContextBudget, TextEstimate, estimate_message_parts
 from ...defaults import DEFAULT_CONTEXT_BUDGET_SAFETY_FRACTION, DEFAULT_SUMMARIZATION_TEMPERATURE
 from ...message_preprocessor import MessagePreprocessor, has_artifact_markers
+from ...providers.selection import scoped_model
 from ..state import ChatState
 from ..tools.spill import replace_oversized_message
 
@@ -54,7 +55,9 @@ def _estimate_pending_message_budgets(messages: List[Dict], chat_config: Any) ->
     )
     estimates = []
     for index in range(start, len(messages)):
-        parts = estimate_message_parts(messages[index], provider=budget.provider)
+        parts = estimate_message_parts(
+            messages[index], family=budget.model_family, ratio=budget.chars_per_token_override
+        )
         estimated_tokens = sum(part.tokens for part in parts)
         exceeds_threshold = estimated_tokens > threshold
         estimates.append(
@@ -198,11 +201,12 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
     receives typing indicators during AI summarisation.
     """
     messages: List[Dict] = state.get("messages", [])
-    on_progress = (config.get("configurable") or {}).get("on_progress")
+    configurable = config.get("configurable") or {}
+    on_progress = configurable.get("on_progress")
     metadata: Dict = dict(state.get("metadata") or {})
 
     # Retrieve the ChatConfig stored in the graph's configurable namespace
-    chat_config = config.get("configurable", {}).get("chat_config")
+    chat_config = configurable.get("chat_config")
     if chat_config is None:
         logger.warning("preprocess_node: chat_config not in configurable; skipping preprocessing")
         return {}
@@ -215,6 +219,7 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
     # unset), no tools, and top_p only when no temperature is in effect
     # (avoids Claude ValidationException when both are set).
     llm_client = None
+    llm_model_id = None
     if getattr(chat_config, "enable_ai_summarization", False):
         # Deferred to avoid a cycle with the LLM node's retry preparation.
         from .llm_call import _build_llm
@@ -235,7 +240,7 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
 
         summarizer_config = chat_config.model_copy(
             update={
-                "model_id": chat_config.summarization_model_id or chat_config.model_id,
+                "model_id": scoped_model(chat_config.summarization_model_id, chat_config.model_id),
                 "max_tokens": chat_config.summarization_max_tokens or chat_config.max_tokens,
                 "temperature": resolved_temperature,
                 "top_p": resolved_top_p,
@@ -243,6 +248,7 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
             }
         )
         llm_client = _build_llm(summarizer_config.model_id, summarizer_config)
+        llm_model_id = summarizer_config.model_id
         logger.debug(
             "preprocess_node: AI summarization enabled — LLM client built "
             "(model=%s, temperature=%s, max_tokens=%s, top_p=%s)",
@@ -252,7 +258,12 @@ async def preprocess_node(state: ChatState, config: RunnableConfig) -> Dict[str,
             summarizer_config.top_p,
         )
 
-    preprocessor = MessagePreprocessor(config=chat_config, llm_client=llm_client)
+    preprocessor = MessagePreprocessor(
+        config=chat_config,
+        llm_client=llm_client,
+        usage_ledger=configurable.get("usage_ledger"),
+        llm_model_id=llm_model_id,
+    )
     processed = await preprocessor.preprocess_messages(
         messages=messages,
         on_progress=on_progress,

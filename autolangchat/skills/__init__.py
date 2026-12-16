@@ -1,0 +1,41 @@
+"""Admin-managed skills: on-demand instruction sets."""
+
+from .models import (
+    SKILL_NAME_PATTERN,
+    Skill,
+    SkillCatalogEntry,
+    SkillCatalogResponse,
+    SkillContent,
+    SkillCreateRequest,
+    SkillLimits,
+    SkillListResponse,
+    SkillParameter,
+    SkillPatchRequest,
+    SkillReplaceRequest,
+    SkillRevision,
+    SkillRevisionListResponse,
+    SkillRevisionSummary,
+    SkillRollbackRequest,
+    SkillSummary,
+    validate_skill_limits,
+)
+
+__all__ = [
+    "SKILL_NAME_PATTERN",
+    "Skill",
+    "SkillCatalogEntry",
+    "SkillCatalogResponse",
+    "SkillContent",
+    "SkillCreateRequest",
+    "SkillLimits",
+    "SkillListResponse",
+    "SkillParameter",
+    "SkillPatchRequest",
+    "SkillReplaceRequest",
+    "SkillRevision",
+    "SkillRevisionListResponse",
+    "SkillRevisionSummary",
+    "SkillRollbackRequest",
+    "SkillSummary",
+    "validate_skill_limits",
+]

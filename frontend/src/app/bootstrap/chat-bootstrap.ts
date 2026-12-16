@@ -14,13 +14,21 @@ export type PresetPromptConfig = {
 export type AvailableModel = {
   readonly id: string;
   readonly name: string;
-  readonly provider: string;
+  readonly modelFamily: string;
   readonly supportsTemperature: boolean;
-  readonly maxOutputTokens: number;
+  readonly maxInputTokens: number | null;
+  readonly maxOutputTokens: number | null;
+};
+
+export type ProviderConfig = {
+  readonly id: string;
+  readonly label: string;
+  /** Served on our own hardware: no cost is shown and its models keep the default settings. */
+  readonly localInference: boolean;
 };
 
 export type AvailableModelGroup = {
-  readonly provider: string;
+  readonly modelFamily: string;
   readonly models: readonly AvailableModel[];
 };
 
@@ -50,10 +58,16 @@ export type ChatBootstrap = {
   readonly adminPrefix: string;
   readonly dashboardUrl: string;
   readonly conversationPersistenceEnabled: boolean;
+  readonly skillsEnabled: boolean;
   readonly enableConfigSidebar: boolean;
   readonly allowedDynamicOverrides: readonly string[] | null;
   readonly availableModels: readonly AvailableModel[];
   readonly availableModelGroups: readonly AvailableModelGroup[];
+  /** Selectable providers in configuration order; empty from older backends. */
+  readonly providers: readonly ProviderConfig[];
+  readonly defaultProvider: string | null;
+  /** Each provider's model catalog, model ids as the `model_id` override accepts them. */
+  readonly providerModels: Readonly<Record<string, readonly AvailableModel[]>>;
   readonly overrideDefaults: Readonly<Record<string, unknown>>;
   readonly uiTitle: string;
   readonly appTitle: string;

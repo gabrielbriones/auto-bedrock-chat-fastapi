@@ -30,6 +30,19 @@ class LLMClientError(AutoLangChatError):
     pass
 
 
+class ProviderCallError(LLMClientError):
+    """A failed backend call, with credentials removed and no exception chain.
+
+    Raised by adapters whose backend errors may echo secrets. ``code`` and ``status_code`` keep what the graph
+    keys on (for example ``context_length_exceeded``) without the raw exception.
+    """
+
+    def __init__(self, message: str, *, code: "str | None" = None, status_code: "int | None" = None):
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+
+
 class BedrockClientError(LLMClientError):
     """Raised when there's an issue with Bedrock API calls.
 
@@ -187,6 +200,40 @@ class ConversationNotFoundError(ConversationError):
     """Raised when a conversation cannot be located by id."""
 
     pass
+
+
+# ---------------------------------------------------------------------------
+# Skill store
+# ---------------------------------------------------------------------------
+
+
+class SkillError(AutoLangChatError):
+    """Base exception for skill-store operations."""
+
+    pass
+
+
+class SkillNotFoundError(SkillError):
+    """Raised when a skill cannot be located by name."""
+
+    pass
+
+
+class SkillAlreadyExistsError(SkillError):
+    """Raised when creating a skill whose name is already taken."""
+
+    pass
+
+
+class SkillRevisionConflictError(SkillError):
+    """Raised when a write's ``expected_revision`` no longer matches the stored skill.
+
+    ``current`` is the stored :class:`~autolangchat.skills.models.Skill`, left unchanged.
+    """
+
+    def __init__(self, message: str, *, current: object):
+        super().__init__(message)
+        self.current = current
 
 
 # ---------------------------------------------------------------------------

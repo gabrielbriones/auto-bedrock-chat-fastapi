@@ -8,7 +8,7 @@ import { visibleFields } from '@/domains/model-config/domain/visible-fields'
 const modelWithTemp: ModelDescriptor = {
   id: 'claude',
   name: 'Claude',
-  provider: 'anthropic',
+  modelFamily: 'anthropic',
   supportsTemperature: true,
   maxOutputTokens: 4096,
 }

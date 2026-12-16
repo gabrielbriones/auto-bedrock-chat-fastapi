@@ -4,6 +4,7 @@ import { conversationId } from '@/shared/kernel/branded'
 import { ServerFrameSchema, type ServerFrame, type ServerFrameSubscriber } from '@/shared/ws/message-bus'
 
 import type { ConversationEvent } from '@/domains/conversation/domain/events'
+import type { ReplyActivity } from '@/domains/conversation/domain/running-replies'
 import { WsConversationGateway } from '@/domains/conversation/infrastructure/ws-conversation.gateway'
 
 import { loadWsFixtures } from '../../../msw/fixtures/ws/load'
@@ -254,5 +255,55 @@ describe('WsConversationGateway client frames', () => {
     harness.gateway.requestRoster()
 
     expect(harness.sent()[0]).toEqual({ type: 'conversation_list' })
+  })
+})
+
+// XMGPLAT-12310: which conversations have a reply running, read off the reply frames of any of them.
+describe('WsConversationGateway reply activity', () => {
+  const TIMESTAMP = '2026-12-01T10:00:00Z'
+
+  const activityOf = (frames: readonly ServerFrame[]): ReplyActivity[] => {
+    const subscribers: ServerFrameSubscriber[] = []
+    const gateway = new WsConversationGateway(
+      { send: () => 'sent' },
+      { subscribe: (next) => { subscribers.push(next); return () => {} } },
+    )
+    const activity: ReplyActivity[] = []
+    gateway.onReplyActivity((next) => activity.push(next))
+    for (const frame of frames) {
+      for (const subscriber of subscribers) subscriber(frame)
+    }
+    return activity
+  }
+
+  it('maps reply frames to progress, followed and ended for their conversation', () => {
+    expect(
+      activityOf([
+        { type: 'typing', timestamp: TIMESTAMP, message: 'AI is thinking...', conversation_id: 'a' },
+        { type: 'turn_started', timestamp: TIMESTAMP, message: 'hi', conversation_id: 'b' },
+        { type: 'tool_call_start', timestamp: TIMESTAMP, tool_call_id: 't-1', name: 'x', position: 1, total: 1, conversation_id: 'a' },
+        { type: 'tool_call_end', timestamp: TIMESTAMP, tool_call_id: 't-1', name: 'x', status: 'success', conversation_id: 'a' },
+        { type: 'ai_response', timestamp: TIMESTAMP, message: 'boom', error: true, conversation_id: 'a' },
+        { type: 'error', timestamp: TIMESTAMP, message: 'Message processing error', conversation_id: 'b' },
+      ]),
+    ).toEqual([
+      { kind: 'progress', id: conversationId('a') },
+      { kind: 'followed', id: conversationId('b') },
+      { kind: 'progress', id: conversationId('a') },
+      { kind: 'progress', id: conversationId('a') },
+      { kind: 'ended', id: conversationId('a') },
+      { kind: 'ended', id: conversationId('b') },
+    ])
+  })
+
+  it('ignores frames with no conversation and refusals, which leave the running reply alone', () => {
+    expect(
+      activityOf([
+        { type: 'typing', timestamp: TIMESTAMP, message: 'AI is thinking...', conversation_id: null },
+        { type: 'error', timestamp: TIMESTAMP, code: 'reply_in_progress', message: 'wait', conversation_id: 'a' },
+        { type: 'error', timestamp: TIMESTAMP, message: 'Session not found' },
+        { type: 'conversation_created', timestamp: TIMESTAMP, conversation_id: 'a' },
+      ]),
+    ).toEqual([])
   })
 })

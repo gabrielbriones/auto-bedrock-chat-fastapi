@@ -35,6 +35,21 @@ This connects to the default WebSocket endpoint (`ws://localhost:8000/chat/ws`) 
 python interactive.py --auth bearer --token YOUR_TOKEN
 ```
 
+### Choosing the model and provider
+
+The server's default provider and model come from its provider list (`AUTOCHAT_PROVIDERS_FILE`). Override them for
+the session with `--model` and `--provider`; this needs dynamic overrides enabled on the server
+(`AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES=true`, or `enable_dynamic_overrides=True`):
+
+```bash
+python interactive.py --model us.anthropic.claude-sonnet-5      # a model on the default provider
+python interactive.py --provider openai --model gpt-4o          # a model on the "openai" provider
+python interactive.py --model openai:gpt-4o                     # the same, as provider_id:model_id
+```
+
+Inside the chat, `/model openai:gpt-4o` switches and `/model` (no argument) goes back to the server default. The
+server prints the active overrides, or why one was rejected (unknown provider or model, overrides disabled).
+
 ### Demo Mode (Predefined Messages)
 
 ```bash

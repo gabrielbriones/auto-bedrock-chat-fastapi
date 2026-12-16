@@ -7,7 +7,7 @@ import { toConfigurationProfile, type ConfigurationProfile } from '@/domains/mod
 import type { OverrideKey, OverrideValue } from '@/domains/model-config/domain/override-key'
 import { SettingsDialog } from '@/domains/model-config/presentation/SettingsDialog'
 
-const claude = { id: 'claude', name: 'Claude', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 }
+const claude = { id: 'claude', name: 'Claude', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 }
 const catalog = buildModelCatalog([claude], [])
 
 const profile = (overrides: Partial<ConfigurationProfile> = {}): ConfigurationProfile => ({

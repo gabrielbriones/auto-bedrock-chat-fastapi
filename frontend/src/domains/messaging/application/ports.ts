@@ -1,7 +1,7 @@
 import type { ConnectionState, SendResult, Unsubscribe } from '@/shared/ws/socket-client'
 import type { Instant } from '@/shared/kernel/instant'
 import type { MessageRole } from '@/domains/messaging/domain/message'
-import type { KbCitation, ToolCall, ToolResult, TurnActivity } from '@/domains/messaging/domain/turn'
+import type { KbCitation, ToolCall, ToolResult, TurnActivity, TurnUsage } from '@/domains/messaging/domain/turn'
 
 export type LoadedHistoryMessage = {
   readonly id: string | null
@@ -27,9 +27,14 @@ export type MessagingEvent =
       readonly toolResults: readonly ToolResult[]
       readonly citations: readonly KbCitation[]
       readonly truncated: boolean
-      readonly configuredModel: { readonly id: string; readonly name: string }
+      readonly usage: TurnUsage | null
+      readonly configuredModel: { readonly id: string; readonly name: string; readonly providerId: string | null }
     }
+  /** The final usage of an answer that arrived with `final: false`, matched by its message id. */
+  | { readonly kind: 'usage-updated'; readonly messageId: string; readonly usage: TurnUsage }
   | { readonly kind: 'failed'; readonly text: string }
+  /** A slash command the server refused before starting a turn (`skill_error`). */
+  | { readonly kind: 'command-rejected'; readonly text: string }
   /** A turn this tab did not send is running on the conversation it shows; its frames follow. */
   | { readonly kind: 'turn-observed'; readonly text: string; readonly conversationId: string }
   /** ADR-008 / P1: typing moves the unresolved turn into streaming; text application is T-071. */
@@ -50,6 +55,8 @@ export type MessagingEvent =
       readonly kind: 'history-loaded'
       readonly conversationId: string
       readonly messages: readonly LoadedHistoryMessage[]
+      /** The conversation's running turn is replayed in the frames that follow. */
+      readonly live?: boolean
     }
 
 export interface MessagingGateway {

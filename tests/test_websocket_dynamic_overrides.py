@@ -10,6 +10,8 @@ import asyncio
 import sys
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 # Sibling test modules install lightweight ``autolangchat`` package stubs into
 # ``sys.modules`` at import time (see test_websocket_response_metadata.py).
 # Drop stub entries so this file always gets the genuine package.
@@ -20,6 +22,8 @@ for _name in [n for n in list(sys.modules) if n == "autolangchat" or n.startswit
 from autolangchat.config import ChatConfig  # noqa: E402
 from autolangchat.session_manager import ChatSession  # noqa: E402
 from autolangchat.websocket_handler import WebSocketChatHandler  # noqa: E402
+
+from .multi_provider import BEDROCK, LOCAL, QWEN, QWEN_SMALL, SONNET, install_providers  # noqa: E402
 
 
 def _assistant_graph_state():
@@ -186,7 +190,9 @@ class TestChatMessageOverrides:
         )
 
         effective_config = _effective_config(handler)
-        assert effective_config is handler.config
+        # A per-turn copy, so a tool rebind by another connection cannot change this turn's tools.
+        assert effective_config is not handler.config
+        assert effective_config == handler.config
         assert effective_config.temperature == 0.7
 
     def test_disabled_feature_gate_ignores_stale_session_overrides(self):
@@ -204,7 +210,7 @@ class TestChatMessageOverrides:
         asyncio.run(handler._handle_chat_message(websocket, {"message": "hi"}))
 
         effective_config = _effective_config(handler)
-        assert effective_config is handler.config
+        assert effective_config == handler.config
         assert effective_config.temperature == 0.7
         assert session.metadata.get("config_overrides", {}) == {}
 
@@ -381,3 +387,178 @@ class TestSessionOverridesResetOnReconnect:
         carry over (in-memory only)."""
         session = ChatSession(session_id="new-session", websocket=MagicMock())
         assert session.metadata.get("config_overrides", {}) == {}
+
+
+class TestProviderOverride:
+    """XMGPLAT-12425: ``provider`` in ``config_overrides`` selects the provider a turn runs on."""
+
+    @pytest.fixture(autouse=True)
+    def _providers(self, monkeypatch):
+        yield from install_providers(monkeypatch)
+
+    @staticmethod
+    def _turn(handler, overrides, mode="message"):
+        websocket = _websocket()
+        asyncio.run(
+            handler._handle_chat_message(
+                websocket, {"message": "hi", "config_overrides": overrides, "override_mode": mode}
+            )
+        )
+        (response,) = [m for m in _sent_messages(websocket) if m.get("type") == "ai_response"]
+        return _effective_config(handler), response["metadata"]
+
+    def test_provider_runs_the_turn_on_its_default_model(self):
+        handler, _ = _make_handler()
+
+        config, metadata = self._turn(handler, {"provider": "local"})
+
+        assert config.model_id == f"local:{QWEN}"
+        assert (metadata["provider_id"], metadata["model_id"]) == ("local", f"local:{QWEN}")
+        assert "rejected_overrides" not in metadata
+
+    def test_no_provider_runs_the_turn_on_the_default_provider(self):
+        handler, _ = _make_handler()
+
+        config, metadata = self._turn(handler, {"temperature": 0.3})
+
+        assert config.model_id == SONNET
+        assert (metadata["provider_id"], metadata["model_id"]) == ("bedrock", SONNET)
+
+    @pytest.mark.parametrize(
+        "provider,reason", [("nope", "is not a configured provider"), ("openai", "is unavailable")]
+    )
+    def test_unknown_or_unavailable_provider_is_rejected_and_the_turn_runs_on_the_default(self, provider, reason):
+        handler, session = _make_handler()
+
+        config, metadata = self._turn(handler, {"provider": provider, "model_id": "gpt-5"}, mode="session")
+
+        assert config.model_id == SONNET
+        assert metadata["provider_id"] == "bedrock"
+        assert any(provider in r and reason in r for r in metadata["rejected_overrides"])
+        assert session.metadata.get("config_overrides", {}) == {}
+
+    def test_model_id_alone_is_a_model_of_the_current_provider(self):
+        handler, _ = _make_handler()
+        self._turn(handler, {"provider": "local"}, mode="session")
+
+        config, metadata = self._turn(handler, {"model_id": QWEN_SMALL})
+
+        assert config.model_id == f"local:{QWEN_SMALL}"
+        assert metadata["provider_id"] == "local"
+
+    def test_model_id_alone_from_another_providers_catalog_is_rejected(self):
+        handler, _ = _make_handler()
+        self._turn(handler, {"provider": "local"}, mode="session")
+
+        # A bare id belongs to the current provider, whose catalog has no Bedrock models.
+        config, metadata = self._turn(handler, {"model_id": SONNET})
+
+        assert config.model_id == f"local:{QWEN}"
+        assert any("model_id" in r and "local" in r for r in metadata["rejected_overrides"])
+
+    @pytest.mark.parametrize(
+        "model_id,reason",
+        [
+            (f"bedrock:{SONNET}", "belongs to provider 'bedrock'"),
+            ("gpt-9", "is not available on provider 'local'"),
+        ],
+    )
+    def test_invalid_provider_and_model_pair_is_rejected(self, model_id, reason):
+        handler, _ = _make_handler()
+
+        config, metadata = self._turn(handler, {"provider": "local", "model_id": model_id})
+
+        assert config.model_id == SONNET
+        assert any(reason in r for r in metadata["rejected_overrides"])
+
+    def test_reselecting_the_current_provider_keeps_the_current_model(self):
+        handler, _ = _make_handler()
+        self._turn(handler, {"provider": "local", "model_id": QWEN_SMALL}, mode="session")
+
+        config, _ = self._turn(handler, {"provider": "local"})
+
+        assert config.model_id == f"local:{QWEN_SMALL}"
+
+    def test_switching_providers_mid_conversation_works_in_both_directions(self):
+        handler, session = _make_handler()
+
+        config, metadata = self._turn(handler, {"provider": "local"}, mode="session")
+        assert (config.model_id, metadata["provider_id"]) == (f"local:{QWEN}", "local")
+        config, metadata = self._turn(handler, {})
+        assert (config.model_id, metadata["provider_id"]) == (f"local:{QWEN}", "local")
+
+        config, metadata = self._turn(handler, {"provider": "bedrock"}, mode="session")
+        assert (config.model_id, metadata["provider_id"]) == (SONNET, "bedrock")
+        assert session.metadata["config_overrides"] == {"provider": "bedrock", "model_id": SONNET}
+
+    def test_selecting_a_model_of_another_provider_replaces_the_session_provider(self):
+        handler, session = _make_handler()
+        self._turn(handler, {"provider": "local"}, mode="session")
+
+        config, _ = self._turn(handler, {"model_id": f"bedrock:{SONNET}"}, mode="session")
+
+        assert config.model_id == SONNET
+        assert session.metadata["config_overrides"] == {"model_id": SONNET}
+
+    def test_stale_provider_selection_falls_back_to_the_default_with_a_notice(self):
+        handler, session = _make_handler()
+        session.metadata["config_overrides"] = {
+            "provider": "retired",
+            "model_id": "retired:old-model",
+            "temperature": 0.2,
+        }
+
+        config, metadata = self._turn(handler, {})
+
+        assert (config.model_id, config.temperature) == (SONNET, 0.2)
+        assert metadata["provider_id"] == "bedrock"
+        assert any("retired" in r and "default provider" in r for r in metadata["rejected_overrides"])
+        assert session.metadata["config_overrides"] == {"temperature": 0.2}
+
+    def test_config_update_selects_the_provider_for_the_session(self):
+        handler, session = _make_handler()
+        websocket = _websocket()
+
+        asyncio.run(handler._handle_config_update(websocket, {"config_overrides": {"provider": "local"}}))
+
+        expected = {"provider": "local", "model_id": f"local:{QWEN}"}
+        assert session.metadata["config_overrides"] == expected
+        assert _sent_messages(websocket)[-1]["active_overrides"] == expected
+
+    def test_provider_shares_the_model_id_allowlist_entry(self):
+        handler, _ = _make_handler(allowed_dynamic_overrides=["temperature"])
+
+        config, metadata = self._turn(handler, {"provider": "local"})
+
+        assert config.model_id == SONNET
+        assert any("allowed_dynamic_overrides" in r for r in metadata["rejected_overrides"])
+
+
+class TestLocalInferenceProvider:
+    """A ``local_inference`` provider's turns run with the default settings, whatever the session overrides."""
+
+    @pytest.fixture(autouse=True)
+    def _providers(self, monkeypatch):
+        yield from install_providers(monkeypatch, BEDROCK, {**LOCAL, "local_inference": True})
+
+    def test_setting_overrides_are_ignored_on_a_local_inference_model(self):
+        handler, session = _make_handler()
+        session.metadata["config_overrides"] = {"temperature": 0.2, "max_tokens": 1_000}
+
+        asyncio.run(
+            handler._handle_chat_message(_websocket(), {"message": "hi", "config_overrides": {"provider": "local"}})
+        )
+
+        config = _effective_config(handler)
+        assert config.model_id == f"local:{QWEN}"
+        assert (config.temperature, config.max_tokens) == (handler.config.temperature, handler.config.max_tokens)
+        # Kept for when the user switches back to a provider that honours them.
+        assert session.metadata["config_overrides"] == {"temperature": 0.2, "max_tokens": 1_000}
+
+    def test_setting_overrides_still_apply_on_other_providers(self):
+        handler, session = _make_handler()
+        session.metadata["config_overrides"] = {"temperature": 0.2}
+
+        asyncio.run(handler._handle_chat_message(_websocket(), {"message": "hi"}))
+
+        assert _effective_config(handler).temperature == 0.2

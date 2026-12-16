@@ -193,6 +193,36 @@ describe('ServerFrameSchema', () => {
     expect(subscriber).toHaveBeenCalledExactlyOnceWith({ ...frame, metadata })
   })
 
+  // XMGPLAT-12425: the backend sends the reasons as a list (e.g. a rejected provider override).
+  it('delivers an ai response carrying rejected overrides and the provider that served it', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+    const frame = {
+      type: 'ai_response',
+      message_id: 'message-1',
+      message: 'answer',
+      tool_calls: [],
+      tool_results: [],
+      timestamp: '2026-12-11T10:00:00.000000',
+      metadata: {
+        model_id: 'us.anthropic.claude-sonnet-5',
+        model_name: 'Claude Sonnet 5 (US)',
+        tool_call_rounds: 0,
+        total_tool_calls: 0,
+        preprocessing_applied: false,
+        rejected_overrides: ["provider 'nope' is not a configured provider; the provider and model selection was not applied"],
+        provider_id: 'bedrock',
+      },
+      conversation_id: 'conversation-1',
+    }
+
+    bus.receive(JSON.stringify(frame))
+
+    expect(bus.invalidFrameCount('ai_response')).toBe(0)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
   it('delivers an ai response whose usage carries prompt-cache counts instead of dropping it', () => {
     const bus = new MessageBus(logger())
     const subscriber = jest.fn()
@@ -224,6 +254,134 @@ describe('ServerFrameSchema', () => {
 
     expect(bus.invalidFrameCount('ai_response')).toBe(0)
     expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
+  it('delivers an ai response whose usage is the per-turn summary with an estimated cost', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+    const frame = {
+      type: 'ai_response',
+      message_id: 'message-1',
+      message: 'answer',
+      tool_calls: [],
+      tool_results: [],
+      timestamp: '2026-11-12T12:00:00',
+      metadata: {
+        message_id: 'message-1',
+        usage: {
+          input_tokens: 1320,
+          output_tokens: 280,
+          cache_read: 400,
+          cache_write: 0,
+          estimated_cost: null,
+          currency: null,
+          final: false,
+        },
+        model_id: 'model-1',
+        model_name: 'Test model',
+        tool_call_rounds: 1,
+        total_tool_calls: 1,
+        preprocessing_applied: false,
+      },
+      conversation_id: 'conversation-1',
+    }
+
+    bus.receive(JSON.stringify(frame))
+
+    expect(bus.invalidFrameCount('ai_response')).toBe(0)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
+  it('delivers a usage update that replaces the pending totals of a turn', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+    const frame = {
+      type: 'usage_updated',
+      message_id: 'message-1',
+      timestamp: '2026-11-12T12:00:06',
+      usage: {
+        input_tokens: 1410,
+        output_tokens: 288,
+        cache_read: 400,
+        cache_write: 0,
+        estimated_cost: null,
+        currency: null,
+        final: true,
+      },
+    }
+
+    bus.receive(JSON.stringify(frame))
+
+    expect(bus.unknownFrameCount('usage_updated')).toBe(0)
+    expect(bus.invalidFrameCount('usage_updated')).toBe(0)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
+  it('delivers a usage update carrying its per-purpose breakdown', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+    const frame = {
+      type: 'usage_updated',
+      message_id: 'message-1',
+      timestamp: '2026-11-12T12:00:06',
+      usage: {
+        input_tokens: 1410,
+        output_tokens: 288,
+        cache_read: 400,
+        cache_write: 0,
+        by_purpose: {
+          chat: { input_tokens: 1320, output_tokens: 280 },
+          title: { input_tokens: 90, output_tokens: 8 },
+        },
+        estimated_cost: 0.00831,
+        currency: 'USD',
+        final: true,
+      },
+    }
+
+    bus.receive(JSON.stringify(frame))
+
+    expect(bus.invalidFrameCount('usage_updated')).toBe(0)
+    expect(subscriber).toHaveBeenCalledExactlyOnceWith(frame)
+  })
+
+  it('rejects a per-purpose breakdown with unknown keys, since usage is strict', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+
+    bus.receive(
+      JSON.stringify({
+        type: 'usage_updated',
+        message_id: 'message-1',
+        timestamp: '2026-11-12T12:00:06',
+        usage: { input_tokens: 1, output_tokens: 1, by_purpose: { chat: { input_tokens: 1, output_tokens: 1, cost: 2 } } },
+      }),
+    )
+
+    expect(bus.invalidFrameCount('usage_updated')).toBe(1)
+    expect(subscriber).not.toHaveBeenCalled()
+  })
+
+  it('rejects a per-purpose breakdown keyed by a purpose the backend does not define', () => {
+    const bus = new MessageBus(logger())
+    const subscriber = jest.fn()
+    bus.subscribe(subscriber)
+
+    bus.receive(
+      JSON.stringify({
+        type: 'usage_updated',
+        message_id: 'message-1',
+        timestamp: '2026-11-12T12:00:06',
+        usage: { input_tokens: 1, output_tokens: 1, by_purpose: { reranking: { input_tokens: 1, output_tokens: 1 } } },
+      }),
+    )
+
+    expect(bus.invalidFrameCount('usage_updated')).toBe(1)
+    expect(subscriber).not.toHaveBeenCalled()
   })
 
   it('delivers an anonymous ai response with no persisted conversation', () => {
@@ -290,6 +448,22 @@ describe('ServerFrameSchema', () => {
     expect(ServerFrameSchema.safeParse({ ...frame, in_progress: 'yes' }).success).toBe(false)
   })
 
+  // XMGPLAT-12310: a refused chat carries a code, and a reply's error and final usage its conversation.
+  it('accepts error and usage_updated frames scoped to a conversation', () => {
+    const error = { type: 'error', timestamp: '2026-12-01T12:00:00Z', message: 'Too many replies' }
+    const usage = { type: 'usage_updated', timestamp: '2026-12-01T12:00:00Z', message_id: 'm-1', usage: {} }
+
+    expect(ServerFrameSchema.safeParse(error).success).toBe(true)
+    expect(
+      ServerFrameSchema.safeParse({ ...error, code: 'parallel_reply_limit', conversation_id: null }).success,
+    ).toBe(true)
+    expect(ServerFrameSchema.safeParse({ ...error, code: 'reply_in_progress', conversation_id: 'c-1' }).success).toBe(
+      true,
+    )
+    expect(ServerFrameSchema.safeParse({ ...usage, conversation_id: 'c-1' }).success).toBe(true)
+    expect(ServerFrameSchema.safeParse({ ...usage, conversation_id: null }).success).toBe(true)
+  })
+
   // XMGPLAT-11970: a brand-new conversation has a null title until auto-titling runs in the
   // background. A non-nullable `title` here rejected the *entire* array for one untitled
   // conversation, silently dropping the whole roster refresh (the deep-link auto-send flow hits
@@ -349,7 +523,11 @@ describe('ServerFrameSchema', () => {
       tool_call_start: 'messaging',
       tool_call_end: 'messaging',
       ai_response: 'messaging',
+      usage_updated: 'messaging',
       error: 'messaging',
+      skill_loaded: 'messaging',
+      skill_error: 'messaging',
+      skill_catalog: 'skills',
       pong: 'messaging',
       history: 'messaging',
       history_cleared: 'messaging',

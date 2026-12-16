@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from autolangchat.artifacts import ArtifactError, ArtifactStore
-from autolangchat.context_budget import estimate_message_parts, provider_for_model
+from autolangchat.context_budget import estimate_message_parts, family_for_model
 from autolangchat.graph.graph import build_chat_graph
 from autolangchat.graph.nodes.preprocess import prepare_message_artifacts, preprocess_node
 from autolangchat.message_preprocessor import (
@@ -24,6 +24,7 @@ from autolangchat.message_preprocessor import (
     is_artifact_marker_entry,
     is_artifact_marker_message,
 )
+from autolangchat.usage.ledger import UsageLedger
 
 # What an artifact marker says, whether it stands in for a tool result or for a user message.
 _GENERIC_MARKER_MESSAGE = "Large content stored as a session artifact; only a preview is shown below."
@@ -38,7 +39,6 @@ class _TightConfig:
 
     model_id = "us.anthropic.claude-sonnet-5"
     fallback_model = None
-    aws_region = "us-east-1"
     temperature = 0.7
     max_tokens = 1024
     top_p = 0.9
@@ -93,6 +93,13 @@ def _ai_response(content: str = "ok"):
     msg.tool_calls = []
     msg.response_metadata = {"model_id": "mock"}
     msg.usage_metadata = {"input_tokens": 1, "output_tokens": 1}
+    return msg
+
+
+def _summary_response(usage_metadata: Dict[str, Any]):
+    msg = MagicMock()
+    msg.content = "summary"
+    msg.usage_metadata = usage_metadata
     return msg
 
 
@@ -196,7 +203,7 @@ class TestPreprocessThroughGraph:
             received_messages.extend(lc_messages)
             return _ai_response("ok")
 
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = capturing_invoke
 
@@ -214,7 +221,7 @@ class TestPreprocessThroughGraph:
     @pytest.mark.asyncio
     async def test_preprocessing_applied_flag_in_final_metadata(self, tight_config):
         """Graph metadata reflects whether preprocessing was triggered."""
-        with patch("autolangchat.graph.nodes.llm_call.ChatBedrockConverse") as MockLLM:
+        with patch("langchain_aws.ChatBedrockConverse") as MockLLM:
             instance = MockLLM.return_value
             instance.ainvoke = AsyncMock(return_value=_ai_response())
 
@@ -300,6 +307,22 @@ class TestArtifactMarkerHelpers:
 
 class TestMarkerExemptFromTruncation:
     @pytest.mark.asyncio
+    async def test_loaded_skill_is_never_truncated(self, tight_config):
+        skill = {
+            "tool_call_id": "s1",
+            "name": "load_skill",
+            "result": "S" * 5000,
+            "metadata": {"skill_ref": {"name": "triage", "revision": "1"}},
+        }
+        big = {"tool_call_id": "b1", "name": "other", "result": "D" * 5000}
+
+        result = await _processor(tight_config).preprocess_messages(_history(_tool_message(skill, big)))
+
+        entries = result[2]["tool_results"]
+        assert entries[0]["result"] == "S" * 5000
+        assert len(entries[1]["result"]) < 5000
+
+    @pytest.mark.asyncio
     async def test_stage1_keeps_marker_and_truncates_sibling(self, tight_config):
         marker = _marker_entry()
         big = {"tool_call_id": "b1", "name": "other", "result": "D" * 5000}
@@ -355,6 +378,27 @@ class TestMarkerExemptFromTruncation:
 
         assert seen and all(t.startswith("F") for t in seen)
         assert result[2]["tool_results"][0] == marker
+
+    @pytest.mark.asyncio
+    async def test_each_summarization_call_is_recorded_in_the_turn_ledger(self, tight_config):
+        ledger = UsageLedger("turn-1")
+        llm = MagicMock()
+        llm.model_id = "anthropic.summarizer"
+        llm.ainvoke = AsyncMock(
+            side_effect=[
+                _summary_response({"input_tokens": 40, "output_tokens": 5}),
+                _summary_response({"input_tokens": 30, "output_tokens": 4}),
+            ]
+        )
+        processor = MessagePreprocessor(config=tight_config, llm_client=llm, usage_ledger=ledger)
+
+        await processor._summarize_with_llm("G" * 200, 20)
+        await processor._summarize_with_llm("H" * 200, 20)
+
+        assert [(e.purpose, e.model_id, e.input_tokens) for e in ledger.events] == [
+            ("summarization", "anthropic.summarizer", 40),
+            ("summarization", "anthropic.summarizer", 30),
+        ]
 
     @pytest.mark.asyncio
     async def test_content_mirror_still_carries_marker_after_sibling_truncation(self, tight_config):
@@ -515,9 +559,9 @@ class TestArchivePassToolMessages:
         sizes: Dict[str, List[int]] = {"preprocess": [], "spill": []}
 
         def spy(where):
-            def estimate(message, provider=None):
+            def estimate(message, family=None, ratio=None):
                 sizes[where].append(len(str(message)))
-                return estimate_message_parts(message, provider)
+                return estimate_message_parts(message, family, ratio)
 
             return estimate
 
@@ -648,7 +692,7 @@ class TestOversizedUserMessage:
             await preprocess_node({"messages": _user_history(text), "metadata": {}}, _artifact_config(store, scope))
 
         [line] = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Message context estimate")]
-        [part] = estimate_message_parts(_user_history(text)[0], provider_for_model(_QwenConfig.model_id))
+        [part] = estimate_message_parts(_user_history(text)[0], family_for_model(_QwenConfig.model_id))
         assert f"message_index=0 estimated_tokens={part.tokens} " in line
         # How the number arises: the message text's tokens, characters, content kind and chars/token ratio.
         assert line.endswith(

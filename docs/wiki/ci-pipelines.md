@@ -134,7 +134,8 @@ Integration tests require real AWS credentials and run against the actual Bedroc
 ```bash
 # Set up AWS credentials in .env first
 cp .env.example .env
-# Edit .env with AWS_REGION, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY
+# Edit .env with AUTOCHAT_PROVIDERS (a Bedrock provider with its region and default_model)
+# and AWS credentials for boto3 (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY)
 
 # Individual suites
 python integration_testing/test_rag_semantic_search.py

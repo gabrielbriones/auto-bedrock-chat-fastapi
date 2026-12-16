@@ -1,4 +1,4 @@
-"""Per-model Bedrock capability handling.
+"""Per-model Bedrock capability handling (part of the Bedrock adapter).
 
 ``ChatBedrockConverse`` is constructed in four places (the chat graph's
 ``_build_llm()``, the conversation-title client, the ``/chat/health`` probe
@@ -28,6 +28,11 @@ Profile data is incomplete in two ways this module papers over:
 Finally, :func:`discover_invocable_model_ids` answers the question the profile
 table can't: which of those models the *deployment's* AWS account can actually
 invoke in its region. See the "Live catalog discovery" section at the bottom.
+
+Only :class:`~autolangchat.providers.bedrock.BedrockProvider` and Bedrock-only
+code (``cachePoint`` prompt caching) should call these helpers; everything else
+reads limits and capabilities through the model's provider
+(:func:`~autolangchat.providers.registry.profile_for`).
 """
 
 from __future__ import annotations
@@ -36,11 +41,7 @@ import logging
 from typing import Any, Dict, Optional
 
 from .config import MODEL_ID_REGION_PREFIXES, split_model_id
-
-try:
-    from langchain_aws.data._profiles import _PROFILES
-except ImportError:  # pragma: no cover - config.py already fails fast on this
-    _PROFILES = {}  # type: ignore[assignment]
+from .providers.bedrock_profiles import BEDROCK_PROFILES as _PROFILES
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,9 @@ PROMPT_CACHE_PROFILES: Dict[str, Dict[str, Any]] = {
 # max_tokens=8192).
 DEFAULT_READ_TIMEOUT = 300
 
+# Region used when a Bedrock provider entry doesn't set ``region``.
+DEFAULT_AWS_REGION = "us-east-1"
+
 # Sentinel distinguishing "caller didn't specify, take it from chat_config"
 # from "caller explicitly wants this parameter omitted" (``None``).
 _UNSET = object()
@@ -151,7 +155,7 @@ def _alternate_model_ids(model_id: str) -> list:
     cross-region inference-profile id; ``_PROFILES`` doesn't always carry
     both, so try the other form before giving up.
     """
-    region_prefix, _provider_key = split_model_id(model_id)
+    region_prefix, _family_key = split_model_id(model_id)
     if region_prefix:
         return [model_id[len(region_prefix) + 1 :]]
     # "us" first: it has the broadest model coverage, and capabilities are the
@@ -167,6 +171,11 @@ def _lookup(table: Dict[str, Dict[str, Any]], model_id: str) -> Dict[str, Any]:
         if entry is not None:
             return entry
     return {}
+
+
+def has_model_profile(model_id: str) -> bool:
+    """Whether the langchain-aws table has an entry for ``model_id`` (or its other region-prefix spelling)."""
+    return bool(_lookup(_PROFILES, model_id))
 
 
 def get_model_profile(model_id: str) -> Dict[str, Any]:
@@ -281,19 +290,19 @@ def build_bedrock_kwargs(
     temperature: Any = _UNSET,
     top_p: Any = _UNSET,
     region_name: Optional[str] = None,
-    include_credentials: bool = True,
     read_timeout: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Build the ``ChatBedrockConverse(**kwargs)`` payload for ``model_id``.
 
     Only parameters the model actually supports are included, and
-    ``max_tokens`` is clamped to the model's cap.
+    ``max_tokens`` is clamped to the model's cap. Credentials are never
+    included: boto3's credential chain applies (``credential_ref: ambient``).
 
     Args:
         model_id: The Bedrock model id the client will be built for.
         chat_config: A :class:`~autolangchat.config.ChatConfig` (or anything
             exposing the same attributes) used as the default source for
-            region, credentials and sampling parameters. Optional.
+            sampling parameters. Optional.
         max_tokens: Explicit output-token cap. Defaults to
             ``chat_config.max_tokens``; pass ``None`` to omit it entirely.
         temperature: Explicit sampling temperature. Defaults to
@@ -302,10 +311,8 @@ def build_bedrock_kwargs(
             ``chat_config.top_p``; pass ``None`` to omit it. Only used when
             ``temperature`` resolves to ``None``, since Bedrock Converse
             rejects requests specifying both.
-        region_name: AWS region override; defaults to
-            ``chat_config.aws_region``.
-        include_credentials: When ``True`` (default), copy explicit AWS
-            credentials from ``chat_config`` if both id and secret are set.
+        region_name: AWS region (the provider entry's ``region``); defaults to
+            :data:`DEFAULT_AWS_REGION`.
         read_timeout: When set, attach a ``botocore`` client config with this
             read timeout (floored at :data:`DEFAULT_READ_TIMEOUT`) so
             long-running generations don't trip botocore's 60s default.
@@ -316,7 +323,7 @@ def build_bedrock_kwargs(
 
     kwargs: Dict[str, Any] = {
         "model": model_id,
-        "region_name": region_name or _from_config("aws_region") or "us-east-1",
+        "region_name": region_name or DEFAULT_AWS_REGION,
     }
 
     resolved_max_tokens = _from_config("max_tokens") if max_tokens is _UNSET else max_tokens
@@ -334,13 +341,6 @@ def build_bedrock_kwargs(
             kwargs["temperature"] = resolved_temperature
         elif resolved_top_p is not None:
             kwargs["top_p"] = resolved_top_p
-
-    if include_credentials:
-        access_key = _from_config("aws_access_key_id")
-        secret_key = _from_config("aws_secret_access_key")
-        if access_key and secret_key:
-            kwargs["aws_access_key_id"] = access_key
-            kwargs["aws_secret_access_key"] = secret_key
 
     if read_timeout is not None:
         try:
@@ -380,35 +380,28 @@ def build_bedrock_kwargs(
 DEFAULT_DISCOVERY_TIMEOUT_SECONDS = 15
 
 
-def _build_bedrock_control_client(chat_config: Any) -> Any:
-    """Create a boto3 ``bedrock`` (control-plane) client from ``chat_config``.
+def _build_bedrock_control_client(region: Optional[str], credentials: Any = None) -> Any:
+    """Create a boto3 ``bedrock`` (control-plane) client for ``region``.
 
-    Mirrors the credential/region resolution in :func:`build_bedrock_kwargs`:
-    explicit credentials are used only when both halves are present, otherwise
-    boto3's default chain (instance role, env vars, shared config) applies.
+    Credentials are the provider's static keys (``AwsCredentials``) when it has
+    them, else boto3's default chain (instance role, env vars, shared config).
     """
     import boto3
     from botocore.config import Config as BotocoreConfig
 
-    client_kwargs: Dict[str, Any] = {
-        "region_name": getattr(chat_config, "aws_region", None) or "us-east-1",
-        "config": BotocoreConfig(
+    return boto3.client(
+        "bedrock",
+        region_name=region or DEFAULT_AWS_REGION,
+        config=BotocoreConfig(
             connect_timeout=5,
             read_timeout=10,
             retries={"max_attempts": 2},
         ),
-    }
-
-    access_key = getattr(chat_config, "aws_access_key_id", None)
-    secret_key = getattr(chat_config, "aws_secret_access_key", None)
-    if access_key and secret_key:
-        client_kwargs["aws_access_key_id"] = access_key
-        client_kwargs["aws_secret_access_key"] = secret_key
-
-    return boto3.client("bedrock", **client_kwargs)
+        **(credentials.boto3_kwargs() if credentials else {}),
+    )
 
 
-def fetch_invocable_model_ids(chat_config: Any) -> set:
+def fetch_invocable_model_ids(region: Optional[str], credentials: Any = None) -> set:
     """Return every model id addressable in this account/region (blocking).
 
     Combines foundation-model ids with cross-region inference-profile ids,
@@ -424,7 +417,9 @@ def fetch_invocable_model_ids(chat_config: Any) -> set:
     with ``AccessDeniedException`` until access is requested in the Bedrock
     console. This narrows the catalog; it doesn't guarantee every entry works.
     """
-    client = _build_bedrock_control_client(chat_config)
+    client = (
+        _build_bedrock_control_client(region, credentials) if credentials else _build_bedrock_control_client(region)
+    )
 
     model_ids: set = set()
     for summary in client.list_foundation_models().get("modelSummaries", []):
@@ -453,8 +448,9 @@ def fetch_invocable_model_ids(chat_config: Any) -> set:
 
 
 async def discover_invocable_model_ids(
-    chat_config: Any,
+    region: Optional[str],
     timeout: float = DEFAULT_DISCOVERY_TIMEOUT_SECONDS,
+    credentials: Any = None,
 ) -> Optional[set]:
     """Async wrapper around :func:`fetch_invocable_model_ids`.
 
@@ -470,7 +466,7 @@ async def discover_invocable_model_ids(
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(fetch_invocable_model_ids, chat_config),
+            asyncio.to_thread(fetch_invocable_model_ids, *((region, credentials) if credentials else (region,))),
             timeout=timeout,
         )
     except asyncio.TimeoutError:

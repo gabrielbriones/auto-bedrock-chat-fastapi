@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 if TYPE_CHECKING:
     from .config import ChatConfig
+    from .usage.ledger import UsageLedger
 
 from .defaults import (
     ARTIFACT_MARKER_ENTRY_KEY,
@@ -90,6 +91,12 @@ def is_user_message(msg: dict) -> bool:
 def is_artifact_marker_entry(tr: Any) -> bool:
     """Whether a ``tool_results`` entry holds an artifact marker (its handle must never be truncated)."""
     return isinstance(tr, dict) and tr.get(ARTIFACT_MARKER_ENTRY_KEY) is True
+
+
+def is_skill_entry(tr: Any) -> bool:
+    """Whether a ``tool_results`` entry is a loaded skill (``load_skill`` checked it fits, so it is never cut short)."""
+    metadata = tr.get("metadata") if isinstance(tr, dict) else None
+    return isinstance(metadata, dict) and bool(metadata.get("skill_ref"))
 
 
 def is_artifact_marker_message(msg: Any) -> bool:
@@ -265,6 +272,8 @@ class MessagePreprocessor:
         self,
         config: ChatConfig,
         llm_client: Any = None,
+        usage_ledger: Optional[UsageLedger] = None,
+        llm_model_id: Optional[str] = None,
     ):
         """Initialize the message preprocessor.
 
@@ -277,9 +286,16 @@ class MessagePreprocessor:
             llm_client: Optional LLM transport client for AI
                 summarization.  ``None`` disables AI summarization --
                 plain-text fallback is used instead.
+            usage_ledger: Optional per-turn ledger for summarization calls.
+            llm_model_id: Model reference (bare id or ``provider_id:model_id``) of ``llm_client``,
+                used to attribute its usage. Without it the client's own ``model_id`` is used,
+                which not every client exposes (OpenAI's has ``model_name``) and which carries
+                no provider.
         """
         self.config = config
         self.llm_client = llm_client
+        self.llm_model_id = llm_model_id
+        self.usage_ledger = usage_ledger
         self._on_progress: Optional[Callable] = None
         self._system_prompt: Optional[str] = None
         self._user_query: Optional[str] = None
@@ -811,6 +827,15 @@ class MessagePreprocessor:
 
         ai_msg = await self.llm_client.ainvoke(lc_messages)
 
+        if self.usage_ledger is not None:
+            self.usage_ledger.record_usage_metadata(
+                purpose="summarization",
+                model_id=self.llm_model_id
+                or getattr(self.llm_client, "model_id", None)
+                or getattr(self.config, "model_id", "unknown"),
+                usage_metadata=getattr(ai_msg, "usage_metadata", None),
+            )
+
         raw = ai_msg.content
         if isinstance(raw, list):
             summary = "".join(block.get("text", "") if isinstance(block, dict) else str(block) for block in raw)
@@ -1138,11 +1163,12 @@ class MessagePreprocessor:
 
         # Measure each entry's payload size. Artifact markers are exempt: truncating or
         # summarizing one would drop its handle, so they only reduce the budget left for the rest.
+        # Loaded skills are exempt too: the model must get their instructions whole.
         entries: List[tuple] = []  # (index, payload_key, payload_str, size)
         total_payload_size = 0
         marker_size = 0
         for j, tr in enumerate(tool_results_list):
-            if is_artifact_marker_entry(tr):
+            if is_artifact_marker_entry(tr) or is_skill_entry(tr):
                 marker_size += len(_get_tool_result_payload(tr)[1])
                 entries.append((j, "", "", 0))
             elif isinstance(tr, dict):

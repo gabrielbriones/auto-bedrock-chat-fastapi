@@ -7,7 +7,7 @@ Covers the two failure paths added for the "only Claude Sonnet 5 works" bug:
   model" bucket (acceptance criterion 8);
 * a model that Bedrock says can only be invoked through a cross-region
   inference profile is retried once with a region-prefixed id derived from
-  ``chat_config.aws_region``.
+  the provider entry's ``region``.
 """
 
 from __future__ import annotations
@@ -24,10 +24,9 @@ from autolangchat.config import ChatConfig
 from autolangchat.context_budget import ContextBudget, estimate_message_tokens
 from autolangchat.exceptions import ContextWindowExceededError, ModelInvocationError
 from autolangchat.graph.nodes.llm_call import (
+    _build_llm,
+    _chunk_text,
     _from_langchain_message,
-    _infer_profile_prefix_for_region,
-    _requires_inference_profile,
-    _retry_model_id_with_inference_profile,
     _wrap_model_invocation_error,
     llm_call_node,
 )
@@ -36,6 +35,20 @@ from autolangchat.graph.nodes.preprocess import (
     prepare_message_artifacts,
     preprocess_node,
 )
+from autolangchat.providers import (
+    BaseModelProvider,
+    ModelCapabilities,
+    ModelRef,
+    ProviderConfig,
+    ProviderRegistry,
+    get_provider_registry,
+)
+from autolangchat.providers.bedrock import infer_profile_prefix_for_region as _infer_profile_prefix_for_region
+from autolangchat.providers.bedrock import requires_inference_profile as _requires_inference_profile
+from autolangchat.providers.bedrock import (
+    retry_model_id_with_inference_profile as _retry_model_id_with_inference_profile,
+)
+from autolangchat.usage.ledger import UsageLedger
 
 LLAMA_3_3 = "meta.llama3-3-70b-instruct-v1:0"
 INFERENCE_PROFILE_ERROR = (
@@ -110,7 +123,7 @@ class TestMessageContextBudgets:
 
         assert [entry["message_index"] for entry in result["messages"]] == expected_indices
         assert [entry["estimated_tokens"] for entry in result["messages"]] == [
-            estimate_message_tokens(messages[index], provider=budget.provider) for index in expected_indices
+            estimate_message_tokens(messages[index], family=budget.model_family) for index in expected_indices
         ]
 
     @pytest.mark.parametrize("offset,exceeds", [(-1, False), (0, False), (1, True)])
@@ -118,7 +131,7 @@ class TestMessageContextBudgets:
         message = {"role": "user", "content": "message"}
         chat_config = _config()
         budget = ContextBudget.for_turn(chat_config)
-        estimated_tokens = estimate_message_tokens(message, provider=budget.provider)
+        estimated_tokens = estimate_message_tokens(message, family=budget.model_family)
         threshold = estimated_tokens - offset
         chat_config = chat_config.model_copy(
             update={"context_budget_safety_fraction": threshold / budget.max_input_tokens}
@@ -218,11 +231,11 @@ class TestInferenceProfileDetection:
         assert _infer_profile_prefix_for_region(region) == expected
 
     def test_bare_model_id_gets_a_region_prefix(self):
-        retry_id = _retry_model_id_with_inference_profile(LLAMA_3_3, _config(aws_region="eu-west-1"))
+        retry_id = _retry_model_id_with_inference_profile(LLAMA_3_3, "global", "eu-west-1")
         assert retry_id == f"eu.{LLAMA_3_3}"
 
     def test_already_prefixed_model_id_has_nothing_to_retry_with(self):
-        assert _retry_model_id_with_inference_profile(f"us.{LLAMA_3_3}", _config()) is None
+        assert _retry_model_id_with_inference_profile(f"us.{LLAMA_3_3}", "global", "us-east-1") is None
 
 
 class TestWrapModelInvocationError:
@@ -261,7 +274,7 @@ class TestLLMCallNodeErrorPaths:
 
     @pytest.mark.asyncio
     async def test_retries_once_with_an_inference_profile_id(self):
-        chat_config = _config(model_id=LLAMA_3_3, aws_region="us-west-2", fallback_model=None)
+        chat_config = _config(model_id=LLAMA_3_3, fallback_model=None)
         failing_llm = MagicMock()
         failing_llm.ainvoke = AsyncMock(side_effect=Exception(INFERENCE_PROFILE_ERROR))
         working_llm = MagicMock()
@@ -327,6 +340,28 @@ class TestLLMCallNodeErrorPaths:
         assert result["metadata"]["message_context_budget"]["model_id"] == chat_config.fallback_model
 
     @pytest.mark.asyncio
+    async def test_fallback_retry_is_recorded_as_a_retry_on_the_fallback_model(self):
+        chat_config = _config(model_id=LLAMA_3_3, fallback_model="us.anthropic.claude-sonnet-5")
+        failing_llm = MagicMock()
+        failing_llm.ainvoke = AsyncMock(side_effect=Exception("Input is too long for requested model"))
+        reply = _ai_message()
+        reply.usage_metadata = {"input_tokens": 70, "output_tokens": 9}
+        working_llm = MagicMock()
+        working_llm.ainvoke = AsyncMock(return_value=reply)
+        ledger = UsageLedger("turn-1")
+        config = {"configurable": {"chat_config": chat_config, "usage_ledger": ledger}}
+
+        with patch(
+            "autolangchat.graph.nodes.llm_call._build_llm",
+            side_effect=[failing_llm, failing_llm, working_llm],
+        ):
+            await llm_call_node(_state(), config)
+
+        (event,) = ledger.events
+        assert (event.purpose, event.model_id, event.model_family) == ("retry", chat_config.fallback_model, "anthropic")
+        assert (event.input_tokens, event.output_tokens) == (70, 9)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("role", ["user", "tool"])
     async def test_fallback_receives_the_marker_created_for_its_smaller_context(self, role):
         chat_config = _config(
@@ -382,6 +417,93 @@ class TestLLMCallNodeErrorPaths:
         with patch("autolangchat.graph.nodes.llm_call._build_llm", return_value=failing_llm):
             with pytest.raises(ContextWindowExceededError):
                 await llm_call_node(_state(), _runnable_config(chat_config))
+
+
+class _HookProvider(BaseModelProvider):
+    """Non-Bedrock provider whose hooks drive the node's retry, overflow and usage handling."""
+
+    type = "fake"
+
+    def __init__(self, llms):
+        super().__init__(ProviderConfig("local", "fake"))
+        self.llms = list(llms)
+        self.refs = []
+
+    def build_chat_model(self, ref, params, tools=None):
+        self.refs.append(ref)
+        return self.llms.pop(0)
+
+    def build_embeddings(self, ref):
+        raise NotImplementedError
+
+    def list_models(self):
+        return []
+
+    def capabilities(self, ref):
+        return ModelCapabilities()
+
+    async def health(self, ref):
+        return None
+
+    def is_context_overflow(self, exc):
+        return "window full" in str(exc)
+
+    def retry_ref_for_error(self, ref, exc):
+        return ModelRef("local", f"{ref.model_id}-retry") if "retry elsewhere" in str(exc) else None
+
+    def normalize_usage(self, usage_metadata):
+        return {"input_tokens": 1, "output_tokens": 2}
+
+
+def _llm(side_effect):
+    llm = MagicMock()
+    llm.ainvoke = AsyncMock(side_effect=side_effect)
+    return llm
+
+
+class TestProviderHooks:
+    """XMGPLAT-11854: the node relies only on ModelProvider hooks, so new adapters need no graph changes."""
+
+    @pytest.mark.asyncio
+    async def test_retry_ref_and_usage_come_from_the_provider(self):
+        provider = _HookProvider([_llm([Exception("retry elsewhere")]), _llm([_ai_message()])])
+        ledger = UsageLedger("turn-provider-hooks")
+        config = {"configurable": {"chat_config": _config(model_id="m1", fallback_model=None), "usage_ledger": ledger}}
+
+        with patch(
+            "autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=ProviderRegistry([provider])
+        ):
+            result = await llm_call_node(_state(), config)
+
+        assert provider.refs == [ModelRef("local", "m1"), ModelRef("local", "m1-retry")]
+        assert result["metadata"]["inference_profile_model_id"] == "m1-retry"
+        assert result["messages"][-1]["metadata"]["usage"] == {"input_tokens": 1, "output_tokens": 2}
+        assert len(ledger.events) == 1
+        assert (ledger.events[0].purpose, ledger.events[0].model_id) == ("retry", "m1-retry")
+        assert (ledger.events[0].input_tokens, ledger.events[0].output_tokens) == (1, 2)
+
+    @pytest.mark.asyncio
+    async def test_context_overflow_is_classified_by_the_provider(self):
+        provider = _HookProvider([_llm([Exception("window full")]), _llm([_ai_message()])])
+        # Truncation thresholds still come from the Bedrock profile table (XMGPLAT-12420), so use a profiled id.
+        chat_config = _config(model_id=LLAMA_3_3, fallback_model=None)
+
+        with patch(
+            "autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=ProviderRegistry([provider])
+        ):
+            result = await llm_call_node(_state(), _runnable_config(chat_config))
+
+        assert result["metadata"]["emergency_retruncation_applied"] is True
+        assert provider.refs == [ModelRef("local", LLAMA_3_3), ModelRef("local", LLAMA_3_3)]
+
+    def test_build_llm_accepts_a_provider_prefixed_id(self):
+        provider = _HookProvider([MagicMock()])
+        registry = ProviderRegistry([get_provider_registry().default, provider], "bedrock")
+
+        with patch("autolangchat.graph.nodes.llm_call.get_provider_registry", return_value=registry):
+            _build_llm("local:m1", _config())
+
+        assert provider.refs == [ModelRef("local", "m1")]
 
 
 class TestStopReasonMetadata:
@@ -749,3 +871,18 @@ class TestUnexecutedToolCallDetection:
             result = await llm_call_node(_state(), _runnable_config(chat_config))
 
         assert result["messages"][-1]["content"] == "The workload is compute-bound."
+
+
+@pytest.mark.parametrize(
+    "content,text",
+    [
+        ("plain", "plain"),
+        ([{"type": "text", "text": "a", "index": 0}, {"type": "text", "text": "b"}], "ab"),
+        (["x", {"type": "text", "text": "y"}], "xy"),
+        ([{"type": "reasoning_content", "reasoning_content": {"text": "thinking"}}, {"type": "tool_use"}], ""),
+        ([], ""),
+        (None, ""),
+    ],
+)
+def test_streamed_chunk_text_comes_from_string_content_or_text_blocks(content, text):
+    assert _chunk_text(SimpleNamespace(content=content)) == text

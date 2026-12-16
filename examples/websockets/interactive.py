@@ -13,7 +13,14 @@ Features:
 - Error handling and reconnection logic
 
 Usage:
-    python interactive.py --url ws://localhost:8000/ws/chat --auth bearer --token YOUR_TOKEN
+    python interactive.py --url ws://localhost:8000/chat/ws --auth bearer --token YOUR_TOKEN
+
+Choosing the model and provider (needs dynamic overrides enabled on the server):
+    python interactive.py --model us.anthropic.claude-sonnet-5          # model on the default provider
+    python interactive.py --provider openai --model gpt-4o              # model on the "openai" provider
+    python interactive.py --model openai:gpt-4o                         # same, written as provider_id:model_id
+    (inside the chat: "/model openai:gpt-4o" switches, "/model" goes back to the server default;
+    "/providers" lists the configured providers and "/models openai" the models selectable on one)
 """
 
 import asyncio
@@ -129,23 +136,79 @@ class WebSocketChatClient:
         self.redraw_prompt = redraw_prompt
         self.ws: Optional[ClientConnection] = None
         self._receive_task: Optional[asyncio.Task] = None
+        # Text of the ``typing`` frame being streamed to the terminal; "" when no line is open.
+        self._streamed = ""
 
-    @staticmethod
-    def _default_on_message(message: Dict[str, Any]) -> None:
+    def _print_typing(self, text: str) -> None:
+        """Show a ``typing`` frame.
+
+        While a reply streams, each frame carries the whole text so far, so only the new part is printed and the
+        reply grows in place. Any other text (a status such as "AI is thinking..." or a tool call notice) starts a
+        new line.
+        """
+        if self._streamed and text.startswith(self._streamed):
+            print(text[len(self._streamed) :], end="", flush=True)
+        else:
+            self._end_stream()
+            print(f"✍️  {text}", end="", flush=True)
+        self._streamed = text
+
+    def _end_stream(self) -> None:
+        """Finish the line a streamed reply is on."""
+        if self._streamed:
+            print(flush=True)
+            self._streamed = ""
+
+    def _default_on_message(self, message: Dict[str, Any]) -> None:
         """Default message handler"""
         msg_type = message.get("type", "unknown")
+        if msg_type == "typing":
+            self._print_typing(message.get("message", ""))
+            return
+        # The final answer repeats what was streamed, so it is only printed in full when it differs.
+        streamed = self._streamed
+        self._end_stream()
         if msg_type == "ai_response":
-            print(f"\n🤖 Assistant: {message.get('message', '')}")
+            if streamed.strip() != (message.get("message") or "").strip():
+                print(f"\n🤖 Assistant: {message.get('message', '')}")
             if message.get("tool_calls"):
                 print(f"   Tool calls: {len(message['tool_calls'])}")
-        elif msg_type == "typing":
-            print(f"✍️  {message.get('message', '')}", flush=True)
         elif msg_type == "connection_established":
             print(f"✅ {message.get('message', '')}")
+        elif msg_type == "config_updated":
+            for reason in message.get("rejected_overrides") or []:
+                print(f"⚠️  Override rejected: {reason}")
+            active = message.get("active_overrides") or {}
+            print(f"⚙️  Active overrides: {active or 'none (server defaults)'}")
+        elif msg_type == "model_catalog":
+            self._print_model_catalog(message)
         else:
             # Filter out auth_configured messages from generic output
             if msg_type != "auth_configured":
                 print(f"📨 {msg_type}: {message}")
+
+    @staticmethod
+    def _print_model_catalog(message: Dict[str, Any]) -> None:
+        """Print a ``model_catalog`` message: the providers, or one provider's models."""
+        error = message.get("error")
+        if error:
+            print(f"⚠️  {error.get('message', error)}")
+        if "models" in message:
+            models = message["models"]
+            print(f"\n📚 Models of provider '{message['provider_id']}' ({len(models)}), as written after /model:")
+            for model in models:
+                limits = f"{model.get('max_input_tokens') or '?'} in / {model.get('max_output_tokens') or '?'} out"
+                flags = [name for name in ("tool_calling", "reasoning") if model.get(name)]
+                print(
+                    f"   {model['key']}  - {model['name']} [{model['model_family']}] {limits} {' '.join(flags)}".rstrip()
+                )
+        else:
+            providers = message.get("providers") or []
+            print(f"\n🔌 Providers ({len(providers)}):")
+            for provider in providers:
+                marker = " (default)" if provider.get("default") else ""
+                print(f"   {provider['id']}  - {provider.get('label', provider['id'])}{marker}")
+            print("   Use /models <provider_id> to list a provider's models.")
 
     @staticmethod
     def _default_on_error(error: str) -> None:
@@ -239,6 +302,36 @@ class WebSocketChatClient:
                 "message": message,
             }
         )
+
+    async def set_model(self, model: str) -> bool:
+        """Override the model (and so the provider) for the rest of this session.
+
+        ``model`` is a bare model id (a model on the server's default provider)
+        or ``provider_id:model_id``. The server must have dynamic overrides
+        enabled; it answers with a ``config_updated`` message listing what it
+        applied or rejected.
+        """
+        return await self.send_message(
+            {
+                "type": "config_update",
+                "config_overrides": {"model_id": model},
+                "override_mode": "session",
+            }
+        )
+
+    async def reset_overrides(self) -> bool:
+        """Clear every session override, going back to the server's default provider and model."""
+        return await self.send_message({"type": "config_reset"})
+
+    async def list_models(self, provider_id: Optional[str] = None) -> bool:
+        """Ask for the configured providers and, when ``provider_id`` is given, the models selectable on it.
+
+        The server answers with a ``model_catalog`` message.
+        """
+        message: Dict[str, Any] = {"type": "model_catalog"}
+        if provider_id:
+            message["provider_id"] = provider_id
+        return await self.send_message(message)
 
     async def get_history(self) -> bool:
         """Request conversation history
@@ -345,6 +438,9 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
     print("  - Type a message to chat")
     print("  - /history - Get conversation history")
     print("  - /clear - Clear conversation history")
+    print("  - /model [provider_id:]model_id - Switch model/provider (no argument: server default)")
+    print("  - /providers - List the configured providers")
+    print("  - /models <provider_id> - List the models of a provider (no argument: the providers)")
     print("  - /ping - Test connection")
     print("  - /logout - Logout")
     print("  - /quit - Exit")
@@ -410,6 +506,21 @@ async def interactive_chat(client: WebSocketChatClient) -> None:
                 elif user_input.lower() == "/clear":
                     if await client.clear_history():
                         print("✅ History cleared")
+                    print()  # Add newline after command
+                    show_next_prompt[0] = True
+                    show_prompt()
+
+                elif user_input.lower() == "/model" or user_input.lower().startswith("/model "):
+                    model = user_input[len("/model") :].strip()
+                    await (client.set_model(model) if model else client.reset_overrides())
+                    print()  # Add newline after command
+                    show_next_prompt[0] = True
+                    show_prompt()
+
+                elif (user_input.split() or [""])[0].lower() in ("/providers", "/models"):
+                    command, _, argument = user_input.strip().partition(" ")
+                    # "/models <provider_id>" lists that provider's models; "/providers" and a bare "/models" the providers
+                    await client.list_models(argument.strip() if command.lower() == "/models" else None)
                     print()  # Add newline after command
                     show_next_prompt[0] = True
                     show_prompt()
@@ -540,6 +651,16 @@ async def main():
         help="OAuth2 scope",
     )
 
+    # Model / provider override
+    parser.add_argument(
+        "--model",
+        help="Model for this session: a bare model id (default provider) or provider_id:model_id",
+    )
+    parser.add_argument(
+        "--provider",
+        help="Provider id to run --model on (same as --model provider_id:model_id); needs --model",
+    )
+
     # Mode settings
     parser.add_argument(
         "--demo",
@@ -548,6 +669,10 @@ async def main():
     )
 
     args = parser.parse_args()
+
+    if args.provider and not args.model:
+        parser.error("--provider needs --model (the model to run on that provider)")
+    model_override = f"{args.provider}:{args.model}" if args.provider else args.model
 
     # Build authentication kwargs
     auth_kwargs = {}
@@ -608,6 +733,10 @@ async def main():
 
         # Wait a bit for connection to be established
         await asyncio.sleep(0.5)
+
+        if model_override:
+            await client.set_model(model_override)
+            await asyncio.sleep(0.5)  # let the server's config_updated (applied/rejected) print before the prompt
 
         # Run demo or interactive mode
         if args.demo:

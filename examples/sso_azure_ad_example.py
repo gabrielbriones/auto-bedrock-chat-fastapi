@@ -27,7 +27,7 @@ Environment variables (.env):
     AUTOCHAT_SSO_DISCOVERY_URL=https://login.microsoftonline.com/<your-tenant-id>/v2.0/.well-known/openid-configuration
     AUTOCHAT_SSO_SESSION_SECRET=<random-secret-at-least-32-chars>
     AUTOCHAT_SSO_SCOPES=openid profile email
-    AWS_REGION=us-east-1
+    AUTOCHAT_PROVIDERS='[{"id":"bedrock","type":"bedrock","label":"Amazon Bedrock","region":"us-east-1","default_model":"us.anthropic.claude-sonnet-5"}]'
 
     # The redirect URI above must match the Vite UI's own origin (port 3000), not the
     # backend's port 8000 — the callback's own redirect back to the UI is relative, so it

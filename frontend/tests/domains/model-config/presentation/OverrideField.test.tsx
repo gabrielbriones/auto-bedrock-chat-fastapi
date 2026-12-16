@@ -8,7 +8,7 @@ import type { OverrideKey, OverrideValue } from '@/domains/model-config/domain/o
 import { OverrideField } from '@/domains/model-config/presentation/OverrideField'
 
 const catalog = buildModelCatalog(
-  [{ id: 'claude', name: 'Claude', provider: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 }],
+  [{ id: 'claude', name: 'Claude', modelFamily: 'anthropic', supportsTemperature: true, maxOutputTokens: 4096 }],
   [],
 )
 

@@ -1,7 +1,7 @@
 import { SparklesIcon } from 'lucide-react'
 import { siClaude, siDeepseek, siGooglegemini, siMeta, siMistralai, type SimpleIcon } from 'simple-icons'
 
-// Keyed by a lowercase substring of the catalog's free-text `provider`.
+// Keyed by a lowercase substring of the catalog's free-text model family.
 const LOGOS: readonly (readonly [string, SimpleIcon])[] = [
   ['anthropic', siClaude],
   ['claude', siClaude],
@@ -11,8 +11,8 @@ const LOGOS: readonly (readonly [string, SimpleIcon])[] = [
   ['deepseek', siDeepseek],
 ]
 
-export function ProviderLogo({ provider }: { readonly provider: string | null }) {
-  const name = provider?.toLowerCase() ?? ''
+export function ModelFamilyLogo({ modelFamily }: { readonly modelFamily: string | null }) {
+  const name = modelFamily?.toLowerCase() ?? ''
   const icon = name === '' ? undefined : LOGOS.find(([key]) => name.includes(key))?.[1]
 
   if (icon === undefined) {

@@ -1,5 +1,6 @@
 import type { MessageBus, ServerFrame } from '@/shared/ws/message-bus'
 import type { SendResult, SocketClient, Unsubscribe } from '@/shared/ws/socket-client'
+import { USAGE_PURPOSES, usageSchema, type WireUsage } from '@/shared/ws/usage-frames'
 import { Instant } from '@/shared/kernel/instant'
 import { isOk } from '@/shared/kernel/result'
 
@@ -8,7 +9,8 @@ import type {
   MessagingEvent,
   MessagingGateway,
 } from '@/domains/messaging/application/ports'
-import type { KbCitation, ToolCall, ToolResult, TurnActivity } from '@/domains/messaging/domain/turn'
+import type { AnswerModel, KbCitation, ToolCall, ToolResult, TurnActivity, TurnUsage } from '@/domains/messaging/domain/turn'
+import { createTokenCount } from '@/domains/telemetry/domain/public'
 import { MESSAGING_COPY } from '@/shared/copy/messaging'
 
 type SocketWriter = Pick<SocketClient, 'send'>
@@ -53,10 +55,67 @@ const historyInstants = (messages: readonly HistoryFrameMessage[], fallback: str
   return resolved
 }
 
-const emptyActivity = (): TurnActivity => ({ toolCalls: [], toolResults: [], citations: [], truncated: false })
+const emptyActivity = (): TurnActivity => ({ toolCalls: [], toolResults: [], citations: [], truncated: false, usage: null })
 
 const hasActivity = (activity: TurnActivity): boolean =>
   activity.toolCalls.length > 0 || activity.toolResults.length > 0
+
+// Two wire shapes share `usage`: the turn summary (`cache_read`, `final`, ...) and, when no ledger ran,
+// the last call's own counts (`cache_read_tokens`). The latter has no `final`: nothing follows it.
+const turnUsage = (usage: WireUsage | undefined): TurnUsage | null => {
+  if (usage === undefined) {
+    return null
+  }
+
+  const input = usage.input_tokens ?? null
+  const output = usage.output_tokens ?? null
+  if (input === null && output === null) {
+    return null
+  }
+
+  return {
+    tokens: createTokenCount(
+      input ?? 0,
+      output ?? 0,
+      usage.cache_read ?? usage.cache_read_tokens ?? 0,
+      usage.cache_write ?? usage.cache_write_tokens ?? 0,
+    ),
+    byPurpose: USAGE_PURPOSES.flatMap((purpose) => {
+      const totals = usage.by_purpose?.[purpose]
+      return totals === undefined ? [] : [{ purpose, tokens: createTokenCount(totals.input_tokens, totals.output_tokens) }]
+    }),
+    estimatedCost: usage.estimated_cost ?? null,
+    currency: usage.currency ?? null,
+    final: usage.final ?? true,
+    context:
+      usage.context === undefined ? null : { usedTokens: usage.context.used_tokens, maxTokens: usage.context.max_tokens },
+  }
+}
+
+// History metadata is an untyped record, so its usage is validated here rather than by the bus.
+const historyUsage = (metadata: Record<string, unknown>): TurnUsage | null => {
+  const parsed = usageSchema.safeParse(metadata.usage)
+  return parsed.success ? turnUsage(parsed.data) : null
+}
+
+// A stored answer keeps the id of the model that wrote it (a canonical key naming its provider).
+const historyModel = (metadata: Record<string, unknown>): AnswerModel | null =>
+  typeof metadata.model_id === 'string' && metadata.model_id !== ''
+    ? {
+        id: metadata.model_id,
+        name: null,
+        providerId: typeof metadata.provider_id === 'string' && metadata.provider_id !== '' ? metadata.provider_id : null,
+      }
+    : null
+
+// The tool rounds behind a stored answer plus what it says about itself; null when there is nothing to show.
+const historyActivity = (pending: TurnActivity, metadata: Record<string, unknown>): TurnActivity | null => {
+  const usage = historyUsage(metadata)
+  const model = historyModel(metadata)
+  return usage !== null || model !== null || hasActivity(pending)
+    ? { ...pending, usage, ...(model === null ? {} : { model }) }
+    : null
+}
 
 // The checkpoint is the graph's raw message list: the system prompt, then per turn a user message,
 // zero or more `assistant`(tool_calls) / `tool`(results) pairs, and the answering assistant message.
@@ -102,7 +161,7 @@ const historyMessages = (
           role: 'assistant',
           text: interrupted ? '' : message.content,
           at,
-          activity: hasActivity(pending) && !interrupted ? pending : null,
+          activity: interrupted ? null : historyActivity(pending, message.metadata),
           ...(interrupted ? { interrupted } : {}),
         })
         pending = emptyActivity()
@@ -182,6 +241,13 @@ const toolEvent = (frame: ToolFrame): MessagingEvent | null => {
 // CONTRACT-001 §2.2. Overrides and the heartbeat join this frame in Phase 4 (`T-080`).
 const toChatFrame = (text: string): object => ({ type: 'chat', message: text })
 
+const loadedHistory = (frame: Extract<ServerFrame, { type: 'conversation_loaded' }>): MessagingEvent => ({
+  kind: 'history-loaded',
+  conversationId: frame.conversation_id,
+  messages: historyMessages(frame.messages, frame.timestamp),
+  live: frame.live === true,
+})
+
 const toMessagingEvent = (frame: ServerFrame): MessagingEvent | null => {
   switch (frame.type) {
     case 'connection_established':
@@ -206,23 +272,26 @@ const toMessagingEvent = (frame: ServerFrame): MessagingEvent | null => {
             toolResults: toolResults(frame.tool_results ?? []),
             citations: citations(frame.metadata?.kb_sources ?? []),
             truncated: frame.metadata?.preprocessing_applied === true,
+            usage: turnUsage(frame.metadata?.usage),
             configuredModel: {
               id: frame.metadata?.model_id ?? '',
               name: frame.metadata?.model_name ?? frame.metadata?.model_id ?? '',
+              providerId: frame.metadata?.provider_id ?? null,
             },
           }
     case 'error':
-      return { kind: 'failed', text: frame.message }
+    case 'skill_error':
+      return { kind: frame.type === 'error' ? 'failed' : 'command-rejected', text: frame.message }
+    case 'usage_updated': {
+      const usage = turnUsage(frame.usage)
+      return usage === null ? null : { kind: 'usage-updated', messageId: frame.message_id, usage }
+    }
     case 'conversation_loaded':
-      return {
-        kind: 'history-loaded',
-        conversationId: frame.conversation_id,
-        messages: historyMessages(frame.messages, frame.timestamp),
-      }
+      return loadedHistory(frame)
     // The thread exists but its checkpoint is gone: for the transcript that is a load with nothing in it.
     case 'conversation_error':
       return frame.code === 'conversation_history_unavailable' && frame.conversation_id !== undefined
-        ? { kind: 'history-loaded', conversationId: frame.conversation_id, messages: [] }
+        ? { kind: 'history-loaded', conversationId: frame.conversation_id, messages: [], live: false }
         : null
     default:
       // Frames this context owns but does not use yet (`pong`, `history`, `history_cleared`) and
@@ -232,7 +301,8 @@ const toMessagingEvent = (frame: ServerFrame): MessagingEvent | null => {
 }
 
 // The conversation a frame belongs to, for the frames that are scoped to one. A turn keeps running
-// after the user switches away (XMGPLAT-11999), so its progress and answer are scoped like history.
+// after the user switches away (XMGPLAT-11999), and replies of several conversations run at once
+// (XMGPLAT-12310), so their progress, answer, error and usage are scoped like history.
 const conversationOf = (frame: ServerFrame): string | null => {
   switch (frame.type) {
     case 'typing':
@@ -240,6 +310,8 @@ const conversationOf = (frame: ServerFrame): string | null => {
     case 'tool_call_start':
     case 'tool_call_end':
     case 'ai_response':
+    case 'error':
+    case 'usage_updated':
     case 'conversation_loaded':
     case 'conversation_error':
       return frame.conversation_id ?? null

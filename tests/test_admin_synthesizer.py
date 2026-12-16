@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sys
 import types
@@ -31,6 +32,8 @@ def _load_synthesizer_module():
 
 
 synth_mod, models_mod = _load_synthesizer_module()
+# Import the lazily loaded Bedrock adapter before tests stub langchain_core.messages, which it needs.
+synth_mod.get_provider_registry()
 FeedbackSynthesizer = synth_mod.FeedbackSynthesizer
 SynthesisAction = synth_mod.SynthesisAction
 SynthesisRunResult = synth_mod.SynthesisRunResult
@@ -42,6 +45,18 @@ _build_messages = synth_mod._build_messages
 FeedbackEntry = models_mod.FeedbackEntry
 Rating = models_mod.Rating
 ReviewStatus = models_mod.ReviewStatus
+
+
+def _registry_with_max_input(max_input_tokens):
+    """``get_provider_registry`` replacement whose capabilities report ``max_input_tokens``."""
+    real = synth_mod.get_provider_registry
+
+    def factory(settings=None):
+        registry = real(settings)
+        registry.capabilities = lambda model: types.SimpleNamespace(max_input_tokens=max_input_tokens)
+        return registry
+
+    return factory
 
 
 def _approved_entry(tags=None, correction_text="The correct answer is X.", reviewer_comment=None):
@@ -206,6 +221,40 @@ async def test_synthesize_raw_content_calls_llm_when_model_has_no_known_profile(
 
 
 @pytest.mark.asyncio
+async def test_each_operation_collects_usage_in_its_own_released_ledger():
+    synth = FeedbackSynthesizer(model_id="anthropic.claude-test")
+    usage = {"input_tokens": 10, "output_tokens": 2}
+    ainvoke = AsyncMock(return_value=MagicMock(content="summary", usage_metadata=usage))
+    seen = []
+
+    with patch.dict(
+        sys.modules,
+        {
+            "langchain_aws": types.SimpleNamespace(ChatBedrockConverse=lambda **kwargs: MagicMock(ainvoke=ainvoke)),
+            "langchain_core.messages": types.SimpleNamespace(SystemMessage=MagicMock, HumanMessage=MagicMock),
+        },
+    ):
+        original = synth_mod._operation_ledger.get
+
+        async def _run():
+            await synth.synthesize_raw_content(content="hello", title="Doc")
+
+        async def _run_and_capture():
+            token_ledger = None
+            async with synth_mod._usage_scope("probe"):
+                token_ledger = original()
+                await _run()
+            seen.append(token_ledger)
+
+        await asyncio.gather(_run_and_capture(), _run_and_capture())
+
+    assert len(seen) == 2 and seen[0] is not seen[1]
+    assert all(len(ledger.events) == 1 for ledger in seen)
+    assert synth_mod._operation_ledger.get() is None
+    assert not hasattr(synth, "usage_ledger")
+
+
+@pytest.mark.asyncio
 async def test_synthesize_raw_content_skips_llm_call_when_content_exceeds_model_budget():
     """A document too large for the model's context window must fail fast
     (no Bedrock round trip) rather than paying the latency of a doomed call
@@ -215,7 +264,7 @@ async def test_synthesize_raw_content_skips_llm_call_when_content_exceeds_model_
     oversized_content = "x" * 10_000
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 100}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(100)),
         patch.dict(
             sys.modules,
             {
@@ -223,9 +272,9 @@ async def test_synthesize_raw_content_skips_llm_call_when_content_exceeds_model_
                 "langchain_core.messages": types.SimpleNamespace(SystemMessage=MagicMock, HumanMessage=MagicMock),
             },
         ),
+        pytest.raises(ValueError, match="exceeds the estimated safe budget"),
     ):
-        with pytest.raises(ValueError, match="exceeds the estimated safe budget"):
-            await synth.synthesize_raw_content(content=oversized_content, title="Huge Doc")
+        await synth.synthesize_raw_content(content=oversized_content, title="Huge Doc")
 
     ainvoke.assert_not_awaited()
 
@@ -236,7 +285,7 @@ async def test_synthesize_raw_content_calls_llm_when_content_fits_model_budget()
     ainvoke = AsyncMock(return_value=MagicMock(content="a concise summary"))
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 100_000}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(100_000)),
         patch.dict(
             sys.modules,
             {
@@ -263,7 +312,7 @@ async def test_synthesize_raw_content_fits_ordinary_page_on_small_context_model(
     ordinary_page_content = "x" * 20_000
 
     with (
-        patch.object(synth_mod, "get_model_profile", return_value={"max_input_tokens": 16_384}),
+        patch.object(synth_mod, "get_provider_registry", _registry_with_max_input(16_384)),
         patch.dict(
             sys.modules,
             {

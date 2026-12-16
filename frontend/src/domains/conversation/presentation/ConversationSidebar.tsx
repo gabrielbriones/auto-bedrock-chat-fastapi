@@ -82,6 +82,7 @@ function SidebarBody({ snapshot, actions, selectionMode }: {
       <ConversationList
         groups={groups}
         activeId={snapshot.activeId}
+        running={snapshot.running}
         selection={snapshot.selection}
         selectionMode={selectionMode}
         onOpen={actions.open}

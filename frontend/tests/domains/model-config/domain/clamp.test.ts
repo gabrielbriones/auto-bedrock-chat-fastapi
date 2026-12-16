@@ -6,7 +6,7 @@ import type { ModelDescriptor } from '@/domains/model-config/domain/model-descri
 const model = (maxOutputTokens: number): ModelDescriptor => ({
   id: 'm',
   name: 'M',
-  provider: 'p',
+  modelFamily: 'p',
   supportsTemperature: true,
   maxOutputTokens,
 })

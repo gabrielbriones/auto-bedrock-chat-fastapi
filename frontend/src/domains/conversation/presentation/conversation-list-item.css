@@ -20,10 +20,11 @@
   mask-image: linear-gradient(to right, black calc(100% - 1.5rem), transparent);
 }
 
-/* On a pointer device the options trigger holds no slot of its own: the title spans the whole row
-   and the trigger floats over its right end only while the row is hovered, focused, or its menu is
-   open. Touch devices keep the trigger in flow so it is always reachable. */
-@media (hover: hover) and (pointer: fine) {
+/* The options trigger holds no slot of its own: the title spans the whole row and the trigger
+   floats over its right end only while the row is hovered, reached by keyboard, or its menu is
+   open. `any-hover`, not `hover`: touch-capable laptops fail `(hover: hover)` but have a touchpad.
+   Touch-only devices keep the trigger in flow so it is always reachable. */
+@media (any-hover: hover) {
   .conversation-title-viewport {
     --title-fade: 1rem;
   }
@@ -35,10 +36,13 @@
     transform: translateY(-50%);
     opacity: 0;
     pointer-events: none;
+    /* No opacity fade: a running row's spinner moves back at once and would show under a fading trigger. */
+    transition-property: color, background-color, border-color, box-shadow;
   }
 
+  /* `:focus-visible`, not `:focus-within`: a mouse click leaves the title focused, which kept the trigger up. */
   .conversation-row:hover .conversation-options,
-  .conversation-row:focus-within .conversation-options,
+  .conversation-row:has(:focus-visible) .conversation-options,
   .conversation-options[data-popup-open] {
     opacity: 1;
     pointer-events: auto;
@@ -47,10 +51,24 @@
   /* Clear the title out from under the floating trigger and fade it into that gap, so the row
      reads like a full-width title with the actions laid on top rather than a title cut short. */
   .conversation-row:hover .conversation-title-viewport,
-  .conversation-row:focus-within .conversation-title-viewport,
+  .conversation-row:has(:focus-visible) .conversation-title-viewport,
   .conversation-row:has(.conversation-options[data-popup-open]) .conversation-title-viewport {
     padding-right: 1.5rem;
     mask-image: linear-gradient(to right, black calc(100% - 1.5rem - var(--title-fade)), transparent calc(100% - 1.5rem));
+  }
+
+  /* A running row's spinner moves left of the trigger instead, so the title needs no gap of its own. */
+  .conversation-row:hover .conversation-running,
+  .conversation-row:has(:focus-visible) .conversation-running,
+  .conversation-row:has(.conversation-options[data-popup-open]) .conversation-running {
+    margin-right: 1.375rem;
+  }
+
+  .conversation-row:has(.conversation-running):hover .conversation-title-viewport,
+  .conversation-row:has(.conversation-running):has(:focus-visible) .conversation-title-viewport,
+  .conversation-row:has(.conversation-running):has(.conversation-options[data-popup-open]) .conversation-title-viewport {
+    padding-right: 0;
+    mask-image: none;
   }
 }
 

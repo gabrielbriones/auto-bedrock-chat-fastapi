@@ -12,15 +12,12 @@ from unittest.mock import patch
 import pytest
 from pydantic import ValidationError
 
+from tests.provider_settings import provider_env
+
 
 def _load_config(**env_overrides):
     """Import-safe helper: load ChatConfig with a clean env patch."""
-    base_env = {
-        # Minimal required var so pydantic-settings is happy
-        "AUTOCHAT_MODEL_ID": "us.anthropic.claude-sonnet-5",
-    }
-    base_env.update(env_overrides)
-    with patch.dict(os.environ, base_env, clear=True):
+    with patch.dict(os.environ, env_overrides, clear=True):
         # Force re-import so pydantic-settings picks up the patched env
         from importlib import import_module, reload
 
@@ -33,16 +30,13 @@ def _load_config(**env_overrides):
 class TestAutochatEnvVarPrefix:
     """AUTOCHAT_* vars are read; BEDROCK_* vars are ignored."""
 
-    def test_model_id_from_autochat_var(self):
-        config = _load_config(AUTOCHAT_MODEL_ID="us.anthropic.claude-haiku-4-5-20251001-v1:0")
+    def test_default_model_comes_from_the_default_provider(self):
+        config = _load_config(**provider_env("us.anthropic.claude-haiku-4-5-20251001-v1:0"))
         assert config.model_id == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
     def test_bedrock_model_id_ignored(self):
-        """BEDROCK_MODEL_ID must have no effect — config uses AUTOCHAT_MODEL_ID."""
-        config = _load_config(
-            AUTOCHAT_MODEL_ID="us.anthropic.claude-sonnet-5",
-            BEDROCK_MODEL_ID="should-be-ignored",
-        )
+        """BEDROCK_MODEL_ID must have no effect — the model comes from the provider entry."""
+        config = _load_config(**provider_env("us.anthropic.claude-sonnet-5"), BEDROCK_MODEL_ID="should-be-ignored")
         assert config.model_id == "us.anthropic.claude-sonnet-5"
 
     def test_temperature_from_autochat_var(self):
@@ -161,11 +155,6 @@ class TestAutochatEnvVarPrefix:
         config = _load_config(AUTOCHAT_SESSION_TIMEOUT="7200")
         assert config.session_timeout == 7200
 
-    def test_aws_region_default(self):
-        """AWS region has a sensible default when not set."""
-        config = _load_config()
-        assert config.aws_region  # non-empty string
-
     def test_kb_similarity_threshold_default(self):
         """Regression guard: kb_similarity_threshold's default must match its
         own Field description (previously drifted to 0.3 while the
@@ -177,13 +166,15 @@ class TestAutochatEnvVarPrefix:
         config = _load_config(KB_SIMILARITY_THRESHOLD="0.5")
         assert config.kb_similarity_threshold == 0.5
 
-    def test_fallback_model_from_autochat_var(self):
-        config = _load_config(AUTOCHAT_FALLBACK_MODEL="us.anthropic.claude-haiku-4-5-20251001-v1:0")
+    def test_fallback_model_comes_from_the_default_provider(self):
+        config = _load_config(
+            **provider_env(fallback_model="us.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        )
         assert config.fallback_model == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
 
     def test_bedrock_fallback_model_ignored(self):
         config = _load_config(
-            AUTOCHAT_FALLBACK_MODEL="us.anthropic.claude-opus-4-8",
+            **provider_env(fallback_model="us.anthropic.claude-opus-4-8"),
             BEDROCK_FALLBACK_MODEL="should-be-ignored",
         )
         assert config.fallback_model == "us.anthropic.claude-opus-4-8"
@@ -304,3 +295,33 @@ class TestArtifactEnvVars:
         for value in ("0", str(ceiling + 1)):
             with pytest.raises(ValidationError):
                 _load_config(**{name: value})
+
+
+class TestParallelReplyEnvVars:
+    def test_positive_limit_with_default(self):
+        assert _load_config().max_parallel_replies_per_user == 6
+        assert _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="7").max_parallel_replies_per_user == 7
+        with pytest.raises(ValidationError):
+            _load_config(AUTOCHAT_MAX_PARALLEL_REPLIES_PER_USER="0")
+
+
+class TestSkillEnvVars:
+    def test_persistence_enabled_by_default_and_can_be_disabled(self):
+        assert _load_config().skills_persistence_enabled is True
+        assert _load_config(AUTOCHAT_SKILLS_PERSISTENCE_ENABLED="false").skills_persistence_enabled is False
+
+    @pytest.mark.parametrize(
+        "name,field,default",
+        [
+            ("AUTOCHAT_SKILL_INSTRUCTIONS_MAX_CHARS", "skill_instructions_max_chars", 32000),
+            ("AUTOCHAT_SKILL_DESCRIPTION_MAX_CHARS", "skill_description_max_chars", 300),
+            ("AUTOCHAT_SKILL_MAX_PARAMETERS", "skill_max_parameters", 20),
+            ("AUTOCHAT_SKILL_PARAM_VALUE_MAX_CHARS", "skill_param_value_max_chars", 4000),
+            ("AUTOCHAT_SKILL_CATALOG_MAX_CHARS", "skill_catalog_max_chars", 4000),
+        ],
+    )
+    def test_limits_have_defaults_and_must_be_positive(self, name, field, default):
+        assert getattr(_load_config(), field) == default
+        assert getattr(_load_config(**{name: "123"}), field) == 123
+        with pytest.raises(ValidationError):
+            _load_config(**{name: "0"})

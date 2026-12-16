@@ -1,43 +1,57 @@
 import type { ModelDescriptor } from '@/domains/model-config/domain/model-descriptor'
 
-export type ModelFamily = {
-  readonly provider: string
-  readonly models: readonly ModelDescriptor[]
+/** A selectable LLM provider. Only its id, display label and local-inference flag reach the browser. */
+export type ProviderOption = {
+  readonly id: string
+  readonly label: string
+  /** Served on our own hardware: no cost is shown and its models keep the default settings. */
+  readonly localInference?: boolean
 }
 
+export type ModelFamily = {
+  readonly modelFamily: string
+  readonly models: readonly ModelDescriptor[]
+  /** The provider serving these models; absent when the server names no providers. */
+  readonly providerId?: string
+}
+
+// Grouped provider > family > model: `families` lists each provider's families in `providers` order.
 export type ModelCatalog = {
   readonly families: readonly ModelFamily[]
   /** The server's `default_region`: the inference-profile prefix bare ids resolve to. */
   readonly defaultRegion?: string | null
+  /** In configuration order; empty or absent when the server names no providers. */
+  readonly providers?: readonly ProviderOption[]
+  readonly defaultProviderId?: string | null
 }
 
-// Parity fallback name for a model with no provider at all (blank string) — SPEC-014 §2 FR-CFG-003.
-const UNPROVIDERED_FAMILY = 'Models'
+// Parity fallback name for a model with no model family at all (blank string) — SPEC-014 §2 FR-CFG-003.
+const UNFAMILIED_FAMILY = 'Models'
 
-const groupByProvider = (models: readonly ModelDescriptor[]): readonly ModelFamily[] => {
-  const byProvider = new Map<string, ModelDescriptor[]>()
+const groupByFamily = (models: readonly ModelDescriptor[]): readonly ModelFamily[] => {
+  const byFamily = new Map<string, ModelDescriptor[]>()
 
   for (const model of models) {
-    const provider = model.provider === '' ? UNPROVIDERED_FAMILY : model.provider
-    const bucket = byProvider.get(provider)
+    const modelFamily = model.modelFamily === '' ? UNFAMILIED_FAMILY : model.modelFamily
+    const bucket = byFamily.get(modelFamily)
     if (bucket === undefined) {
-      byProvider.set(provider, [model])
+      byFamily.set(modelFamily, [model])
     } else {
       bucket.push(model)
     }
   }
 
-  return Array.from(byProvider.entries(), ([provider, groupedModels]) => ({ provider, models: groupedModels }))
+  return Array.from(byFamily.entries(), ([modelFamily, groupedModels]) => ({ modelFamily, models: groupedModels }))
 }
 
 // FR-CFG-003: families come from `availableModelGroups`; an empty/absent catalogue falls back to
-// grouping `availableModels` by `provider`.
+// grouping `availableModels` by `modelFamily`.
 export const buildModelCatalog = (
   models: readonly ModelDescriptor[],
   groups: readonly ModelFamily[],
   defaultRegion: string | null = null,
 ): ModelCatalog => ({
-  families: groups.length > 0 ? groups : groupByProvider(models),
+  families: groups.length > 0 ? groups : groupByFamily(models),
   defaultRegion,
 })
 

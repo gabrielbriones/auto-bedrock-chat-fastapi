@@ -29,25 +29,26 @@ export const bootstrapConfigFixture: Record<string, unknown> = {
   adminPrefix: '/chat/admin',
   dashboardUrl: '/chat/dashboard',
   conversationPersistenceEnabled: true,
+  skillsEnabled: false,
   enableConfigSidebar: true,
   allowedDynamicOverrides: null,
   availableModels: [
     {
       id: 'us.anthropic.claude-sonnet-5',
       name: 'Claude Sonnet 5 (US)',
-      provider: 'Anthropic',
+      model_family: 'Anthropic',
       supports_temperature: false,
       max_output_tokens: 128000,
     },
   ],
   availableModelGroups: [
     {
-      provider: 'Anthropic',
+      model_family: 'Anthropic',
       models: [
         {
           id: 'us.anthropic.claude-sonnet-5',
           name: 'Claude Sonnet 5 (US)',
-          provider: 'Anthropic',
+          model_family: 'Anthropic',
           supports_temperature: false,
           max_output_tokens: 128000,
         },

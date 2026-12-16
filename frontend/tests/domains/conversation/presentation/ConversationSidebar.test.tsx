@@ -302,6 +302,27 @@ describe('ConversationSidebar', () => {
     expect(screen.getByRole('status')).toHaveTextContent('History is down')
   })
 
+  // XMGPLAT-12310: a reply left running in one conversation is visible from any other.
+  it('marks a conversation whose reply is still running until it ends', async () => {
+    const harness = renderSidebar()
+    const reply = (kind: 'progress' | 'ended') => {
+      act(() => {
+        harness.gateway.emitReply({ kind, id: id('a') })
+      })
+    }
+
+    reply('progress')
+
+    const indicator = screen.getByRole('status', { name: CONVERSATION_COPY.item.running })
+    expect(indicator.closest('li')).toHaveTextContent('Job 42')
+    expect(screen.getAllByRole('status')).toHaveLength(1)
+    expect((await axe(harness.view.container)).violations.map((violation) => violation.id)).toEqual([])
+
+    reply('ended')
+
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+
   // NFR-A11Y-002.
   it('has no axe violations', async () => {
     const { view } = renderSidebar()
