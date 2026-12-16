@@ -2,6 +2,239 @@
 
 <!-- version list -->
 
+## v5.0.0 (2026-12-16)
+
+### Bug Fixes
+
+- **chat-ui**: Address review on built-in slash commands
+  ([`a0843d9`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/a0843d95e35fba2e35de9da01196fb7746525400))
+
+- **chat-ui**: Address review on slash-command autocomplete
+  ([`532933a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/532933a6f0e379608a6b2d3ee50a10359d9562ac))
+
+- **chat-ui**: Drop backdrop blur from drawer overlay
+  ([`4d23cdc`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/4d23cdc49124ea3099fc673d15b5d04d1168ec17))
+
+- **chat-ui**: Run a skill deep link only in the conversation its URL names
+  ([`982db2d`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/982db2db143e464a3b2b17dea297ee962c0d4ba4))
+
+- **config**: Harden multi-provider handling after PR review
+  ([`ee46d96`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/ee46d96415a4f9d936f8690e8120b5b80d5f38d7))
+
+- **config**: Reject removed providers override and harden Postgres column rename
+  ([`9bee043`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/9bee043ed3a1f607fcc2076515990a496908e28b))
+
+- **providers**: Address PR review on the OpenAI-compatible adapter
+  ([`5e1e8b1`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/5e1e8b1f91f9ca5549ce1efa0f90ab39fed96731))
+
+- **providers**: Address review feedback on provider selection
+  ([`a4f4c46`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/a4f4c46d888e51fbc8b0e098a37fa02c9b361022))
+
+- **providers**: Price OpenAI snapshot answers, ignore an empty model family, read Responses API
+  stop reasons
+  ([`1882688`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/18826889a17687bd27daca03921803814fc0e3b3))
+
+- **providers**: Record normalized usage in ledger and bind Bedrock embedding model
+  ([`e6a443b`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/e6a443b245679175b2df8a23a9a016c41ac899e0))
+
+- **skills**: Address copilot review on load_skill runtime
+  ([`680fed4`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/680fed433956094761f0c9f18b9ce3e881beb9ea))
+
+- **skills**: Address review on slash commands
+  ([`ba20293`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/ba2029392e27794561156b6fbbd497361d797ed1))
+
+- **skills**: Address review on the skill dashboard
+  ([`05fed3f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/05fed3fac49411b0f2d3368b70cfe8742c0ec76a))
+
+- **skills**: Keep slash-command announcements inside the turn reservation
+  ([`a5cc16c`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/a5cc16c1f6d11786fe3e2792e7b62bde2505d0bf))
+
+- **skills**: Read SQLite rows back before committing and fix docs examples
+  ([`f48213f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f48213f5fbbdcde56adb6bba5ff65cdaea8ff464))
+
+- **skills**: Share one batch budget across internal tool results
+  ([`9800a99`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/9800a9975bd2ecf2ffeb112c5a978201cb2f61f6))
+
+- **skills**: Use record option values when seeding preset select variables
+  ([`17e040f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/17e040f372dfbc5b6487188dd2bf24ee5677b421))
+
+- **usage**: Address review findings on turn usage accounting (XMGPLAT-11865)
+  ([`f625eac`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f625eac63bebbfc726ed6ba131d1395a23071d4d))
+
+- **usage**: Annotate the synthesis usage scope as an async generator (XMGPLAT-11865)
+  ([`5457213`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/54572136ac282c890b9ecdc01c5060611edb0d3c))
+
+- **usage**: Keep final usage outside the checkpoint and leave aggregate turns unpriced
+  (XMGPLAT-11865)
+  ([`8a0a89a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/8a0a89a95a7fe67feab9f5426c3a3de799c7744c))
+
+- **usage**: Migrate token_usage_events tables missing cache_write_1h_tokens (XMGPLAT-11865)
+  ([`6e4a112`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/6e4a112922be3381704bff4723a3f4f7ab0477bf))
+
+- **usage**: Resolve provider_id via registry when persisting turn usage
+  ([`0388a10`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/0388a108bdb97dd45fd8ada75daa350383c514dd))
+
+- **usage**: Settle activity-less answers and derive context from the latest answer
+  ([`ebc3b08`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/ebc3b08dd9ce6e2e67bf58477a1408d6da7c215c))
+
+- **websocket**: Address review feedback on parallel replies
+  ([`9c0b8b4`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/9c0b8b4d96bd555fe037de53d609144022e79add))
+
+- **websocket**: Cap parallel replies by running replies per user, not per tab
+  ([`0cbf967`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/0cbf967a98e42ffea24686ba3b069dedf92a3b9a))
+
+- **websocket**: Serialize sends per socket and cover mid-turn conversation switches
+  ([`1991f96`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/1991f96aa2c4ea3844175fed16b12b6c019098e3))
+
+### Chores
+
+- **deps**: Sync requirements.txt from poetry.lock
+  ([`8ee5889`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/8ee5889c975b3bcc966ab117cafc4e47973289c8))
+
+- **deps**: Sync requirements.txt from poetry.lock
+  ([`952c641`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/952c64171008ad2120d5b951c691c95be645af49))
+
+- **deps**: Sync requirements.txt from poetry.lock
+  ([`50425b8`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/50425b823be982281663edbe046e17bd43c14e28))
+
+- **deps**: Sync requirements.txt from poetry.lock
+  ([`2fb4f21`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/2fb4f214cb8fccdc94ae70e3b9838e33eaba52ff))
+
+- **deps**: Sync requirements.txt from poetry.lock
+  ([`6b2bef9`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/6b2bef92bb5df8921b83c40371b3c3bee3e6ae28))
+
+- **deps**: Update python-minor-patch
+  ([`0a3a0cb`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/0a3a0cb464989ff0193942f4d1e393a0f08f1a93))
+
+- **deps**: Update python-minor-patch
+  ([`eff77f1`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/eff77f1567f83861e5824732c37b3a57e2233a36))
+
+- **deps**: Update python-minor-patch
+  ([`b6ac782`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/b6ac7829ee7f53fb9821345ed2a6e81993b24b2a))
+
+- **deps**: Update python-minor-patch
+  ([`042d905`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/042d905aa743f6db87bb9ef9d8db113701db3cac))
+
+- **deps**: Update python-minor-patch
+  ([`45424f8`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/45424f8c16512dd57eeddc7bef01e83cdc8ee6e6))
+
+- **usage**: Drop ticket references and comments that restate the code
+  ([`f715929`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f7159299cc7a4bacbe1132df7600c0721f51ad25))
+
+### Code Style
+
+- Fix black lint errors
+  ([`96db531`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/96db531d81958c8bf58b8412c26a5b727f84b87b))
+
+- Remove unnecessary comments
+  ([`9a4c42a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/9a4c42af89112d8e64be38ab5fbadc2b9cb6aeca))
+
+- **skills**: Drop redundant annotation quotes
+  ([`f9d34eb`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f9d34eb5d1502b3481977e39dac23402e63df221))
+
+### Features
+
+- **chat-ui**: Add /clear and /help composer commands
+  ([`f894806`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f894806c55013e888bb2130a56ff3f96e674eccf))
+
+- **chat-ui**: Add provider selector and local_inference providers
+  ([`64627b5`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/64627b5b85d1aa25c85a521450579a00f88d92d2))
+
+- **chat-ui**: Fill slash-command parameters in fields instead of key=value
+  ([`2270221`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/22702218ddfcf01a6158ff0244256320b4146625))
+
+- **chat-ui**: Render slash-command parameters inline in the composer
+  ([`a9c8d87`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/a9c8d8703efa63e503ba21f8e42dd9f54e3522a3))
+
+- **chat-ui**: Skill deep links, refused-command recovery and preset hiding for slash commands
+  ([`822f10a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/822f10afce9a8620043697182e87f111084ef6e1))
+
+- **chat-ui**: Slash-command menu with skill autocomplete in the composer
+  ([`abdeb69`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/abdeb693c9bb805598c2e5f5fdc2f53383c06ec1))
+
+- **config**: Configure LLM providers from a provider list, replacing AWS_* settings
+  ([`7786551`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/7786551bead4b1842e83e104cf59f9d88523a4cd))
+
+- **providers**: Add OpenAI-compatible provider adapter with inline model catalog
+  ([`edcdfcd`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/edcdfcd561231d797c4a1565b81ff5b40e4cb0aa))
+
+- **providers**: Add packaged OpenAI model catalog, OpenAI pricing and a model_catalog WebSocket
+  message
+  ([`70c305f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/70c305f69c014628c8a1d4f4a4c4e569e2cff12f))
+
+- **providers**: Add provider selection to dynamic overrides
+  ([`9a94d7a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/9a94d7ab82ba5db62b852a7cea373c5f6efffc11))
+
+- **providers**: Add provider-neutral model profiles
+  ([`c7fd16a`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/c7fd16aad6deae10c0779a507b1114b7aabaf2f7))
+
+- **providers**: Add provider-neutral model reference and adapter layer
+  ([`276bc7b`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/276bc7b8d1ae8a0de26e975c9e859ffbac43e98b))
+
+- **providers**: Persist provider preference and record provider_id in usage and feedback
+  ([`41b0190`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/41b019069f23ea2fb94fb7cd6a9d855f10744a4b))
+
+- **skills**: Add admin-managed skill store, admin API and user catalog
+  ([`563ecc1`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/563ecc12fffef1e97655ea8c6fcc39e5136b74f1))
+
+- **skills**: Add load_skill tool, skill catalog prompt and parameter rendering
+  ([`4c32498`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/4c32498bb127d7d9a6af28fafb0ed58e60e48a9b))
+
+- **skills**: Add skill management dashboard page
+  ([`82d1751`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/82d175107c59b6a24560a3c89329482c96ceab4a))
+
+- **skills**: Add skill revisions, optimistic locking and rollback
+  ([`98a7329`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/98a73296b9c59ebbc5f070a8c99dbdd985f0d25a))
+
+- **skills**: Load skills directly from /<skill> slash commands
+  ([`ff08f0f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/ff08f0fc42a1b70c0591dd20cfcd7defdeaa68d1))
+
+- **skills**: Seed default skills from preset prompts at startup
+  ([`f85455f`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/f85455f664b8a2344712b74695bcd9db9f152cdc))
+
+- **usage**: Record per-call AI usage and estimated cost for each turn (XMGPLAT-11865)
+  ([`7ea34f9`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/7ea34f95e93c751aa9cef38342afcbc5764e5d45))
+
+- **usage**: Show per-purpose usage and context fill in the chat UI
+  ([`5852ad3`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/5852ad35a402a3c5515cfcbcb119ad884beef469))
+
+- **websocket**: Run replies for different conversations in parallel
+  ([`16ca2cb`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/16ca2cb6d2e013eddd063a42789630dcdfba8b4b))
+
+### Refactoring
+
+- **config**: Rename model-vendor "provider" to "model family"
+  ([`8e4a1c8`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/8e4a1c8ea6a386426e4bfdf8f15fb484059ce83c))
+
+- **skills**: Use builtin generics and collections.abc in seeding
+  ([`3782580`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/3782580b26c9c214b02ceef62dbcf1c37315c153))
+
+- **usage**: Derive summarization model id from the llm client
+  ([`dc9d53d`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/dc9d53d5da17daa94ed2e52fa5d3ce14a11761d2))
+
+- **usage**: Type by_purpose keys as the closed set of usage purposes
+  ([`6815818`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/6815818e49fbf574f973912da48ff28cf0332440))
+
+### Testing
+
+- **providers**: Give the fake TLS server certificates key identifiers
+  ([`514e302`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/514e302897ec472e4e5ef2e19595fe405fd8300e))
+
+- **providers**: Provide dummy AWS credentials in model profile tests
+  ([`55abf12`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/55abf124fe903c3257afca903f98d9cbb71386a4))
+
+- **websocket**: Let the done-callback run before asserting background tasks are cleared
+  ([`072053c`](https://github.com/gabrielbriones/auto-bedrock-chat-fastapi/commit/072053c919f5473b36decc00c006030a2c8ce338))
+
+### Breaking Changes
+
+- **config**: AUTOCHAT_PROVIDERS is removed (use AUTOCHAT_MODEL_FAMILY). The
+  token_usage_events.provider column is renamed to model_family on startup, so stop old instances
+  before upgrading. The bootstrap config keys available_models[].provider and
+  available_model_groups[].provider are now model_family, and the Python helpers listed above are
+  renamed.
+
+
 ## v4.3.0 (2026-11-12)
 
 ### Bug Fixes
