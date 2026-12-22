@@ -167,6 +167,14 @@ class TestBedrockEmbeddings:
         with pytest.raises(EmbeddingAuthenticationError):
             await self._failing(BedrockClientError("Embedding generation failed"), cause).embed_query("x")
 
+    def test_the_boto3_client_is_created_at_the_first_request_only(self, monkeypatch):
+        boto3 = MagicMock()
+        monkeypatch.setitem(BedrockEmbeddingClient._initialize_client.__globals__, "boto3", boto3)
+        client = BedrockEmbeddingClient(SimpleNamespace(timeout=30), "us-east-1")
+        boto3.Session.assert_not_called()  # credential discovery may block: never where the client is built
+        assert client._runtime_client() is client._runtime_client()
+        boto3.Session.assert_called_once()
+
     async def test_a_failed_round_waits_for_its_other_requests(self):
         finished = []
 

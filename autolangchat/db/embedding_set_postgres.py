@@ -20,8 +20,11 @@ _SCHEMA = Path(__file__).resolve().parent / "sql" / "embedding_set_schema.sql"
 HNSW_MAX_VECTOR_DIMENSIONS = 2000
 HNSW_MAX_HALFVEC_DIMENSIONS = 4000
 
-# Session-level advisory lock held by the one replica that builds embedding sets (any constant bigint works).
-BUILD_LOCK_KEY = 0x6B625F7365747300
+# Session-level advisory lock held by the one replica that builds a knowledge base's sets; the key is this namespace
+# hashed with the knowledge base's ``embedding_sets`` table, so knowledge bases in other schemas do not contend.
+BUILD_LOCK_NAMESPACE = "autolangchat.embedding_sets.build"
+# Transaction-level advisory lock that serializes the schema creation of concurrently starting replicas.
+SCHEMA_LOCK_KEY = 0x6B625F7365747301
 
 _UPSERT_VECTOR = "ON CONFLICT (chunk_id) DO UPDATE SET embedding = EXCLUDED.embedding"
 
@@ -53,6 +56,7 @@ class PgVectorEmbeddingSetStore(SqlEmbeddingSetStore):
     def __init__(self, pool: Any):
         self._pool = pool
         with self._transaction() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (SCHEMA_LOCK_KEY,))
             cursor.execute(_SCHEMA.read_text())
 
     @contextmanager
@@ -72,12 +76,15 @@ class PgVectorEmbeddingSetStore(SqlEmbeddingSetStore):
         import psycopg
 
         with psycopg.connect(self._pool.conninfo, autocommit=True) as conn:
-            acquired = bool(conn.execute("SELECT pg_try_advisory_lock(%s)", (BUILD_LOCK_KEY,)).fetchone()[0])
+            key = conn.execute(
+                "SELECT hashtextextended(%s || to_regclass('embedding_sets')::oid::text, 0)", (BUILD_LOCK_NAMESPACE,)
+            ).fetchone()[0]
+            acquired = bool(conn.execute("SELECT pg_try_advisory_lock(%s)", (key,)).fetchone()[0])
             try:
                 yield acquired
             finally:
                 if acquired:
-                    conn.execute("SELECT pg_advisory_unlock(%s)", (BUILD_LOCK_KEY,))
+                    conn.execute("SELECT pg_advisory_unlock(%s)", (key,))
 
     def _insert_set_row(
         self, cursor: Any, ref: ModelRef, dimensions: int, fingerprint: str, status: EmbeddingSetStatus
@@ -137,5 +144,7 @@ class PgVectorEmbeddingSetStore(SqlEmbeddingSetStore):
     def _copy_legacy_vectors(self, cursor: Any, embedding_set: EmbeddingSet) -> None:
         cursor.execute(
             f"INSERT INTO {self.vector_table(embedding_set)} (chunk_id, embedding) "
-            "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL " + _UPSERT_VECTOR
+            "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL "
+            # Ingestion stores an all-zero vector when embedding a chunk failed: leave those to be re-embedded.
+            "AND vector_norm(embedding) > 0 " + _UPSERT_VECTOR
         )

@@ -210,10 +210,7 @@ class EmbeddingSetBuilder:
         )
         self.progress.log()
         try:
-            while chunks := await self._call(
-                self._store.pending_chunks, embedding_set, self._client.profile.batch_size, self._settings.max_attempts
-            ):
-                await self._process(embedding_set, chunks)
+            await self._embed_queue(embedding_set)
         except PERMANENT_ERRORS as exc:
             logger.error("Embedding set '%s' failed: %s", embedding_set.ref, exc)
             return await self._call(self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, str(exc))
@@ -230,6 +227,19 @@ class EmbeddingSetBuilder:
     async def _call(self, method: Callable[..., T], *args: Any) -> T:
         """A store call, off the event loop so a build never stalls chat."""
         return await run_in_thread(method, *args)
+
+    async def _embed_queue(self, embedding_set: EmbeddingSet) -> None:
+        """Embed queued chunks until none is left, including chunks ingested while the build ran."""
+        assert self.progress is not None
+        while True:
+            while chunks := await self._call(
+                self._store.pending_chunks, embedding_set, self._client.profile.batch_size, self._settings.max_attempts
+            ):
+                await self._process(embedding_set, chunks)
+            added = await self._call(self._store.enqueue_missing_chunks, embedding_set)
+            if not added:
+                return
+            self.progress.total += added
 
     async def _process(self, embedding_set: EmbeddingSet, chunks: Sequence[ChunkText]) -> None:
         outcome = await self._embed(chunks)

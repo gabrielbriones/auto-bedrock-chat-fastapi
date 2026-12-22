@@ -506,7 +506,7 @@ class TestAwsCredentials:
         with patch("boto3.Session") as session:
             from autolangchat.rag.bedrock_embeddings import BedrockEmbeddingClient
 
-            BedrockEmbeddingClient(SimpleNamespace(timeout=30), "us-east-1", creds)
+            BedrockEmbeddingClient(SimpleNamespace(timeout=30), "us-east-1", creds)._runtime_client()
         assert session.call_args.kwargs == creds.boto3_kwargs()
 
     def test_without_keys_no_client_gets_credentials(self):
@@ -1043,6 +1043,13 @@ class TestPullRequestReviewRound:
         valid, rejected = config.validate_overrides({"enable_rag": True})
         assert valid == {} and any("no embeddings support" in reason for reason in rejected)
         assert config.validate_overrides({"enable_rag": False}) == ({"enable_rag": False}, [])
+
+    def test_an_enable_rag_override_is_rejected_when_the_column_cannot_hold_the_vectors(self, monkeypatch):
+        monkeypatch.setenv("AUTOCHAT_PROVIDERS", json.dumps([REAL_BEDROCK]))
+        monkeypatch.setenv("AUTOCHAT_ENABLE_DYNAMIC_OVERRIDES", "true")
+        monkeypatch.setenv("KB_EMBEDDING_MODEL", "amazon.titan-embed-text-v2:0")  # 1024 wide; SQLite holds 1536
+        valid, rejected = ChatConfig().validate_overrides({"enable_rag": True})
+        assert valid == {} and any("1024-dimensional" in reason for reason in rejected)
 
     def test_the_plugin_builds_the_client_for_a_possible_override_only(self, monkeypatch, tmp_path):
         from fastapi import FastAPI

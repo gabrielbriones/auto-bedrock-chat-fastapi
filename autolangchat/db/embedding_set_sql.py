@@ -32,6 +32,12 @@ _UPSERT_STATUS = """
 """
 
 
+# The knowledge-base chunks a set does not track yet (set id parameter).
+_UNTRACKED_CHUNKS = (
+    "FROM chunks c WHERE NOT EXISTS (SELECT 1 FROM embedding_set_chunks s WHERE s.set_id = ? AND s.chunk_id = c.id)"
+)
+
+
 class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
     """Embedding-set store over a DB-API connection; backends add the vector tables and transactions."""
 
@@ -113,13 +119,7 @@ class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
         with self._transaction() as cursor:
             cursor.execute(
                 self._sql(
-                    """
-                    INSERT INTO embedding_set_chunks (set_id, chunk_id, status)
-                    SELECT ?, c.id, ? FROM chunks c
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM embedding_set_chunks s WHERE s.set_id = ? AND s.chunk_id = c.id
-                    )
-                    """
+                    "INSERT INTO embedding_set_chunks (set_id, chunk_id, status) SELECT ?, c.id, ? " + _UNTRACKED_CHUNKS
                 ),
                 (embedding_set.id, ChunkEmbeddingStatus.PENDING.value, embedding_set.id),
             )
@@ -162,11 +162,13 @@ class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
                 (embedding_set.id,),
             )
             counts = {row[0]: int(row[1]) for row in cursor.fetchall()}
+            cursor.execute(self._sql("SELECT COUNT(*) " + _UNTRACKED_CHUNKS), (embedding_set.id,))
+            untracked = int(cursor.fetchone()[0])
         by_status = {status: counts.get(status.value, 0) for status in ChunkEmbeddingStatus}
         return EmbeddingSetProgress(
-            total=sum(by_status.values()),
+            total=sum(by_status.values()) + untracked,
             embedded=by_status[ChunkEmbeddingStatus.EMBEDDED],
-            pending=by_status[ChunkEmbeddingStatus.PENDING],
+            pending=by_status[ChunkEmbeddingStatus.PENDING] + untracked,
             failed=by_status[ChunkEmbeddingStatus.FAILED],
         )
 

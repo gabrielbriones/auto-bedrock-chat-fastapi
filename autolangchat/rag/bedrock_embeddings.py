@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import Any, List
 
@@ -53,9 +54,17 @@ class BedrockEmbeddingClient:
         self._credentials = credentials
         self.region = region or DEFAULT_AWS_REGION
         self._client = None
+        self._client_lock = threading.Lock()
         self._last_request_time: float = 0
 
-        self._initialize_client()
+    def _runtime_client(self) -> Any:
+        """The boto3 client, created at the first request: its credential discovery may block, so it runs on the
+        request's worker thread rather than wherever this object is built."""
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._initialize_client()
+        return self._client
 
     def _initialize_client(self) -> None:
         """Initialise the boto3 bedrock-runtime client."""
@@ -87,7 +96,7 @@ class BedrockEmbeddingClient:
             await asyncio.sleep(slot - now)
 
     def _invoke(self, model_id: str, body: str) -> dict:
-        response = self._client.invoke_model(
+        response = self._runtime_client().invoke_model(
             modelId=model_id, body=body, contentType="application/json", accept="application/json"
         )
         return json.loads(response["body"].read())

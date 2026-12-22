@@ -113,7 +113,7 @@ class EmbeddingSet:
 
 @dataclass(frozen=True)
 class EmbeddingSetProgress:
-    """Chunk counts of one set; ``total`` is every chunk the set tracks."""
+    """Chunk counts of one set; ``total`` is every knowledge-base chunk (one the set does not track yet is pending)."""
 
     total: int
     embedded: int

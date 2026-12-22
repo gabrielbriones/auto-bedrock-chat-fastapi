@@ -102,6 +102,8 @@ def _postgres_kb():
 
     schema = f"test_embedding_sets_{uuid.uuid4().hex[:10]}"
     with psycopg.connect(PG_URL, autocommit=True) as conn:
+        # In public, so knowledge bases in different test schemas all see the vector type.
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector SCHEMA public")
         conn.execute(f"CREATE SCHEMA {schema}")
     separator = "&" if "?" in PG_URL else "?"
     url = f"{PG_URL}{separator}options={quote(f'-csearch_path={schema},public')}"
@@ -218,6 +220,16 @@ class TestSetRegistry:
         finally:
             other.close()
 
+    def test_postgres_knowledge_bases_in_other_schemas_do_not_share_the_build_lock(self, kb):
+        if isinstance(kb, SQLiteKBStore):
+            pytest.skip("PostgreSQL only")
+        other, cleanup = _postgres_kb()
+        try:
+            with kb.embedding_sets.build_lock() as first, other.embedding_sets.build_lock() as second:
+                assert (first, second) == (True, True)
+        finally:
+            cleanup()
+
     def test_drop_removes_vectors_statuses_and_table(self, kb):
         _seed(kb, legacy=0, bare=2)
         store = kb.embedding_sets
@@ -237,6 +249,7 @@ class TestChunks:
         _seed(kb, legacy=0, bare=3)
         store = kb.embedding_sets
         embedding_set = store.create_set(SMALL)
+        assert store.progress(embedding_set) == EmbeddingSetProgress(total=3, embedded=0, pending=3, failed=0)
         assert store.enqueue_missing_chunks(embedding_set) == 3
         assert store.enqueue_missing_chunks(embedding_set) == 0
         assert store.progress(embedding_set) == EmbeddingSetProgress(total=3, embedded=0, pending=3, failed=0)
@@ -334,6 +347,13 @@ class TestLegacyImport:
         imported = LegacyEmbeddingImporter(kb.embedding_sets, self._primary(kb)).run()
         assert imported.status is Status.BUILDING
         assert [c.chunk_id for c in kb.embedding_sets.pending_chunks(imported, 10, 3)] == ["c2"]
+
+    def test_zero_vectors_of_failed_embeddings_are_not_imported(self, kb):
+        _seed(kb, legacy=1)
+        kb.add_chunk("zero", "doc", "failed text", [0.0] * kb.embedding_sets.legacy_dimensions(), 9)
+        imported = LegacyEmbeddingImporter(kb.embedding_sets, self._primary(kb)).run()
+        assert imported.status is Status.BUILDING
+        assert [c.chunk_id for c in kb.embedding_sets.pending_chunks(imported, 10, 3)] == ["zero"]
 
     def test_runs_only_once(self, kb):
         _seed(kb, legacy=1)

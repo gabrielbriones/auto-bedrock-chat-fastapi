@@ -301,7 +301,8 @@ single column above until they become set-aware.
   PostgreSQL, triggers on SQLite). A vector computed for a chunk that was deleted or edited during the request is
   discarded.
 - **Migration**: the vectors of the original column are imported once into the set of `KB_EMBEDDING_MODEL`
-  (`LegacyEmbeddingImporter`); chunks without a vector stay `pending`. The column has no model name, so do not change
+  (`LegacyEmbeddingImporter`); chunks without a vector, or with the all-zero placeholder a failed embedding left, stay
+  `pending`. The column has no model name, so do not change
   `KB_EMBEDDING_MODEL` in the deployment that introduces embedding sets. The first synchronization records the import
   (done or declined), so dropping every set later never imports the column again.
 
@@ -309,7 +310,8 @@ single column above until they become set-aware.
 
 At startup (in the background: startup and chat never wait for it) and on `kb embedding-sets sync`, one runner
 migrates the original column, reconciles and builds. The runner holds a PostgreSQL advisory lock (on a connection of
-its own, outside the knowledge base's pool), so with several replicas only one builds and the others skip. On SQLite
+its own, outside the knowledge base's pool, and keyed by the knowledge base's schema), so with several replicas only one
+builds and the others skip. On SQLite
 the lock is a file next to the database (`<database>.build-lock`), shared by the app and the CLI.
 
 | Stored set vs configuration              | What happens                                                                         |

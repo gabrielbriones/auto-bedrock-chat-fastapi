@@ -68,6 +68,10 @@ class SQLiteEmbeddingSetStore(SqlEmbeddingSetStore):
     def _transaction(self) -> Iterator[sqlite3.Cursor]:
         with self._lock:
             cursor = self._conn.cursor()
+            # sqlite3 only begins at a data change; take the write lock first so the CLI and the app see reads and
+            # writes of one call as a unit.
+            if not self._conn.in_transaction:
+                cursor.execute("BEGIN IMMEDIATE")
             try:
                 yield cursor
             except BaseException:
@@ -128,7 +132,9 @@ class SQLiteEmbeddingSetStore(SqlEmbeddingSetStore):
         cursor.execute(f"DELETE FROM {table} WHERE chunk_id IN (SELECT chunk_id FROM {_LEGACY_TABLE})")
         cursor.execute(
             f"INSERT INTO {table} (chunk_id, embedding) "
-            f"SELECT v.chunk_id, v.embedding FROM {_LEGACY_TABLE} v JOIN chunks c ON c.id = v.chunk_id"
+            f"SELECT v.chunk_id, v.embedding FROM {_LEGACY_TABLE} v JOIN chunks c ON c.id = v.chunk_id "
+            # Ingestion stores an all-zero vector when embedding a chunk failed: leave those to be re-embedded.
+            "WHERE v.embedding != zeroblob(length(v.embedding))"
         )
 
 

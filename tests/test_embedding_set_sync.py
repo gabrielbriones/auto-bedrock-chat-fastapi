@@ -214,6 +214,21 @@ class TestReconciliation:
         EmbeddingSetReconciler(store, [SMALL]).apply()
         assert store.get_set(SMALL.ref).status is Status.BUILDING
 
+    def test_a_set_that_cannot_be_created_does_not_stop_the_others(self, kb, monkeypatch, caplog):
+        store = kb.embedding_sets
+        create = store.create_set
+
+        def create_set(profile, *args):
+            if profile.ref == SMALL.ref:
+                raise RuntimeError("too wide for this database")
+            return create(profile, *args)
+
+        monkeypatch.setattr(store, "create_set", create_set)
+        with caplog.at_level(logging.ERROR):
+            targets = EmbeddingSetReconciler(store, [SMALL, OTHER]).apply()
+        assert [str(target.embedding_set.ref) for target in targets] == ["local:other"]
+        assert "'local:small': create failed" in caplog.text
+
 
 # -- builds ---------------------------------------------------------------------------------------------------------
 
@@ -301,6 +316,22 @@ class TestBuild:
     async def test_an_empty_knowledge_base_is_ready(self, kb):
         built = await _builder(kb, ScriptedClient(SMALL)).build(kb.embedding_sets.create_set(SMALL))
         assert built.status is Status.READY
+
+    async def test_chunks_ingested_during_the_build_are_embedded_too(self, kb):
+        _seed(kb, 2)
+
+        class Ingesting(ScriptedClient):
+            async def _embed(self, texts, purpose):
+                if len(self.batches) == 0:
+                    kb.conn.execute(
+                        "INSERT INTO chunks (id, document_id, content, chunk_index) VALUES ('late', 'doc', 'late', 9)"
+                    )
+                    kb.conn.commit()
+                return await super()._embed(texts, purpose)
+
+        built = await _builder(kb, Ingesting(SMALL)).build(kb.embedding_sets.create_set(SMALL))
+        assert built.status is Status.READY
+        assert kb.embedding_sets.progress(built) == EmbeddingSetProgress(total=3, embedded=3, pending=0, failed=0)
 
 
 # -- service --------------------------------------------------------------------------------------------------------

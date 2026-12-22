@@ -81,10 +81,21 @@ class EmbeddingSetReconciler:
         return steps
 
     def apply(self, steps: Sequence[ReconciliationStep] | None = None) -> list[BuildTarget]:
-        """Carry out ``steps`` (default: :meth:`plan`) and return the sets to build, in order."""
+        """Carry out ``steps`` (default: :meth:`plan`) and return the sets to build, in order.
+
+        A step that fails (e.g. a set wider than the database can store) is logged and skipped: the other models
+        still build, and the model left without a ready set keeps the readiness check false.
+        """
         targets: list[BuildTarget] = []
         for step in self.plan() if steps is None else steps:
-            embedding_set = self._apply(step)
+            try:
+                embedding_set = self._apply(step)
+            except Exception:
+                ref = step.profile.ref if step.profile is not None else step.embedding_set.ref
+                logger.exception(
+                    "Embedding set '%s': %s failed; continuing with the other models", ref, step.action.value
+                )
+                continue
             if step.action.builds and step.profile is not None:
                 targets.append(BuildTarget(embedding_set, step.profile))
         return targets
