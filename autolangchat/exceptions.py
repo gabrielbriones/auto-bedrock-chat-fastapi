@@ -210,6 +210,30 @@ class KBDocumentNotFoundError(KBStoreError):
     pass
 
 
+class EmbeddingSetError(KBStoreError):
+    """Base exception for knowledge-base embedding-set operations."""
+
+    pass
+
+
+class EmbeddingSetNotFoundError(EmbeddingSetError):
+    """Raised when an embedding set cannot be located."""
+
+    pass
+
+
+class EmbeddingSetExistsError(EmbeddingSetError):
+    """Raised when creating an embedding set for a (provider, model) pair that already has one."""
+
+    pass
+
+
+class InvalidEmbeddingSetTransitionError(EmbeddingSetError):
+    """Raised when an embedding set's status change is not part of its lifecycle."""
+
+    pass
+
+
 # ---------------------------------------------------------------------------
 # Conversation store
 # ---------------------------------------------------------------------------

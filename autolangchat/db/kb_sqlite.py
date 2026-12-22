@@ -111,6 +111,12 @@ class SQLiteKBStore(BaseKBStore):
 
         self.conn.commit()
 
+    @functools.cached_property
+    def embedding_sets(self):
+        from .embedding_set_sqlite import SQLiteEmbeddingSetStore
+
+        return SQLiteEmbeddingSetStore(self.conn, self._lock)
+
     @_locked
     def add_document(
         self,
