@@ -4,6 +4,8 @@ import asyncio
 import logging
 import os
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Dict, List, Optional
 
 import yaml
@@ -400,6 +402,79 @@ def kb_clear(db_path: Optional[str] = None, confirm: bool = False) -> bool:
         return False
 
 
+# ---------------------------------------------------------------------------
+# Embedding sets (one per configured embedding model)
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def _embedding_set_service(config: Any = None) -> Iterator[Any]:
+    """The embedding-set service, on a KB store that is closed on exit."""
+    from ..config import load_config
+    from ..db import create_kb_store
+    from ..embeddings.service import EmbeddingSetService
+    from ..providers import require_configured_providers
+
+    config = config or load_config()
+    require_configured_providers()
+    kb_store = create_kb_store(config)
+    try:
+        yield EmbeddingSetService.from_config(config, kb_store)
+    finally:
+        kb_store.close()
+
+
+def kb_embedding_sets_status(config: Any = None) -> list[Any]:
+    """Log and return the report of every embedding set (status and chunk counts)."""
+    with _embedding_set_service(config) as service:
+        reports = service.reports()
+    for report in reports:
+        embedding_set, progress = report.embedding_set, report.progress
+        logger.info(
+            "%s%s: %s, %d dims, %d/%d embedded, %d pending, %d failed%s%s",
+            embedding_set.ref,
+            " (primary)" if report.primary else "",
+            embedding_set.status.value,
+            embedding_set.dimensions,
+            progress.embedded,
+            progress.total,
+            progress.pending,
+            progress.failed,
+            "" if report.configured else ", not configured",
+            f" - {embedding_set.error}" if embedding_set.error else "",
+        )
+    if not reports:
+        logger.info("No embedding sets yet: run `embedding-sets sync`")
+    return reports
+
+
+async def kb_embedding_sets_sync(config: Any = None) -> bool:
+    """Migrate, reconcile and build the embedding sets now (e.g. before a deploy); ``True`` when every set is ready."""
+    from ..embeddings.sets import EmbeddingSetStatus
+
+    with _embedding_set_service(config) as service:
+        built = await service.synchronize()
+    return built is not None and all(embedding_set.status is EmbeddingSetStatus.READY for embedding_set in built)
+
+
+def kb_embedding_sets_drop(model: str, force: bool = False, config: Any = None) -> bool:
+    """Delete the set of ``provider_id:model_id`` and its vectors (orphaned or failed sets unless ``force``)."""
+    from ..exceptions import EmbeddingSetError
+    from ..providers import ModelRef
+
+    provider_id, separator, model_id = model.partition(":")
+    if not separator or not provider_id or not model_id:
+        logger.error("Name the set as <provider_id>:<model_id>, e.g. bedrock:amazon.titan-embed-text-v1")
+        return False
+    with _embedding_set_service(config) as service:
+        try:
+            service.drop(ModelRef(provider_id, model_id), force=force)
+        except EmbeddingSetError as exc:
+            logger.error("Not dropped: %s", exc)
+            return False
+    return True
+
+
 # CLI entry point
 def main():
     """CLI entry point for KB commands"""
@@ -424,6 +499,11 @@ Examples:
 
   # Clear all KB data
   python -m autolangchat.commands.kb clear
+
+  # Embedding sets: status, pre-build before a deploy, delete an orphaned set
+  python -m autolangchat.commands.kb embedding-sets status
+  python -m autolangchat.commands.kb embedding-sets sync
+  python -m autolangchat.commands.kb embedding-sets drop bedrock:amazon.titan-embed-text-v1
         """,
     )
 
@@ -450,6 +530,15 @@ Examples:
     clear_parser.add_argument("--db", help="Path to vector database")
     clear_parser.add_argument("--yes", action="store_true", help="Skip confirmation")
 
+    # Embedding-set commands
+    sets_parser = subparsers.add_parser("embedding-sets", help="Manage the embedding sets (one per embedding model)")
+    sets_commands = sets_parser.add_subparsers(dest="sets_command", required=True)
+    sets_commands.add_parser("status", help="Show every set's status and chunk counts")
+    sets_commands.add_parser("sync", help="Migrate, reconcile and build the sets now (e.g. before a deploy)")
+    drop_parser = sets_commands.add_parser("drop", help="Delete a set and its vectors")
+    drop_parser.add_argument("model", help="The set's <provider_id>:<model_id>")
+    drop_parser.add_argument("--force", action="store_true", help="Also delete a ready, degraded or building set")
+
     args = parser.parse_args()
 
     if not args.command:
@@ -470,6 +559,16 @@ Examples:
 
     elif args.command == "clear":
         success = kb_clear(db_path=args.db, confirm=args.yes)
+        sys.exit(0 if success else 1)
+
+    elif args.command == "embedding-sets":
+        if args.sets_command == "status":
+            kb_embedding_sets_status()
+            success = True
+        elif args.sets_command == "sync":
+            success = asyncio.run(kb_embedding_sets_sync())
+        else:
+            success = kb_embedding_sets_drop(args.model, force=args.force)
         sys.exit(0 if success else 1)
 
 

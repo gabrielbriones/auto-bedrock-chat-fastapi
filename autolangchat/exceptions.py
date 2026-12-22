@@ -63,6 +63,24 @@ class ContextWindowExceededError(LLMClientError):
     pass
 
 
+class EmbeddingError(LLMClientError):
+    """An embeddings request failed; the message is safe to log (no credentials).
+
+    ``retryable`` is ``False`` when the provider rejected the request for good (bad key, invalid input).
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class EmbeddingDimensionError(EmbeddingError):
+    """A model returned vectors whose width differs from its embedding profile's ``dimensions``."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False)
+
+
 class ModelError(AutoLangChatError):
     """Raised when there's an issue with AI model operations"""
 
@@ -181,6 +199,42 @@ class KBStoreError(AutoLangChatError):
 
 class KBDocumentNotFoundError(KBStoreError):
     """Raised when a KB document cannot be located by id."""
+
+    pass
+
+
+class EmbeddingSetError(KBStoreError):
+    """Base exception for knowledge-base embedding-set operations."""
+
+    pass
+
+
+class EmbeddingSetNotFoundError(EmbeddingSetError):
+    """Raised when an embedding set cannot be located."""
+
+    pass
+
+
+class EmbeddingSetExistsError(EmbeddingSetError):
+    """Raised when creating an embedding set for a (provider, model) pair that already has one."""
+
+    pass
+
+
+class InvalidEmbeddingSetTransitionError(EmbeddingSetError):
+    """Raised when an embedding set's status change is not part of its lifecycle."""
+
+    pass
+
+
+class EmbeddingSetBusyError(EmbeddingSetError):
+    """Raised when an embedding-set change needs the build lock that a running build holds."""
+
+    pass
+
+
+class EmbeddingSetInUseError(EmbeddingSetError):
+    """Raised when dropping an embedding set that is configured or searchable, without forcing it."""
 
     pass
 

@@ -1542,6 +1542,29 @@ class ChatConfig(BaseSettings):
         description="Model ID for generating embeddings",
     )
 
+    kb_embedding_sets_enabled: bool = Field(
+        default=False,
+        alias="AUTOCHAT_KB_EMBEDDING_SETS_ENABLED",
+        description=(
+            "Keep one knowledge-base embedding set per configured embedding model: at startup, migrate the existing "
+            "embeddings, reconcile the sets with the configuration and build the missing ones in the background."
+        ),
+    )
+
+    kb_embedding_build_max_attempts: int = Field(
+        default=3,
+        alias="AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS",
+        ge=1,
+        description="Passes over a failing chunk per embedding-set build before it is left failed (set degraded).",
+    )
+
+    kb_embedding_build_progress_interval: float = Field(
+        default=30.0,
+        alias="AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL",
+        gt=0,
+        description="Seconds between progress log lines of an embedding-set build.",
+    )
+
     kb_chunk_size: int = Field(
         default=512,
         alias="KB_CHUNK_SIZE",
@@ -1999,9 +2022,8 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             self._invocable_by_provider[provider_id] = model_ids
 
     def embeddings_available(self) -> bool:
-        """Whether the provider of ``kb_embedding_model`` can serve embeddings (the knowledge base needs them)."""
-        provider, _ref = get_provider_registry(self).provider_for(self.kb_embedding_model)
-        return bool(provider.supports_embeddings)
+        """Whether the provider of ``kb_embedding_model`` can embed with it (the knowledge base needs that)."""
+        return get_provider_registry(self).embedding_profile(self.kb_embedding_model) is not None
 
     def get_available_models(self) -> List[str]:
         """Model IDs to offer in the settings sidebar's model_id dropdown.

@@ -141,7 +141,7 @@ docs = crawler.load_local_files(
 
 ## EmbeddingPipeline
 
-Chunks documents and generates vector embeddings via AWS Bedrock Titan. `KB_EMBEDDING_MODEL` is a model reference (`provider_id:model_id`; a bare id belongs to the default provider), and with `ENABLE_RAG=true` startup fails unless its provider supports embeddings (only `bedrock` today) — see [Configuration](configuration.md#llm-providers).
+Chunks documents and generates vector embeddings. `KB_EMBEDDING_MODEL` is a model reference (`provider_id:model_id`; a bare id belongs to the default provider), and with `ENABLE_RAG=true` startup fails unless its provider supports embeddings and has an embedding profile for it (Bedrock and OpenAI models ship one; others are declared under `embedding_models`) — see [Configuration](configuration.md#embedding-models).
 
 ```python
 from autolangchat.rag.embedding_pipeline import EmbeddingPipeline, TextChunker
@@ -164,13 +164,17 @@ pipeline = EmbeddingPipeline(
 await pipeline.process_documents(documents)
 ```
 
-**Supported embedding models:**
+**Packaged embedding models** (any other model is declared under the provider's `embedding_models`):
 
-| Model                          | Dimensions     |
-| ------------------------------ | -------------- |
-| `amazon.titan-embed-text-v1`   | 1536 (default) |
-| `amazon.titan-embed-text-v2:0` | Configurable   |
-| `cohere.embed-english-v3`      | 1024           |
+| Provider type | Model                          | Dimensions                    |
+| ------------- | ------------------------------ | ----------------------------- |
+| `bedrock`     | `amazon.titan-embed-text-v1`   | 1536 (default)                |
+| `bedrock`     | `amazon.titan-embed-text-v2:0` | 1024 (configurable: 256, 512) |
+| `bedrock`     | `cohere.embed-english-v3`      | 1024                          |
+| `bedrock`     | `cohere.embed-multilingual-v3` | 1024                          |
+| `openai`      | `text-embedding-3-small`       | 1536 (configurable)           |
+| `openai`      | `text-embedding-3-large`       | 3072 (configurable)           |
+| `openai`      | `text-embedding-ada-002`       | 1536                          |
 
 ---
 
@@ -272,6 +276,68 @@ db = create_kb_store(config)
 | `chunks`     | Text chunks with position info                          | Same columns + `content_tsv` generated column   |
 | `vec_chunks` | Vector embeddings (virtual table via `sqlite-vec`)      | `embedding vector(N)` column on `chunks` table  |
 | Indexes      | `sqlite-vec` cosine index, FTS5                         | HNSW (`vector_cosine_ops`), GIN (`content_tsv`) |
+
+### Embedding sets
+
+Vectors are only comparable with vectors of the same model, so the knowledge base keeps one **embedding set** per
+configured `(provider id, embedding model)` pair, each with its own vectors, width and status. With
+`AUTOCHAT_KB_EMBEDDING_SETS_ENABLED=true` the sets are synchronized at startup; ingestion and search still use the
+single column above until they become set-aware.
+
+| Table                  | Content                                                                                               |
+| ---------------------- | ----------------------------------------------------------------------------------------------------- |
+| `embedding_sets`       | One row per set: provider id, model id, dimensions, status, error                                     |
+| `embedding_set_chunks` | Each chunk's status in each set (`pending`, `embedded`, `failed` with an attempt count and the error) |
+| `kb_vectors_<set id>`  | The set's vectors: a `vector(N)` table with an HNSW index (PostgreSQL), a `vec0` table (SQLite)       |
+
+- **One table per set**, because a vector column has a fixed width. Set ids are never reused, so neither are table
+  names. PostgreSQL indexes up to 2000 dimensions as `vector` and up to 4000 as `halfvec` (an expression index);
+  wider sets are searched without an index (a warning is logged).
+- **Status lifecycle**: `building` → `ready` | `degraded` | `failed` | `orphaned`; only `ready` and `degraded` (some
+  chunks failed and wait for a retry) sets are searchable. A set whose model left the configuration is `orphaned`: kept,
+  never searched, deleted only explicitly, and rebuilt if its model comes back.
+- **Deleting or editing a document** removes its chunks' vectors and statuses from every set (foreign keys on
+  PostgreSQL, triggers on SQLite).
+- **Migration**: the vectors of the original column are imported once into the set of `KB_EMBEDDING_MODEL`
+  (`LegacyEmbeddingImporter`); chunks without a vector stay `pending`. The column has no model name, so do not change
+  `KB_EMBEDDING_MODEL` in the deployment that introduces embedding sets.
+
+#### Synchronization
+
+At startup (in the background: startup and chat never wait for it) and on `kb embedding-sets sync`, one runner
+migrates the original column, reconciles and builds. The runner holds a PostgreSQL advisory lock, so with several
+replicas only one builds and the others skip; a SQLite knowledge base is served by a single process.
+
+| Stored set vs configuration | What happens                                                                         |
+| --------------------------- | ------------------------------------------------------------------------------------ |
+| no set for a model          | a set is created and built                                                           |
+| configured, same width      | caught up: chunks it does not hold yet are embedded (a `ready` set stays searchable) |
+| configured, `failed`        | rebuilt                                                                              |
+| `orphaned`, configured      | revived: rebuilt, keeping the vectors it still holds                                 |
+| no longer configured        | `orphaned` and kept; only `drop` deletes it                                          |
+| configured, other width     | `failed` with an error: drop it to rebuild it                                        |
+
+A build embeds pending chunks `batch_size` at a time (one request per batch, throttled by the model's
+`max_batches_per_minute`), retries throttling, timeouts and server errors with exponential backoff, and retries a
+failing batch chunk by chunk so one bad chunk does not fail its neighbours. A failed chunk gets
+`AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS` passes per build. Progress is stored per chunk, so a restart resumes the
+build. The outcome is `ready` (every chunk embedded), `degraded` (some failed; the next build retries them) or
+`failed` (nothing could be embedded, or a configuration error such as a wrong `dimensions`). Five failed batches in a
+row (the provider is down) stop the build early. Progress is logged every
+`AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL` seconds (embedded/total, failures, ETA).
+
+**Admin API.** `GET {chat}/admin/kb/embedding-sets` lists every set: status, error, whether it is searchable,
+configured and the primary (`KB_EMBEDDING_MODEL`) one, chunk counts, and the live progress (`build`) of the set being
+built. `DELETE {chat}/admin/kb/embedding-sets/{provider_id}/{model_id}` deletes an `orphaned` or `failed` set and its
+vectors (`?force=true` for any other); it answers `409` while a build runs.
+
+**CLI.** Pre-build sets before a deploy, check them, or delete one:
+
+```bash
+python -m autolangchat.commands.kb embedding-sets sync     # exit code 0 when every set is ready
+python -m autolangchat.commands.kb embedding-sets status
+python -m autolangchat.commands.kb embedding-sets drop local:e5-large-v2 [--force]
+```
 
 ---
 

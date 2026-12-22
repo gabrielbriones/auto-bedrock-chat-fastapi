@@ -38,6 +38,8 @@ def _make_plugin(**overrides) -> AutoLangChatPlugin:
     plugin._started = False
     plugin._startup_lock = asyncio.Lock()
     plugin._credibility_decay_task = None
+    plugin._embedding_sets = None
+    plugin._embedding_sets_task = None
     plugin._kb_store = None
     plugin._kb_needs_population = False
     plugin._feedback_store = None

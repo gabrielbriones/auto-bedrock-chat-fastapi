@@ -84,12 +84,17 @@ class BedrockEmbeddingClient:
         self,
         text: str,
         model_id: str = "amazon.titan-embed-text-v1",
+        *,
+        dimensions: int | None = None,
+        input_type: str = "search_document",
     ) -> List[float]:
         """Generate an embedding vector for a single text.
 
         Args:
             text: Input text to embed.
             model_id: Bedrock embedding model identifier.
+            dimensions: Output width to request (Titan Text Embeddings v2 only; ignored by other models).
+            input_type: Cohere's ``input_type`` (``search_document`` or ``search_query``).
 
         Returns:
             Embedding as a list of floats.
@@ -98,16 +103,20 @@ class BedrockEmbeddingClient:
             BedrockClientError: If the API call fails or returns no embedding.
         """
         try:
-            if model_id.startswith("amazon.titan-embed"):
+            if model_id.startswith("amazon.titan-embed-text-v2") and dimensions:
+                body = json.dumps({"inputText": text, "dimensions": dimensions})
+            elif model_id.startswith("amazon.titan-embed"):
                 body = json.dumps({"inputText": text})
             elif model_id.startswith("cohere.embed"):
-                body = json.dumps({"texts": [text], "input_type": "search_document"})
+                body = json.dumps({"texts": [text], "input_type": input_type})
             else:
                 raise BedrockClientError(f"Unsupported embedding model: {model_id}")
 
             await self._handle_rate_limiting()
 
-            response = self._client.invoke_model(
+            # boto3 is blocking: run it off the event loop so embedding never stalls chat.
+            response = await asyncio.to_thread(
+                self._client.invoke_model,
                 modelId=model_id,
                 body=body,
                 contentType="application/json",

@@ -84,6 +84,7 @@ file change.
 | `fallback_model`                                                  | all                           | no              | Model retried when the primary fails (replaces `AUTOCHAT_FALLBACK_MODEL`)                                                                                                                                                                      |
 | `available_models`                                                | all                           | no              | Models offered in the settings sidebar (replaces `AUTOCHAT_AVAILABLE_MODELS`); empty = the provider's full catalog                                                                                                                             |
 | `local_inference`                                                 | all                           | no              | `true` for a provider running on our own hardware (default `false`): the chat UI shows no cost for its answers and its models always run with the default settings (session overrides other than the model are ignored on its turns)          |
+| `embedding_models`                                                | all                           | no              | Embedding models of the provider and their settings (dimensions, batch size, prefixes); see [Embedding models](#embedding-models)                                                                                                              |
 | `region`                                                          | `bedrock`                     | yes             | AWS region of the Bedrock endpoint (replaces `AWS_REGION`)                                                                                                                                                                                     |
 | `default_region`                                                  | `bedrock`                     | no              | Inference-profile prefix (`us`, `eu`, `au`, `jp`, `global`) applied to bare model ids (replaces `AUTOCHAT_DEFAULT_REGION`)                                                                                                                     |
 | `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token` | `bedrock`                     | no              | `env:<VAR>` references (never the keys themselves) to AWS keys held in variables not named `AWS_*`; the key and secret go together, the token is optional                                                                                      |
@@ -166,7 +167,9 @@ How these providers behave:
 - **Errors never leak secrets.** The API key, bearer tokens and the proxy URL are removed from error messages, logs,
   `/chat/health` and `repr`. An unreachable backend or a rejected key is reported at call time and in `/chat/health`;
   startup only checks configuration and the optional dependency.
-- **Not supported.** Embeddings (`KB_EMBEDDING_MODEL` must belong to a Bedrock provider).
+- **Embeddings.** Through `POST {base_url}/embeddings`, for the models in the entry's
+  [`embedding_models`](#embedding-models) (for `openai`, also the packaged `text-embedding-3-small`,
+  `text-embedding-3-large` and `text-embedding-ada-002`).
 - **Discovery.** With `discovery: true`, the ids from `GET {base_url}/models` filter the offered models of that provider;
   an empty intersection or any failure leaves the declared list (the whole catalog for `openai`). Ids the backend serves
   that are not in the catalog are never added.
@@ -247,11 +250,46 @@ RAG enabled with an embeddings provider that has none (below). Error messages na
 still apply on top. Bare model ids belong to the default provider.
 
 > **Knowledge base embeddings.** `KB_EMBEDDING_MODEL` is a [model reference](#model-references). With `ENABLE_RAG=true`
-> its provider must support embeddings (only `bedrock` today), otherwise startup fails. A bare id belongs to the default
-> provider, so when the default is not Bedrock write `KB_EMBEDDING_MODEL=<bedrock provider id>:amazon.titan-embed-text-v2:0`.
+> its provider must support embeddings and have an [embedding profile](#embedding-models) for it, otherwise startup
+> fails. A bare id belongs to the default provider, so when the default is not Bedrock write
+> `KB_EMBEDDING_MODEL=<bedrock provider id>:amazon.titan-embed-text-v2:0` (or a model of an OpenAI-style provider).
 > The embedding client is only built when RAG is enabled, or when a session/message `enable_rag` override could enable it
 > and the embeddings provider supports it; otherwise that override is rejected. A deployment without a knowledge base
-> therefore needs no Bedrock entry.
+> therefore needs no embeddings provider.
+
+#### Embedding models
+
+Vectors of different embedding models are not comparable, so each embedding model is described by an **embedding
+profile**: the vector width and how to call it. Bedrock (`amazon.titan-embed-text-v1`, `amazon.titan-embed-text-v2:0`,
+`cohere.embed-english-v3`, `cohere.embed-multilingual-v3`) and `openai` (`text-embedding-3-small`,
+`text-embedding-3-large`, `text-embedding-ada-002`) ship profiles; any entry can add models or override fields of a
+packaged one under `embedding_models`. `openai_compatible` has no packaged profiles.
+
+```yaml
+- id: gateway
+  type: openai_compatible
+  # ...
+  embedding_models:
+    - id: e5-large-v2
+      dimensions: 1024 # required unless the provider type ships a profile for the id
+      batch_size: 64 # texts per request (Bedrock: concurrent single-text requests); default 16, Bedrock 25
+      max_input_tokens: 512 # longer texts are clipped (about 3 characters per token)
+      max_batches_per_minute: 120 # throttles embedding-set builds (default: no limit); queries are never throttled
+      query_prefix: "query: " # prepended to search queries, for models trained with prefixes (E5, BGE, nomic)
+      document_prefix: "passage: " # prepended to knowledge-base chunks
+- id: openai
+  type: openai
+  # ...
+  embedding_models:
+    - id: text-embedding-3-large
+      dimensions: 1024 # overrides only this field; the packaged profile sends it with each request
+```
+
+`request_dimensions: true` sends `dimensions` with each request, for models whose output width is configurable (set on
+the packaged Titan v2 and `text-embedding-3-*` profiles). A vector whose width differs from the profile fails the
+request. Cohere models get `input_type` `search_query` or `search_document` automatically. Every model declared under
+`embedding_models`, plus `KB_EMBEDDING_MODEL`, is a configured knowledge-base embedding model (one embedding set each;
+see [RAG](rag-feature)).
 
 #### Migrating from `AWS_*` and the global model variables (breaking change)
 
@@ -684,19 +722,19 @@ If none of the above match, the tool call executes unauthenticated (unless `AUTO
 
 ### Knowledge Base / RAG
 
-| Env Variable              | Default                      | Description                                                                                                     |
-| ------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `ENABLE_RAG`              | `false`                      | Enable Retrieval-Augmented Generation with knowledge base                                                       |
-| `KB_SOURCES_CONFIG`       | `kb_sources.yaml`            | Path to YAML file defining KB content sources                                                                   |
-| `KB_POPULATE_ON_STARTUP`  | `false`                      | Auto-populate KB on startup (dev only)                                                                          |
-| `KB_ALLOW_EMPTY`          | `false`                      | Allow app to start with empty KB                                                                                |
-| `KB_EMBEDDING_MODEL`      | `amazon.titan-embed-text-v1` | Embedding model reference (`provider_id:model_id`); its provider must support embeddings (Bedrock only for now) |
-| `KB_CHUNK_SIZE`           | `512`                        | Token size for text chunks                                                                                      |
-| `KB_CHUNK_OVERLAP`        | `100`                        | Token overlap between chunks                                                                                    |
-| `KB_TOP_K_RESULTS`        | `5`                          | Number of top chunks to retrieve per query                                                                      |
-| `KB_SIMILARITY_THRESHOLD` | `0.3`                        | Minimum similarity score for results                                                                            |
-| `KB_SEMANTIC_WEIGHT`      | `0.7`                        | Weight for semantic (embedding) score in hybrid search                                                          |
-| `KB_KEYWORD_WEIGHT`       | `0.3`                        | Weight for keyword (FTS) score in hybrid search                                                                 |
+| Env Variable              | Default                      | Description                                                                                                                 |
+| ------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| `ENABLE_RAG`              | `false`                      | Enable Retrieval-Augmented Generation with knowledge base                                                                   |
+| `KB_SOURCES_CONFIG`       | `kb_sources.yaml`            | Path to YAML file defining KB content sources                                                                               |
+| `KB_POPULATE_ON_STARTUP`  | `false`                      | Auto-populate KB on startup (dev only)                                                                                      |
+| `KB_ALLOW_EMPTY`          | `false`                      | Allow app to start with empty KB                                                                                            |
+| `KB_EMBEDDING_MODEL`      | `amazon.titan-embed-text-v1` | Embedding model reference (`provider_id:model_id`); its provider must have an [embedding profile](#embedding-models) for it |
+| `KB_CHUNK_SIZE`           | `512`                        | Token size for text chunks                                                                                                  |
+| `KB_CHUNK_OVERLAP`        | `100`                        | Token overlap between chunks                                                                                                |
+| `KB_TOP_K_RESULTS`        | `5`                          | Number of top chunks to retrieve per query                                                                                  |
+| `KB_SIMILARITY_THRESHOLD` | `0.3`                        | Minimum similarity score for results                                                                                        |
+| `KB_SEMANTIC_WEIGHT`      | `0.7`                        | Weight for semantic (embedding) score in hybrid search                                                                      |
+| `KB_KEYWORD_WEIGHT`       | `0.3`                        | Weight for keyword (FTS) score in hybrid search                                                                             |
 
 ### KB Storage Backend
 
@@ -707,6 +745,16 @@ If none of the above match, the tool call executes unauthenticated (unless `AUTO
 | `AUTOCHAT_KB_POSTGRES_URL`         | _(none)_                 | PostgreSQL connection URL (pgvector backend only) |
 | `AUTOCHAT_KB_POSTGRES_POOL_SIZE`   | `5`                      | Connection pool size for PostgreSQL               |
 | `AUTOCHAT_KB_EMBEDDING_DIMENSIONS` | `1536`                   | Embedding vector dimensions (must match model)    |
+
+### KB Embedding Sets
+
+| Env Variable                                    | Default | Description                                                                           |
+| ----------------------------------------------- | ------- | ------------------------------------------------------------------------------------- |
+| `AUTOCHAT_KB_EMBEDDING_SETS_ENABLED`            | `false` | Synchronize the embedding sets (one per embedding model) in the background at startup |
+| `AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS`      | `3`     | Passes over a failing chunk per build before it is left failed (set `degraded`)       |
+| `AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL` | `30`    | Seconds between build progress log lines                                              |
+
+> See [RAG Feature](rag-feature#embedding-sets) for the lifecycle, the admin API and the `kb embedding-sets` CLI.
 
 > See [RAG Feature](rag-feature) for storage backend details, Docker Compose setup, and production recommendations.
 

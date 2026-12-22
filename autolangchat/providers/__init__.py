@@ -7,6 +7,7 @@ the registry, so importing this package never pulls in ``autolangchat.config``.
 from .base import (
     BaseModelProvider,
     ChatModelParams,
+    EmbeddingModelProfile,
     ModelCapabilities,
     ModelPricing,
     ModelProfile,
@@ -43,6 +44,7 @@ __all__ = [
     "BEDROCK_PROVIDER_ID",
     "BaseModelProvider",
     "ChatModelParams",
+    "EmbeddingModelProfile",
     "ModelCapabilities",
     "ModelPricing",
     "ModelProfile",

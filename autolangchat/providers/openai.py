@@ -26,7 +26,7 @@ import re
 import ssl
 import threading
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,17 +34,20 @@ from urllib.parse import urlsplit
 import httpx
 from pydantic import Field, SecretStr
 
+from ..embeddings.client import EmbeddingClient, EmbeddingPurpose
 from ..exceptions import ConfigurationError, LLMClientError, ProviderCallError
 from .base import (
     CONTEXT_OVERFLOW_PHRASES,
     OPENAI_CONTEXT_OVERFLOW_PHRASES,
     BaseModelProvider,
     ChatModelParams,
+    EmbeddingModelProfile,
     ModelProfile,
     ModelRef,
     ProviderConfig,
     ResponseInfo,
     bind_tools,
+    require_embedding_profile,
 )
 from .credentials import resolve_credential
 from .openai_profiles import FAMILY, openai_catalog
@@ -234,10 +237,35 @@ def _redacting_chat_class() -> type:
     return RedactingChatOpenAI
 
 
+class OpenAIEmbeddings(EmbeddingClient):
+    """Embeddings through the ``/embeddings`` endpoint of the OpenAI API or an OpenAI-compatible gateway.
+
+    ``client`` is an ``openai.AsyncOpenAI``; ``redact`` turns its errors into text without credentials.
+    """
+
+    def __init__(self, client: Any, profile: EmbeddingModelProfile, redact: Callable[[BaseException], str]):
+        super().__init__(profile)
+        self._client = client
+        self._redact = redact
+
+    async def _embed(self, texts: list[str], purpose: EmbeddingPurpose) -> list[list[float]]:
+        extra = {"dimensions": self.dimensions} if self.profile.request_dimensions else {}
+        response = await self._client.embeddings.create(model=self.model_id, input=texts, **extra)
+        return [item.embedding for item in sorted(response.data, key=lambda item: item.index)]
+
+    def _describe_error(self, exc: BaseException) -> str:
+        return self._redact(exc)
+
+    def _is_retryable(self, exc: BaseException) -> bool:
+        """Connection errors, timeouts, throttling and server errors; not a rejected key or request."""
+        status = getattr(exc, "status_code", None)
+        return not isinstance(status, int) or status in (408, 409, 429) or status >= 500
+
+
 class OpenAIProvider(BaseModelProvider):
     """``openai`` / ``openai_compatible`` provider; ``settings`` (a ``ChatConfig``) is not needed."""
 
-    supports_embeddings = False
+    supports_embeddings = True
 
     def __init__(self, config: ProviderConfig, settings: Any = None):
         super().__init__(config)
@@ -361,6 +389,30 @@ class OpenAIProvider(BaseModelProvider):
             api_key=self._api_key, error_redactor=self.redact_error, **self._http_clients(), **kwargs
         )
         return bind_tools(llm, ref.model_id, tools, self.capabilities(ref).tool_calling, logger)
+
+    # -- embeddings ---------------------------------------------------------------------------------------------
+
+    def build_embeddings(self, ref: ModelRef) -> EmbeddingClient:
+        return OpenAIEmbeddings(self._async_sdk_client(), require_embedding_profile(self, ref), self.redact_error)
+
+    def _async_sdk_client(self) -> Any:
+        """An ``openai.AsyncOpenAI`` with the same endpoint, key, headers, TLS and proxy settings as the chat models."""
+        from openai import AsyncOpenAI
+
+        config = self._config
+        kwargs: dict[str, Any] = {"api_key": self._api_key.get_secret_value(), "base_url": self._base_url}
+        if config.organization:
+            kwargs["organization"] = config.organization
+        if config.headers:
+            kwargs["default_headers"] = dict(config.headers)
+        if config.timeout is not None:
+            kwargs["timeout"] = config.timeout
+        if config.max_retries is not None:
+            kwargs["max_retries"] = config.max_retries
+        clients = self._http_clients()
+        if clients:
+            kwargs["http_client"] = clients["http_async_client"]
+        return AsyncOpenAI(**kwargs)
 
     # -- catalog ------------------------------------------------------------------------------------------------
 

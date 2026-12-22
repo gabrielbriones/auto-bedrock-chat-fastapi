@@ -66,6 +66,9 @@ class FakeOpenAIServer:
         self.models: list[str] = ["llama"]
         self.models_failure: Failure | None = None
         self.require_key: str | None = None
+        # /v1/embeddings: vector width when the request names none, and an optional failure for every request.
+        self.embedding_width = 4
+        self.embeddings_failure: Failure | None = None
         self._rules: list[_Rule] = []
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -88,6 +91,9 @@ class FakeOpenAIServer:
 
     def responses_requests(self) -> list[dict[str, Any]]:
         return [request for request in self.requests if request["path"].endswith("/responses")]
+
+    def embedding_requests(self) -> list[dict[str, Any]]:
+        return [request for request in self.requests if request["path"].endswith("/embeddings")]
 
     def _next(self, model: str) -> Reply | Failure:
         for rule in self._rules:
@@ -183,6 +189,25 @@ class FakeOpenAIServer:
             if body.get("stream"):
                 return StreamingResponse(_response_stream(body, step), media_type="text/event-stream")
             return _response(body, step)
+
+        @app.post("/v1/embeddings")
+        async def embeddings(request: Request):
+            """Vector ``i`` of a request is ``[i + 1, 0, 0, ...]``, ``dimensions`` (or ``embedding_width``) wide."""
+            body = await request.json()
+            self._record(request, body)
+            denied = self._unauthorized(request)
+            if denied is not None:
+                return denied
+            if self.embeddings_failure is not None:
+                return _error(self.embeddings_failure)
+            texts = body["input"] if isinstance(body["input"], list) else [body["input"]]
+            width = body.get("dimensions") or self.embedding_width
+            data = [
+                {"object": "embedding", "index": i, "embedding": [float(i + 1)] + [0.0] * (width - 1)}
+                for i in range(len(texts))
+            ]
+            usage = {"prompt_tokens": len(texts), "total_tokens": len(texts)}
+            return {"object": "list", "data": data, "model": body["model"], "usage": usage}
 
         return app
 

@@ -44,7 +44,7 @@ def _make_config(tmp_path, sources):
         kb_sources_config=str(config_path),
         kb_database_path=str(db_path),
         kb_storage_type="sqlite",
-        kb_embedding_model="fake-model",
+        kb_embedding_model="amazon.titan-embed-text-v1",
         kb_chunk_size=512,
         kb_chunk_overlap=100,
     )
