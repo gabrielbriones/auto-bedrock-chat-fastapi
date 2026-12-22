@@ -20,6 +20,7 @@ configuration is ``orphaned``: kept, never searched, deleted only by an explicit
 from __future__ import annotations
 
 import dataclasses
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
@@ -64,6 +65,18 @@ class ChunkEmbeddingStatus(str, Enum):
     FAILED = "failed"
 
 
+def profile_fingerprint(profile: EmbeddingModelProfile) -> str:
+    """The profile settings besides model and width that change a document's vector; a set is built with one."""
+    return json.dumps(
+        {
+            "document_prefix": profile.document_prefix,
+            "max_input_tokens": profile.max_input_tokens,
+            "request_dimensions": profile.request_dimensions,
+        },
+        sort_keys=True,
+    )
+
+
 @dataclass(frozen=True)
 class EmbeddingSet:
     """One embedding set as stored; change its status with :meth:`transition_to` (through the store)."""
@@ -75,14 +88,19 @@ class EmbeddingSet:
     error: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    fingerprint: str = ""
 
     @property
     def searchable(self) -> bool:
         return self.status.searchable
 
     def matches(self, profile: EmbeddingModelProfile) -> bool:
-        """Whether vectors embedded with ``profile`` belong in this set (same model and width)."""
-        return profile.ref == self.ref and profile.dimensions == self.dimensions
+        """Whether vectors embedded with ``profile`` belong in this set (same model, width and preprocessing)."""
+        return (
+            profile.ref == self.ref
+            and profile.dimensions == self.dimensions
+            and profile_fingerprint(profile) == self.fingerprint
+        )
 
     def transition_to(self, status: EmbeddingSetStatus, error: str | None = None) -> EmbeddingSet:
         """This set in ``status``; ``error`` describes a ``failed`` or ``degraded`` set and is cleared otherwise."""

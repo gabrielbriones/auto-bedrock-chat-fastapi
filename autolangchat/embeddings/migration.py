@@ -17,7 +17,8 @@ class LegacyEmbeddingImporter:
     The original column carries no model name, so the importer assumes ``profile`` (``KB_EMBEDDING_MODEL``) produced
     it: do not change that model in the deployment that introduces embedding sets. Only the width is checked.
 
-    It runs once: while no set exists, or to finish an import interrupted after its set was created (nothing in it
+    It runs once, recorded in the store apart from the sets (so dropping every set never re-runs it): on the first
+    synchronization while no set exists, or to finish an import interrupted after its set was created (nothing in it
     embedded yet). Chunks without an original vector stay pending, and the set stays ``building`` until a build
     embeds them; otherwise the set is ``ready`` right away.
     """
@@ -28,7 +29,10 @@ class LegacyEmbeddingImporter:
 
     def run(self) -> EmbeddingSet | None:
         """The set the vectors went into, or ``None`` when there was nothing to import."""
+        if self._store.legacy_import_settled():
+            return None
         if not self._applies():
+            self._store.settle_legacy_import(None)
             return None
         legacy = self._store.legacy_dimensions()
         if legacy != self._profile.dimensions:
@@ -39,10 +43,12 @@ class LegacyEmbeddingImporter:
                 self._profile.ref,
                 self._profile.dimensions,
             )
+            self._store.settle_legacy_import(None)
             return None
         embedding_set = self._store.get_set(self._profile.ref) or self._store.create_set(self._profile)
         imported = self._store.import_legacy_vectors(embedding_set)
         self._store.enqueue_missing_chunks(embedding_set)
+        self._store.settle_legacy_import(embedding_set.ref)
         progress = self._store.progress(embedding_set)
         logger.info(
             "Imported %d existing embedding(s) into the set of '%s'; %d chunk(s) left to embed",

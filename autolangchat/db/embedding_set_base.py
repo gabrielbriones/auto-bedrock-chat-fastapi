@@ -11,7 +11,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 
-from ..embeddings.sets import ChunkText, EmbeddingSet, EmbeddingSetProgress, EmbeddingSetStatus
+from ..embeddings.sets import ChunkText, EmbeddingSet, EmbeddingSetProgress, EmbeddingSetStatus, profile_fingerprint
 from ..exceptions import (
     EmbeddingDimensionError,
     EmbeddingSetError,
@@ -52,7 +52,7 @@ class BaseEmbeddingSetStore(ABC):
         """A new, empty set for ``profile``'s model; at most one set exists per model."""
         if self.get_set(profile.ref) is not None:
             raise EmbeddingSetExistsError(f"An embedding set for '{profile.ref}' already exists")
-        return self._create_set(profile.ref, profile.dimensions, status)
+        return self._create_set(profile.ref, profile.dimensions, profile_fingerprint(profile), status)
 
     def update_status(
         self, embedding_set: EmbeddingSet, status: EmbeddingSetStatus, error: str | None = None
@@ -68,8 +68,17 @@ class BaseEmbeddingSetStore(ABC):
 
     # -- chunks ---------------------------------------------------------------------------------------------------
 
-    def store_vectors(self, embedding_set: EmbeddingSet, vectors: Mapping[str, Sequence[float]]) -> None:
-        """Save the vectors of chunks (by chunk id) and mark those chunks embedded, in one transaction."""
+    def store_vectors(
+        self,
+        embedding_set: EmbeddingSet,
+        vectors: Mapping[str, Sequence[float]],
+        contents: Mapping[str, str] | None = None,
+    ) -> None:
+        """Save the vectors of chunks (by chunk id) and mark those chunks embedded, in one transaction.
+
+        With ``contents`` (the embedded text by chunk id), a vector whose chunk was deleted or changed since is
+        discarded.
+        """
         for chunk_id, vector in vectors.items():
             if len(vector) != embedding_set.dimensions:
                 raise EmbeddingDimensionError(
@@ -77,12 +86,21 @@ class BaseEmbeddingSetStore(ABC):
                     f"set '{embedding_set.ref}' holds {embedding_set.dimensions}-dimensional vectors"
                 )
         if vectors:
-            self._store_vectors(embedding_set, vectors)
+            self._store_vectors(embedding_set, vectors, contents)
 
-    def mark_failed(self, embedding_set: EmbeddingSet, chunk_ids: Sequence[str], error: str) -> None:
-        """Record a failed attempt for each chunk; :meth:`pending_chunks` retries it until ``max_attempts``."""
+    def mark_failed(
+        self,
+        embedding_set: EmbeddingSet,
+        chunk_ids: Sequence[str],
+        error: str,
+        contents: Mapping[str, str] | None = None,
+    ) -> None:
+        """Record a failed attempt for each chunk; :meth:`pending_chunks` retries it until ``max_attempts``.
+
+        With ``contents``, as in :meth:`store_vectors`, a chunk deleted or changed since is skipped.
+        """
         if chunk_ids:
-            self._mark_failed(embedding_set, chunk_ids, _clip_error(error) or "")
+            self._mark_failed(embedding_set, chunk_ids, _clip_error(error) or "", contents)
 
     @abstractmethod
     def enqueue_missing_chunks(self, embedding_set: EmbeddingSet) -> int:
@@ -128,6 +146,14 @@ class BaseEmbeddingSetStore(ABC):
             )
         return self._import_legacy_vectors(embedding_set)
 
+    @abstractmethod
+    def legacy_import_settled(self) -> bool:
+        """Whether the one-time import of the original column was done or declined (recorded apart from the sets)."""
+
+    @abstractmethod
+    def settle_legacy_import(self, ref: ModelRef | None) -> None:
+        """Record the import as done, into the set of ``ref`` (``None``: declined); a later call changes nothing."""
+
     # -- backend primitives ---------------------------------------------------------------------------------------
 
     @abstractmethod
@@ -135,7 +161,7 @@ class BaseEmbeddingSetStore(ABC):
         """How many chunks have a vector in the original embedding column, which exists."""
 
     @abstractmethod
-    def _create_set(self, ref: ModelRef, dimensions: int, status: EmbeddingSetStatus) -> EmbeddingSet:
+    def _create_set(self, ref: ModelRef, dimensions: int, fingerprint: str, status: EmbeddingSetStatus) -> EmbeddingSet:
         """Store a new set and create its (empty) vector storage."""
 
     @abstractmethod
@@ -147,12 +173,23 @@ class BaseEmbeddingSetStore(ABC):
         """Delete the set, its vector storage and its chunk statuses."""
 
     @abstractmethod
-    def _store_vectors(self, embedding_set: EmbeddingSet, vectors: Mapping[str, Sequence[float]]) -> None:
-        """Insert or replace vectors and mark their chunks embedded, atomically."""
+    def _store_vectors(
+        self,
+        embedding_set: EmbeddingSet,
+        vectors: Mapping[str, Sequence[float]],
+        contents: Mapping[str, str] | None,
+    ) -> None:
+        """Insert or replace vectors and mark their chunks embedded, atomically (see :meth:`store_vectors`)."""
 
     @abstractmethod
-    def _mark_failed(self, embedding_set: EmbeddingSet, chunk_ids: Sequence[str], error: str) -> None:
-        """Mark chunks failed, counting one more attempt each."""
+    def _mark_failed(
+        self,
+        embedding_set: EmbeddingSet,
+        chunk_ids: Sequence[str],
+        error: str,
+        contents: Mapping[str, str] | None,
+    ) -> None:
+        """Mark chunks failed, counting one more attempt each (see :meth:`mark_failed`)."""
 
     @abstractmethod
     def _import_legacy_vectors(self, embedding_set: EmbeddingSet) -> int:

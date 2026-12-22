@@ -15,6 +15,11 @@ from ..embeddings.sets import EmbeddingSet, EmbeddingSetStatus
 from ..providers.base import ModelRef
 from .embedding_set_sql import SqlEmbeddingSetStore
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows: the lock is per process only
+    fcntl = None  # type: ignore[assignment]
+
 _SCHEMA = Path(__file__).resolve().parent / "sql" / "embedding_set_schema_sqlite.sql"
 _LEGACY_TABLE = "vec_chunks"
 _FLOAT_COLUMN = re.compile(r"embedding\s+float\[(\d+)\]", re.IGNORECASE)
@@ -33,16 +38,31 @@ class SQLiteEmbeddingSetStore(SqlEmbeddingSetStore):
         self._build_lock = threading.Lock()
         with self._lock:
             self._conn.executescript(_SCHEMA.read_text())
+            database_file = next(row[2] for row in self._conn.execute("PRAGMA database_list") if row[1] == "main")
+        # Empty for an in-memory database, which no other process can open.
+        self._lock_file = f"{database_file}.build-lock" if database_file else None
 
     @contextmanager
     def build_lock(self) -> Iterator[bool]:
-        """An in-process lock: a SQLite knowledge base is served by a single process."""
-        acquired = self._build_lock.acquire(blocking=False)
+        """A lock on a file next to the database, shared by every process using it (the app, the ``kb`` CLI)."""
+        if not self._build_lock.acquire(blocking=False):
+            yield False
+            return
         try:
-            yield acquired
+            if self._lock_file is None or fcntl is None:
+                yield True
+                return
+            with open(self._lock_file, "a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    acquired = False
+                else:
+                    acquired = True
+                # Closing the file releases the lock.
+                yield acquired
         finally:
-            if acquired:
-                self._build_lock.release()
+            self._build_lock.release()
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Cursor]:
@@ -56,11 +76,11 @@ class SQLiteEmbeddingSetStore(SqlEmbeddingSetStore):
             self._conn.commit()
 
     def _insert_set_row(
-        self, cursor: sqlite3.Cursor, ref: ModelRef, dimensions: int, status: EmbeddingSetStatus
+        self, cursor: sqlite3.Cursor, ref: ModelRef, dimensions: int, fingerprint: str, status: EmbeddingSetStatus
     ) -> int:
         cursor.execute(
-            "INSERT INTO embedding_sets (provider_id, model_id, dimensions, status) VALUES (?, ?, ?, ?)",
-            (ref.provider_id, ref.model_id, dimensions, status.value),
+            "INSERT INTO embedding_sets (provider_id, model_id, dimensions, fingerprint, status) VALUES (?, ?, ?, ?, ?)",
+            (ref.provider_id, ref.model_id, dimensions, fingerprint, status.value),
         )
         return int(cursor.lastrowid)
 

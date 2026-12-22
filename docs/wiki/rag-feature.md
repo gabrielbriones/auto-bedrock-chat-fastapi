@@ -284,11 +284,12 @@ configured `(provider id, embedding model)` pair, each with its own vectors, wid
 `AUTOCHAT_KB_EMBEDDING_SETS_ENABLED=true` the sets are synchronized at startup; ingestion and search still use the
 single column above until they become set-aware.
 
-| Table                  | Content                                                                                               |
-| ---------------------- | ----------------------------------------------------------------------------------------------------- |
-| `embedding_sets`       | One row per set: provider id, model id, dimensions, status, error                                     |
-| `embedding_set_chunks` | Each chunk's status in each set (`pending`, `embedded`, `failed` with an attempt count and the error) |
-| `kb_vectors_<set id>`  | The set's vectors: a `vector(N)` table with an HNSW index (PostgreSQL), a `vec0` table (SQLite)       |
+| Table                      | Content                                                                                               |
+| -------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `embedding_sets`           | One row per set: provider id, model id, dimensions, status, error, preprocessing fingerprint          |
+| `embedding_set_chunks`     | Each chunk's status in each set (`pending`, `embedded`, `failed` with an attempt count and the error) |
+| `embedding_set_migrations` | One-time migrations done (the import of the original column), kept when sets are dropped              |
+| `kb_vectors_<set id>`      | The set's vectors: a `vector(N)` table with an HNSW index (PostgreSQL), a `vec0` table (SQLite)       |
 
 - **One table per set**, because a vector column has a fixed width. Set ids are never reused, so neither are table
   names. PostgreSQL indexes up to 2000 dimensions as `vector` and up to 4000 as `halfvec` (an expression index);
@@ -297,32 +298,39 @@ single column above until they become set-aware.
   chunks failed and wait for a retry) sets are searchable. A set whose model left the configuration is `orphaned`: kept,
   never searched, deleted only explicitly, and rebuilt if its model comes back.
 - **Deleting or editing a document** removes its chunks' vectors and statuses from every set (foreign keys on
-  PostgreSQL, triggers on SQLite).
+  PostgreSQL, triggers on SQLite). A vector computed for a chunk that was deleted or edited during the request is
+  discarded.
 - **Migration**: the vectors of the original column are imported once into the set of `KB_EMBEDDING_MODEL`
   (`LegacyEmbeddingImporter`); chunks without a vector stay `pending`. The column has no model name, so do not change
-  `KB_EMBEDDING_MODEL` in the deployment that introduces embedding sets.
+  `KB_EMBEDDING_MODEL` in the deployment that introduces embedding sets. The first synchronization records the import
+  (done or declined), so dropping every set later never imports the column again.
 
 #### Synchronization
 
 At startup (in the background: startup and chat never wait for it) and on `kb embedding-sets sync`, one runner
-migrates the original column, reconciles and builds. The runner holds a PostgreSQL advisory lock, so with several
-replicas only one builds and the others skip; a SQLite knowledge base is served by a single process.
+migrates the original column, reconciles and builds. The runner holds a PostgreSQL advisory lock (on a connection of
+its own, outside the knowledge base's pool), so with several replicas only one builds and the others skip. On SQLite
+the lock is a file next to the database (`<database>.build-lock`), shared by the app and the CLI.
 
-| Stored set vs configuration | What happens                                                                         |
-| --------------------------- | ------------------------------------------------------------------------------------ |
-| no set for a model          | a set is created and built                                                           |
-| configured, same width      | caught up: chunks it does not hold yet are embedded (a `ready` set stays searchable) |
-| configured, `failed`        | rebuilt                                                                              |
-| `orphaned`, configured      | revived: rebuilt, keeping the vectors it still holds                                 |
-| no longer configured        | `orphaned` and kept; only `drop` deletes it                                          |
-| configured, other width     | `failed` with an error: drop it to rebuild it                                        |
+| Stored set vs configuration              | What happens                                                                         |
+| ---------------------------------------- | ------------------------------------------------------------------------------------ |
+| no set for a model                       | a set is created and built                                                           |
+| configured, same settings                | caught up: chunks it does not hold yet are embedded (a `ready` set stays searchable) |
+| configured, `failed`                     | rebuilt                                                                              |
+| `orphaned`, configured                   | revived: rebuilt, keeping the vectors it still holds                                 |
+| no longer configured                     | `orphaned` and kept; only `drop` deletes it                                          |
+| configured, other width or preprocessing | `failed` with an error: drop it to rebuild it                                        |
+
+Preprocessing is the model's `document_prefix`, `max_input_tokens` and `request_dimensions`: changing one changes
+every document vector.
 
 A build embeds pending chunks `batch_size` at a time (one request per batch, throttled by the model's
 `max_batches_per_minute`), retries throttling, timeouts and server errors with exponential backoff, and retries a
 failing batch chunk by chunk so one bad chunk does not fail its neighbours. A failed chunk gets
 `AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS` passes per build. Progress is stored per chunk, so a restart resumes the
 build. The outcome is `ready` (every chunk embedded), `degraded` (some failed; the next build retries them) or
-`failed` (nothing could be embedded, or a configuration error such as a wrong `dimensions`). Five failed batches in a
+`failed` (nothing could be embedded, a configuration error such as a wrong `dimensions`, or rejected credentials, which
+fail the set after one request). Five failed batches in a
 row (the provider is down) stop the build early. Progress is logged every
 `AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL` seconds (embedded/total, failures, ETA).
 
@@ -334,7 +342,7 @@ vectors (`?force=true` for any other); it answers `409` while a build runs.
 **CLI.** Pre-build sets before a deploy, check them, or delete one:
 
 ```bash
-python -m autolangchat.commands.kb embedding-sets sync     # exit code 0 when every set is ready
+python -m autolangchat.commands.kb embedding-sets sync     # exit code 0 when every configured model's set is ready
 python -m autolangchat.commands.kb embedding-sets status
 python -m autolangchat.commands.kb embedding-sets drop local:e5-large-v2 [--force]
 ```

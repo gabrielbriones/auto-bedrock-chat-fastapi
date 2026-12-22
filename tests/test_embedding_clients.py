@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 from types import SimpleNamespace
@@ -11,7 +12,13 @@ import pytest
 from pydantic import SecretStr
 
 from autolangchat.embeddings import EmbeddingClient, EmbeddingPurpose
-from autolangchat.exceptions import BedrockClientError, ConfigurationError, EmbeddingDimensionError, EmbeddingError
+from autolangchat.exceptions import (
+    BedrockClientError,
+    ConfigurationError,
+    EmbeddingAuthenticationError,
+    EmbeddingDimensionError,
+    EmbeddingError,
+)
 from autolangchat.providers import EmbeddingModelProfile, ModelRef, ProviderConfig
 from autolangchat.providers.bedrock import BedrockEmbeddings
 from autolangchat.providers.openai import OpenAIEmbeddings, OpenAIProvider
@@ -148,6 +155,66 @@ class TestBedrockEmbeddings:
             await client.embed_query("x")
         assert info.value.retryable is retryable
 
+    @pytest.mark.parametrize("code", ["AccessDeniedException", "UnrecognizedClientException", "NoCredentials"])
+    async def test_rejected_credentials_are_an_authentication_error(self, code):
+        from botocore.exceptions import ClientError, NoCredentialsError
+
+        error = BedrockClientError("Embedding generation failed")
+        error.__cause__ = (
+            NoCredentialsError()
+            if code == "NoCredentials"
+            else ClientError({"Error": {"Code": code, "Message": "m"}}, "InvokeModel")
+        )
+        raw = MagicMock()
+        raw.generate_embedding = AsyncMock(side_effect=error)
+        client = BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+        with pytest.raises(EmbeddingAuthenticationError):
+            await client.embed_query("x")
+
+    async def test_a_failed_round_waits_for_its_other_requests(self):
+        finished = []
+
+        async def generate(text, *args, **kwargs):
+            if text == "bad":
+                raise BedrockClientError("throttled")
+            await asyncio.sleep(0.01)
+            finished.append(text)
+            return [0.1] * 3
+
+        raw = MagicMock()
+        raw.generate_embedding = generate
+        client = BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+        with pytest.raises(EmbeddingError, match="throttled"):
+            await client.embed_documents(["bad", "good"])
+        assert finished == ["good"]
+
+    async def test_concurrent_requests_are_spaced_out(self, monkeypatch):
+        sleeps = []
+
+        async def sleep(seconds):
+            sleeps.append(seconds)
+
+        # The method's own globals: other tests may leave a different module object under the dotted name.
+        module_globals = BedrockEmbeddingClient._handle_rate_limiting.__globals__
+        monkeypatch.setitem(module_globals, "time", SimpleNamespace(time=lambda: 1000.0))
+        monkeypatch.setitem(module_globals, "asyncio", SimpleNamespace(sleep=sleep))
+        client = self._raw_client({})
+        await asyncio.gather(*(client._handle_rate_limiting() for _ in range(3)))
+        assert sleeps == pytest.approx([0.1, 0.2])
+
+    def test_only_implemented_model_families_get_a_client(self):
+        from autolangchat.providers.bedrock import BedrockProvider
+
+        provider = BedrockProvider(
+            ProviderConfig(
+                "bedrock",
+                "bedrock",
+                embedding_models=(_profile(ref=ModelRef("bedrock", "mistral.embed-v1"), dimensions=8),),
+            )
+        )
+        with pytest.raises(ConfigurationError, match="'mistral.embed-v1' is not supported"):
+            provider.build_embeddings(ModelRef("bedrock", "mistral.embed-v1"))
+
 
 def _openai_provider(**overrides) -> OpenAIProvider:
     values = {
@@ -215,3 +282,4 @@ class TestOpenAIEmbeddings:
         with pytest.raises(EmbeddingError) as info:
             await client.embed_query("q")
         assert info.value.retryable is retryable
+        assert isinstance(info.value, EmbeddingAuthenticationError) is (status == 401)

@@ -738,7 +738,17 @@ class TestKnowledgeBaseEmbeddingProvider:
 
     def test_a_bedrock_prefixed_embedding_model_is_accepted(self, compat_default, monkeypatch):
         monkeypatch.setenv("ENABLE_RAG", "true")
+        monkeypatch.setenv("KB_EMBEDDING_MODEL", "bedrock:amazon.titan-embed-text-v1")
+        with patch("boto3.Session"):
+            validate_config(ChatConfig())
+
+    def test_a_model_wider_or_narrower_than_the_embedding_column_is_rejected(self, compat_default, monkeypatch):
+        monkeypatch.setenv("ENABLE_RAG", "true")
         monkeypatch.setenv("KB_EMBEDDING_MODEL", "bedrock:amazon.titan-embed-text-v2:0")
+        with patch("boto3.Session"), pytest.raises(ConfigurationError, match="1024-dimensional.*holds 1536"):
+            validate_config(ChatConfig())
+        monkeypatch.setenv("AUTOCHAT_KB_STORAGE_TYPE", "pgvector")
+        monkeypatch.setenv("AUTOCHAT_KB_EMBEDDING_DIMENSIONS", "1024")
         with patch("boto3.Session"):
             validate_config(ChatConfig())
 

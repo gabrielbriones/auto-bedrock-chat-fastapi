@@ -81,6 +81,13 @@ class EmbeddingDimensionError(EmbeddingError):
         super().__init__(message, retryable=False)
 
 
+class EmbeddingAuthenticationError(EmbeddingError):
+    """The provider rejected the credentials or access to the model: every request fails until that is fixed."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False)
+
+
 class ModelError(AutoLangChatError):
     """Raised when there's an issue with AI model operations"""
 

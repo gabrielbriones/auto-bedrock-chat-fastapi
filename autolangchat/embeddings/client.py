@@ -12,7 +12,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from enum import Enum
 
-from ..exceptions import ConfigurationError, EmbeddingDimensionError, EmbeddingError
+from ..exceptions import ConfigurationError, EmbeddingAuthenticationError, EmbeddingDimensionError, EmbeddingError
 from ..providers.base import EmbeddingModelProfile, ModelRef
 
 
@@ -72,6 +72,10 @@ class EmbeddingClient(ABC):
         """Whether ``exc`` may pass on a retry (throttling, a timeout, a server error); adapters refine this."""
         return True
 
+    def _is_authentication_error(self, exc: BaseException) -> bool:
+        """Whether ``exc`` rejects the credentials or model access, so no other text can succeed; adapters refine this."""
+        return False
+
     async def _request(self, texts: list[str], purpose: EmbeddingPurpose) -> list[list[float]]:
         try:
             vectors = await self._embed(texts, purpose)
@@ -79,6 +83,10 @@ class EmbeddingClient(ABC):
             raise
         except Exception as exc:
             # No chain: the cause may carry credentials that _describe_error removed.
+            if self._is_authentication_error(exc):
+                raise EmbeddingAuthenticationError(
+                    f"Embedding request to '{self.ref}' was not authorized: {self._describe_error(exc)}"
+                ) from None
             raise EmbeddingError(
                 f"Embedding request to '{self.ref}' failed: {self._describe_error(exc)}",
                 retryable=self._is_retryable(exc),

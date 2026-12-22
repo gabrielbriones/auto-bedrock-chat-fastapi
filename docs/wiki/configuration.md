@@ -251,8 +251,10 @@ still apply on top. Bare model ids belong to the default provider.
 
 > **Knowledge base embeddings.** `KB_EMBEDDING_MODEL` is a [model reference](#model-references). With `ENABLE_RAG=true`
 > its provider must support embeddings and have an [embedding profile](#embedding-models) for it, otherwise startup
-> fails. A bare id belongs to the default provider, so when the default is not Bedrock write
-> `KB_EMBEDDING_MODEL=<bedrock provider id>:amazon.titan-embed-text-v2:0` (or a model of an OpenAI-style provider).
+> fails. Its `dimensions` must also match the knowledge base's embedding column: always 1536 on SQLite, and
+> `AUTOCHAT_KB_EMBEDDING_DIMENSIONS` (at most 2000) on pgvector. A bare id belongs to the default provider, so when the
+> default is not Bedrock write `KB_EMBEDDING_MODEL=<bedrock provider id>:amazon.titan-embed-text-v1` (or a model of an
+> OpenAI-style provider).
 > The embedding client is only built when RAG is enabled, or when a session/message `enable_rag` override could enable it
 > and the embeddings provider supports it; otherwise that override is rejected. A deployment without a knowledge base
 > therefore needs no embeddings provider.

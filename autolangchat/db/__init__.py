@@ -100,6 +100,19 @@ _KB_BACKENDS = {
 }
 
 
+def legacy_embedding_dimensions(config: "ChatConfig") -> int:
+    """Width of the knowledge base's original embedding column, which ingestion and search use."""
+    if config.kb_storage_type.lower() == "pgvector":
+        return config.kb_embedding_dimensions
+    return SQLITE_EMBEDDING_DIMENSIONS
+
+
+# The vec_chunks width in sql/kb_schema_sqlite.sql.
+SQLITE_EMBEDDING_DIMENSIONS = 1536
+# The widest ``vector`` the HNSW index of sql/kb_schema.sql (vector_cosine_ops) accepts.
+PGVECTOR_HNSW_MAX_DIMENSIONS = 2000
+
+
 def create_kb_store(config: "ChatConfig") -> BaseKBStore:
     """Instantiate the KB store selected by ``config.kb_storage_type``.
 

@@ -20,6 +20,7 @@ from autolangchat.embeddings.configuration import ConfiguredEmbeddingModels
 from autolangchat.embeddings.reconciliation import EmbeddingSetReconciler, ReconciliationAction
 from autolangchat.embeddings.service import EmbeddingSetService
 from autolangchat.exceptions import (
+    BedrockClientError,
     ConfigurationError,
     EmbeddingDimensionError,
     EmbeddingError,
@@ -271,6 +272,18 @@ class TestBuild:
         assert built.status is Status.FAILED and "5-dimensional" in built.error
         assert len(client.batches) == 1
 
+    async def test_rejected_credentials_fail_the_set_at_once(self, kb):
+        _seed(kb, 4)
+
+        class Unauthorized(ScriptedClient):
+            def _is_authentication_error(self, exc):
+                return True
+
+        client = Unauthorized(SMALL, down=True)
+        built = await _builder(kb, client).build(kb.embedding_sets.create_set(SMALL))
+        assert built.status is Status.FAILED and "not authorized" in built.error
+        assert len(client.batches) == 1  # neither retried nor split chunk by chunk
+
     async def test_catching_up_a_ready_set_keeps_it_searchable(self, kb):
         _seed(kb, 1)
         store = kb.embedding_sets
@@ -346,6 +359,31 @@ class TestService:
         service = EmbeddingSetService(kb.embedding_sets, _Configured(SMALL, OTHER), factory, NO_WAIT)
         built = await service.synchronize()
         assert {str(s.ref): s.status for s in built} == {"local:small": Status.READY, "local:other": Status.FAILED}
+
+    async def test_a_client_that_cannot_be_created_fails_its_set_without_the_sdk_text(self, kb):
+        _seed(kb, 1)
+
+        def factory(profile):
+            if profile.ref == OTHER.ref:
+                raise BedrockClientError("Unable to locate credentials in profile secret-profile")
+            return ScriptedClient(profile)
+
+        service = EmbeddingSetService(kb.embedding_sets, _Configured(SMALL, OTHER), factory, NO_WAIT)
+        built = {str(s.ref): s for s in await service.synchronize()}
+        assert built["local:small"].status is Status.READY
+        assert built["local:other"].status is Status.FAILED
+        assert built["local:other"].error == "Could not create the embeddings client (BedrockClientError)"
+
+    async def test_all_ready_needs_every_configured_set_ready(self, kb):
+        _seed(kb, 2)
+        assert await _service(kb, SMALL).synchronize() and _service(kb, SMALL).all_ready()
+        # A changed document prefix conflicts with the built set: it fails and the pre-deploy check with it.
+        prefixed = EmbeddingModelProfile(SMALL.ref, 3, batch_size=2, document_prefix="passage: ")
+        service = _service(kb, prefixed)
+        assert await service.synchronize() == []
+        assert kb.embedding_sets.require_set(SMALL.ref).status is Status.FAILED
+        assert "embedding settings" in kb.embedding_sets.require_set(SMALL.ref).error
+        assert not service.all_ready()
 
     async def test_reports_show_the_live_build(self, kb):
         _seed(kb, 4)

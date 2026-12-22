@@ -2,9 +2,9 @@
 
 A new model gets a set to build. A set whose model left the configuration is ``orphaned`` and kept (deletion is an
 explicit admin action, which protects against configuration typos and replicas with different configurations); it
-is revived if its model comes back. A set whose model changed width conflicts with the configuration: it is marked
-``failed`` and is never built until an admin drops it. Every other configured set is caught up (chunks added since
-its last build are embedded), and a failed one is retried.
+is revived if its model comes back. A set whose model changed width or preprocessing settings conflicts with the
+configuration: it is marked ``failed`` and is never built until an admin drops it. Every other configured set is
+caught up (chunks added since its last build are embedded), and a failed one is retried.
 """
 
 from __future__ import annotations
@@ -123,10 +123,16 @@ class EmbeddingSetReconciler:
             )
             return self._store.update_status(embedding_set, EmbeddingSetStatus.ORPHANED)
         assert profile is not None
-        error = (
-            f"The configuration says {profile.dimensions} dimensions but the set holds {embedding_set.dimensions}: "
-            "drop the set to rebuild it"
-        )
+        if profile.dimensions != embedding_set.dimensions:
+            error = (
+                f"The configuration says {profile.dimensions} dimensions but the set holds "
+                f"{embedding_set.dimensions}: drop the set to rebuild it"
+            )
+        else:
+            error = (
+                "The embedding settings (document_prefix, max_input_tokens, request_dimensions) changed since the set "
+                "was built: drop the set to rebuild it"
+            )
         logger.error("Embedding set '%s': %s", embedding_set.ref, error)
         if embedding_set.status is EmbeddingSetStatus.ORPHANED:
             return embedding_set

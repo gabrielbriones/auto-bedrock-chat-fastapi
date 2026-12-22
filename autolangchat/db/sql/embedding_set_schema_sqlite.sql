@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS embedding_sets (
     error       TEXT,
     created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    fingerprint TEXT NOT NULL DEFAULT '',
     UNIQUE (provider_id, model_id)
 );
 
@@ -24,8 +25,16 @@ CREATE TABLE IF NOT EXISTS embedding_set_chunks (
     PRIMARY KEY (set_id, chunk_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_embedding_set_chunks_status ON embedding_set_chunks(set_id, status);
+CREATE INDEX IF NOT EXISTS idx_embedding_set_chunks_queue ON embedding_set_chunks(set_id, status, attempts, chunk_id);
 CREATE INDEX IF NOT EXISTS idx_embedding_set_chunks_chunk ON embedding_set_chunks(chunk_id);
+
+-- One-time migrations, recorded apart from the (deletable) sets.
+CREATE TABLE IF NOT EXISTS embedding_set_migrations (
+    name         TEXT PRIMARY KEY,
+    provider_id  TEXT,
+    model_id     TEXT,
+    completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
 
 -- Foreign keys are not enforced by default in SQLite: a trigger stands in for ON DELETE CASCADE.
 CREATE TRIGGER IF NOT EXISTS trg_embedding_set_chunks_chunk_delete AFTER DELETE ON chunks

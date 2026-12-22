@@ -19,6 +19,7 @@ from autolangchat.db.embedding_set_sql import SqlEmbeddingSetStore
 from autolangchat.db.kb_sqlite import SQLiteKBStore
 from autolangchat.embeddings import ChunkEmbeddingStatus, EmbeddingSet, EmbeddingSetProgress, EmbeddingSetStatus
 from autolangchat.embeddings.migration import LegacyEmbeddingImporter
+from autolangchat.embeddings.sets import profile_fingerprint
 from autolangchat.exceptions import (
     EmbeddingDimensionError,
     EmbeddingSetError,
@@ -36,7 +37,7 @@ SMALL = EmbeddingModelProfile(ModelRef("local", "small"), 3)
 
 
 def _set(status: Status) -> EmbeddingSet:
-    return EmbeddingSet(id=1, ref=SMALL.ref, dimensions=3, status=status)
+    return EmbeddingSet(id=1, ref=SMALL.ref, dimensions=3, status=status, fingerprint=profile_fingerprint(SMALL))
 
 
 class TestLifecycle:
@@ -72,11 +73,14 @@ class TestLifecycle:
     def test_only_ready_and_degraded_sets_are_searchable(self):
         assert {status for status in Status if _set(status).searchable} == {Status.READY, Status.DEGRADED}
 
-    def test_a_set_matches_its_model_and_width_only(self):
+    def test_a_set_matches_its_model_width_and_preprocessing_only(self):
         embedding_set = _set(Status.READY)
         assert embedding_set.matches(SMALL)
+        assert embedding_set.matches(EmbeddingModelProfile(SMALL.ref, 3, query_prefix="query: ", batch_size=64))
         assert not embedding_set.matches(EmbeddingModelProfile(SMALL.ref, 4))
         assert not embedding_set.matches(EmbeddingModelProfile(ModelRef("local", "other"), 3))
+        assert not embedding_set.matches(EmbeddingModelProfile(SMALL.ref, 3, document_prefix="passage: "))
+        assert not embedding_set.matches(EmbeddingModelProfile(SMALL.ref, 3, max_input_tokens=128))
 
     def test_progress(self):
         assert EmbeddingSetProgress(total=4, embedded=3, pending=1, failed=0).fraction_embedded == 0.75
@@ -201,6 +205,19 @@ class TestSetRegistry:
         with store.build_lock() as again:
             assert again
 
+    def test_the_sqlite_build_lock_is_shared_by_every_store_of_the_database(self, kb, tmp_path):
+        if not isinstance(kb, SQLiteKBStore):
+            pytest.skip("SQLite only: PostgreSQL uses an advisory lock")
+        other = SQLiteKBStore(str(tmp_path / "kb.db"))  # e.g. the kb CLI next to a running app
+        try:
+            with kb.embedding_sets.build_lock() as first:
+                with other.embedding_sets.build_lock() as second:
+                    assert (first, second) == (True, False)
+            with other.embedding_sets.build_lock() as again:
+                assert again
+        finally:
+            other.close()
+
     def test_drop_removes_vectors_statuses_and_table(self, kb):
         _seed(kb, legacy=0, bare=2)
         store = kb.embedding_sets
@@ -258,6 +275,21 @@ class TestChunks:
         with pytest.raises(EmbeddingDimensionError, match="'c0' has a 2-dimensional vector"):
             kb.embedding_sets.store_vectors(embedding_set, {"c0": [1.0, 0.0]})
 
+    def test_results_for_chunks_deleted_or_edited_meanwhile_are_discarded(self, kb):
+        _seed(kb, legacy=0, bare=3)
+        store = kb.embedding_sets
+        embedding_set = store.create_set(SMALL)
+        store.enqueue_missing_chunks(embedding_set)
+        embedded = {chunk.chunk_id: chunk.content for chunk in store.pending_chunks(embedding_set, 10, 3)}
+        _execute(kb, "UPDATE chunks SET content = 'edited' WHERE id = 'c1'")
+        _execute(kb, "DELETE FROM chunks WHERE id = 'c2'")
+        vectors = {chunk_id: [1.0, 0.0, 0.0] for chunk_id in embedded}
+        store.store_vectors(embedding_set, vectors, embedded)
+        store.mark_failed(embedding_set, ["c1", "c2"], "boom", embedded)
+        assert store.progress(embedding_set) == EmbeddingSetProgress(total=2, embedded=1, pending=1, failed=0)
+        assert _vector_count(kb, embedding_set) == 1
+        assert [(c.chunk_id, c.content) for c in store.pending_chunks(embedding_set, 10, 3)] == [("c1", "edited")]
+
     def test_deleting_a_document_removes_its_vectors_and_statuses(self, kb):
         _seed(kb, legacy=0, bare=2)
         store = kb.embedding_sets
@@ -308,6 +340,14 @@ class TestLegacyImport:
         importer = LegacyEmbeddingImporter(kb.embedding_sets, self._primary(kb))
         assert importer.run() is not None
         assert importer.run() is None
+
+    def test_dropping_every_set_never_imports_again(self, kb):
+        _seed(kb, legacy=1)
+        store = kb.embedding_sets
+        store.drop_set(LegacyEmbeddingImporter(store, self._primary(kb)).run())
+        # The vectors may come from another model by now; the dropped set's model is re-embedded instead.
+        assert LegacyEmbeddingImporter(store, self._primary(kb)).run() is None
+        assert store.list_sets() == []
 
     def test_resumes_an_interrupted_import(self, kb):
         _seed(kb, legacy=2)

@@ -128,27 +128,47 @@ class BedrockEmbeddings(EmbeddingClient):
         }
     )
 
+    # Codes and botocore errors that reject the credentials or model access rather than one input.
+    _AUTHENTICATION_ERROR_CODES = frozenset(
+        {"AccessDeniedException", "UnrecognizedClientException", "ExpiredTokenException", "InvalidSignatureException"}
+    )
+
     def __init__(self, client: Any, profile: EmbeddingModelProfile):
         super().__init__(profile)
         self._client = client
 
-    def _is_retryable(self, exc: BaseException) -> bool:
+    @staticmethod
+    def _error_code(exc: BaseException) -> str | None:
         response = getattr(exc.__cause__ or exc, "response", None)
-        code = response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+        return response.get("Error", {}).get("Code") if isinstance(response, dict) else None
+
+    def _is_retryable(self, exc: BaseException) -> bool:
+        code = self._error_code(exc)
         return code is None or code in self._TRANSIENT_ERROR_CODES
+
+    def _is_authentication_error(self, exc: BaseException) -> bool:
+        from botocore.exceptions import NoCredentialsError
+
+        return isinstance(exc.__cause__ or exc, NoCredentialsError) or (
+            self._error_code(exc) in self._AUTHENTICATION_ERROR_CODES
+        )
 
     async def _embed(self, texts: list[str], purpose: EmbeddingPurpose) -> list[list[float]]:
         dimensions = self.dimensions if self.profile.request_dimensions else None
-        return list(
-            await asyncio.gather(
-                *(
-                    self._client.generate_embedding(
-                        text, self.model_id, dimensions=dimensions, input_type=self._COHERE_INPUT_TYPES[purpose]
-                    )
-                    for text in texts
+        # Let every request of the round settle first, so a retry never overlaps requests still in flight.
+        results = await asyncio.gather(
+            *(
+                self._client.generate_embedding(
+                    text, self.model_id, dimensions=dimensions, input_type=self._COHERE_INPUT_TYPES[purpose]
                 )
-            )
+                for text in texts
+            ),
+            return_exceptions=True,
         )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return list(results)
 
 
 class BedrockProvider(BaseModelProvider):
@@ -210,9 +230,14 @@ class BedrockProvider(BaseModelProvider):
         return bind_tools(llm, ref.model_id, tools, self.capabilities(ref).tool_calling, logger)
 
     def build_embeddings(self, ref: ModelRef) -> EmbeddingClient:
-        from ..rag.bedrock_embeddings import BedrockEmbeddingClient
+        from ..rag.bedrock_embeddings import SUPPORTED_MODEL_PREFIXES, BedrockEmbeddingClient
 
         profile = require_embedding_profile(self, ref)
+        if not ref.model_id.startswith(SUPPORTED_MODEL_PREFIXES):
+            raise ConfigurationError(
+                f"Bedrock embedding model '{ref.model_id}' is not supported: only the "
+                f"{' and '.join(SUPPORTED_MODEL_PREFIXES)} families are"
+            )
         extra = (self._aws,) if self._aws is not None else ()
         return BedrockEmbeddings(BedrockEmbeddingClient(self._settings, self._region, *extra), profile)
 

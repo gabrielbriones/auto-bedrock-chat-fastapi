@@ -4,7 +4,8 @@ Progress lives in the store (each chunk's status), so a build stopped by a resta
 batch is one request, throttled by the model's ``max_batches_per_minute`` and retried with exponential backoff; a
 batch that still fails is retried chunk by chunk so one bad chunk does not fail its neighbours. Failed chunks get
 ``max_attempts`` passes per build. A run of failed batches (the provider is down) stops the build early; the next
-build resumes it. A configuration error (wrong vector width, unusable model) stops it at once and fails the set.
+build resumes it. A configuration error (wrong vector width, unusable model) or rejected credentials stop it at once
+and fail the set. Results for a chunk deleted or edited while it was being embedded are discarded.
 """
 
 from __future__ import annotations
@@ -18,7 +19,13 @@ from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 from ..db.embedding_set_base import BaseEmbeddingSetStore
-from ..exceptions import ConfigurationError, EmbeddingDimensionError, EmbeddingError, EmbeddingSetError
+from ..exceptions import (
+    ConfigurationError,
+    EmbeddingAuthenticationError,
+    EmbeddingDimensionError,
+    EmbeddingError,
+    EmbeddingSetError,
+)
 from ..providers.base import ModelRef
 from .client import EmbeddingClient
 from .sets import ChunkText, EmbeddingSet, EmbeddingSetStatus
@@ -29,8 +36,27 @@ T = TypeVar("T")
 Clock = Callable[[], float]
 Sleep = Callable[[float], Awaitable[Any]]
 
-# Errors no retry can fix: the configuration is wrong.
-PERMANENT_ERRORS: tuple[type[Exception], ...] = (EmbeddingDimensionError, ConfigurationError)
+
+async def run_in_thread(function: Callable[..., T], *args: Any) -> T:
+    """``function(*args)`` off the event loop; a cancellation waits for it to finish before propagating.
+
+    A thread cannot be stopped, so without the wait a cancelled caller would release its locks or close the store
+    while the call still uses them.
+    """
+    task = asyncio.ensure_future(asyncio.to_thread(function, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.wait({task})
+        raise
+
+
+# Errors no retry can fix: the configuration or the credentials are wrong.
+PERMANENT_ERRORS: tuple[type[Exception], ...] = (
+    EmbeddingDimensionError,
+    EmbeddingAuthenticationError,
+    ConfigurationError,
+)
 
 
 @dataclass(frozen=True)
@@ -203,14 +229,15 @@ class EmbeddingSetBuilder:
 
     async def _call(self, method: Callable[..., T], *args: Any) -> T:
         """A store call, off the event loop so a build never stalls chat."""
-        return await asyncio.to_thread(method, *args)
+        return await run_in_thread(method, *args)
 
     async def _process(self, embedding_set: EmbeddingSet, chunks: Sequence[ChunkText]) -> None:
         outcome = await self._embed(chunks)
+        contents = {chunk.chunk_id: chunk.content for chunk in chunks}
         if outcome.vectors:
-            await self._call(self._store.store_vectors, embedding_set, outcome.vectors)
+            await self._call(self._store.store_vectors, embedding_set, outcome.vectors, contents)
         for error, chunk_ids in outcome.failures.items():
-            await self._call(self._store.mark_failed, embedding_set, chunk_ids, error)
+            await self._call(self._store.mark_failed, embedding_set, chunk_ids, error, contents)
         assert self.progress is not None
         self.progress.record(len(outcome.vectors), outcome.failed_count)
         self._failed_batches = 0 if outcome.vectors else self._failed_batches + 1

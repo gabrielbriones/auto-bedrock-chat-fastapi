@@ -48,6 +48,7 @@ class PgVectorEmbeddingSetStore(SqlEmbeddingSetStore):
     """
 
     PARAM = "%s"
+    LOCK_ROWS = " FOR SHARE"
 
     def __init__(self, pool: Any):
         self._pool = pool
@@ -65,23 +66,26 @@ class PgVectorEmbeddingSetStore(SqlEmbeddingSetStore):
     def build_lock(self) -> Iterator[bool]:
         """A PostgreSQL advisory lock, so one replica builds while the others skip.
 
-        The lock belongs to a session, so a pooled connection is held for the whole block.
+        The lock belongs to a session, held for the whole block on its own connection: the builds inside it need
+        the pool's connections, which may be a single one.
         """
-        with self._pool.connection() as conn:
+        import psycopg
+
+        with psycopg.connect(self._pool.conninfo, autocommit=True) as conn:
             acquired = bool(conn.execute("SELECT pg_try_advisory_lock(%s)", (BUILD_LOCK_KEY,)).fetchone()[0])
-            conn.commit()
             try:
                 yield acquired
             finally:
                 if acquired:
                     conn.execute("SELECT pg_advisory_unlock(%s)", (BUILD_LOCK_KEY,))
-                    conn.commit()
 
-    def _insert_set_row(self, cursor: Any, ref: ModelRef, dimensions: int, status: EmbeddingSetStatus) -> int:
+    def _insert_set_row(
+        self, cursor: Any, ref: ModelRef, dimensions: int, fingerprint: str, status: EmbeddingSetStatus
+    ) -> int:
         cursor.execute(
-            "INSERT INTO embedding_sets (provider_id, model_id, dimensions, status) VALUES (%s, %s, %s, %s) "
-            "RETURNING id",
-            (ref.provider_id, ref.model_id, dimensions, status.value),
+            "INSERT INTO embedding_sets (provider_id, model_id, dimensions, fingerprint, status) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (ref.provider_id, ref.model_id, dimensions, fingerprint, status.value),
         )
         return int(cursor.fetchone()[0])
 

@@ -2564,7 +2564,21 @@ def validate_config(config: ChatConfig) -> None:
 
     # The knowledge base embeds through a provider that supports embeddings
     if config.enable_rag:
-        get_provider_registry(config).require_embeddings(config.kb_embedding_model)
+        from .db import PGVECTOR_HNSW_MAX_DIMENSIONS, legacy_embedding_dimensions
+
+        profile = get_provider_registry(config).require_embedding_profile(config.kb_embedding_model)
+        width = legacy_embedding_dimensions(config)
+        if profile.dimensions != width:
+            raise ConfigurationError(
+                f"KB_EMBEDDING_MODEL '{profile.ref}' produces {profile.dimensions}-dimensional vectors, but the "
+                f"knowledge base's embedding column holds {width} (SQLite: always 1536; pgvector: "
+                "AUTOCHAT_KB_EMBEDDING_DIMENSIONS). Choose a model of that width."
+            )
+        if width > PGVECTOR_HNSW_MAX_DIMENSIONS:
+            raise ConfigurationError(
+                f"AUTOCHAT_KB_EMBEDDING_DIMENSIONS is {width}; pgvector indexes at most "
+                f"{PGVECTOR_HNSW_MAX_DIMENSIONS} dimensions"
+            )
 
     # Raise errors for critical misconfigurations
     if config.feedback_max_history_context < 0:

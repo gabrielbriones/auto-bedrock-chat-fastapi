@@ -27,6 +27,12 @@ from ..model_capabilities import DEFAULT_AWS_REGION
 
 logger = logging.getLogger(__name__)
 
+# Model families whose request and response formats ``generate_embedding`` implements.
+SUPPORTED_MODEL_PREFIXES = ("amazon.titan-embed", "cohere.embed")
+
+# Minimum spacing between requests, in seconds.
+MIN_REQUEST_INTERVAL = 0.1
+
 
 class BedrockEmbeddingClient:
     """AWS Bedrock client for embedding generation only.
@@ -73,12 +79,18 @@ class BedrockEmbeddingClient:
 
     async def _handle_rate_limiting(self) -> None:
         """Simple rate limiter — 100 ms minimum between requests."""
-        current_time = time.time()
-        elapsed = current_time - self._last_request_time
-        min_interval = 0.1
-        if elapsed < min_interval:
-            await asyncio.sleep(min_interval - elapsed)
-        self._last_request_time = time.time()
+        now = time.time()
+        # Reserve the slot before sleeping so concurrent callers queue up instead of waking together.
+        slot = max(now, self._last_request_time + MIN_REQUEST_INTERVAL)
+        self._last_request_time = slot
+        if slot > now:
+            await asyncio.sleep(slot - now)
+
+    def _invoke(self, model_id: str, body: str) -> dict:
+        response = self._client.invoke_model(
+            modelId=model_id, body=body, contentType="application/json", accept="application/json"
+        )
+        return json.loads(response["body"].read())
 
     async def generate_embedding(
         self,
@@ -114,15 +126,8 @@ class BedrockEmbeddingClient:
 
             await self._handle_rate_limiting()
 
-            # boto3 is blocking: run it off the event loop so embedding never stalls chat.
-            response = await asyncio.to_thread(
-                self._client.invoke_model,
-                modelId=model_id,
-                body=body,
-                contentType="application/json",
-                accept="application/json",
-            )
-            response_body = json.loads(response["body"].read())
+            # boto3 (the request and its streaming body) is blocking: keep it off the event loop.
+            response_body = await asyncio.to_thread(self._invoke, model_id, body)
 
             if model_id.startswith("amazon.titan-embed"):
                 embedding = response_body.get("embedding")

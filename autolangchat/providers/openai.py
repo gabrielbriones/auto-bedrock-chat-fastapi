@@ -261,6 +261,9 @@ class OpenAIEmbeddings(EmbeddingClient):
         status = getattr(exc, "status_code", None)
         return not isinstance(status, int) or status in (408, 409, 429) or status >= 500
 
+    def _is_authentication_error(self, exc: BaseException) -> bool:
+        return getattr(exc, "status_code", None) in (401, 403)
+
 
 class OpenAIProvider(BaseModelProvider):
     """``openai`` / ``openai_compatible`` provider; ``settings`` (a ``ChatConfig``) is not needed."""

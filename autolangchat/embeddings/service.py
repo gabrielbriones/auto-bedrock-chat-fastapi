@@ -2,21 +2,22 @@
 
 Used by the plugin at startup (in the background, never blocking it), by the admin API and by the ``kb`` CLI (to
 pre-build sets before a deploy). Only one runner builds at a time: the store's build lock is a PostgreSQL advisory
-lock shared by every replica, or a process lock for SQLite.
+lock shared by every replica, or a lock file next to a SQLite database.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
 from ..db.embedding_set_base import BaseEmbeddingSetStore
 from ..exceptions import ConfigurationError, EmbeddingSetBusyError, EmbeddingSetInUseError
 from ..providers.base import EmbeddingModelProfile, ModelRef
-from .build import BuildProgress, BuildSettings, EmbeddingSetBuilder
+from .build import BuildProgress, BuildSettings, EmbeddingSetBuilder, run_in_thread
 from .client import EmbeddingClient
 from .configuration import ConfiguredEmbeddingModels
 from .migration import LegacyEmbeddingImporter
@@ -81,7 +82,7 @@ class EmbeddingSetService:
         Returns the built sets, or ``None`` when another runner holds the build lock or the configuration is
         unusable (logged). A set whose build fails does not stop the others.
         """
-        with self._store.build_lock() as acquired:
+        async with self._build_lock() as acquired:
             if not acquired:
                 logger.info("Embedding sets: another process is building them; skipping")
                 return None
@@ -95,6 +96,34 @@ class EmbeddingSetService:
                 self._running = False
                 self._builder = None
 
+    @asynccontextmanager
+    async def _build_lock(self) -> AsyncIterator[bool]:
+        """The store's build lock, taken and released off the event loop (it may wait on the database)."""
+        lock = self._store.build_lock()
+        try:
+            acquired = await run_in_thread(lock.__enter__)
+        except asyncio.CancelledError:
+            # run_in_thread let __enter__ finish: release what it may have taken.
+            lock.__exit__(None, None, None)
+            raise
+        try:
+            yield acquired
+        finally:
+            await run_in_thread(lock.__exit__, None, None, None)
+
+    def all_ready(self) -> bool:
+        """Whether every configured model has a ready set with every chunk embedded."""
+        try:
+            configured = {profile.ref for profile in self._configured.profiles()}
+        except ConfigurationError:
+            return False
+        ready = {
+            embedding_set.ref
+            for embedding_set in self._store.list_sets()
+            if embedding_set.status is EmbeddingSetStatus.READY and self._store.progress(embedding_set).complete
+        }
+        return configured <= ready
+
     async def _prepare(self) -> list[BuildTarget] | None:
         try:
             profiles = self._configured.profiles()
@@ -102,8 +131,8 @@ class EmbeddingSetService:
         except ConfigurationError as exc:
             logger.error("Embedding sets not synchronized: %s", exc)
             return None
-        await asyncio.to_thread(LegacyEmbeddingImporter(self._store, primary).run)
-        return await asyncio.to_thread(EmbeddingSetReconciler(self._store, profiles).apply)
+        await run_in_thread(LegacyEmbeddingImporter(self._store, primary).run)
+        return await run_in_thread(EmbeddingSetReconciler(self._store, profiles).apply)
 
     async def _build(self, target: BuildTarget) -> EmbeddingSet | None:
         embedding_set = target.embedding_set
@@ -111,9 +140,12 @@ class EmbeddingSetService:
             client = self._client_factory(target.profile)
         except ConfigurationError as exc:
             logger.error("Embedding set '%s' cannot be built: %s", embedding_set.ref, exc)
-            return await asyncio.to_thread(
-                self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, str(exc)
-            )
+            return await run_in_thread(self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, str(exc))
+        except Exception as exc:
+            # SDK errors (e.g. credential discovery) may carry sensitive text: keep only the error type.
+            error = f"Could not create the embeddings client ({type(exc).__name__})"
+            logger.error("Embedding set '%s' cannot be built: %s", embedding_set.ref, error)
+            return await run_in_thread(self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, error)
         self._builder = EmbeddingSetBuilder(self._store, client, self._settings)
         try:
             return await self._builder.build(embedding_set)

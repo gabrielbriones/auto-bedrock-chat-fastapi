@@ -89,8 +89,11 @@ async def test_a_removed_model_is_orphaned_and_a_rejected_key_fails_the_set(conf
 
     server.embeddings_failure = Failure(401, f"Incorrect API key provided: {KEY}")
     kb.add_chunk("c9", "doc", "new text", [0.5] * 1536, 9)
+    sent = len(server.embedding_requests())
     built = await EmbeddingSetService.from_config(configure([E5]), kb).synchronize()
 
     (e5,) = built
-    assert e5.status is EmbeddingSetStatus.DEGRADED and KEY not in e5.error
+    # A rejected key fails every request: the set fails at once instead of trying each chunk.
+    assert e5.status is EmbeddingSetStatus.FAILED and KEY not in e5.error
+    assert len(server.embedding_requests()) == sent + 1
     assert kb.embedding_sets.get_set(ModelRef("local", "bge")).status is EmbeddingSetStatus.ORPHANED

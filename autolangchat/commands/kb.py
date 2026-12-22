@@ -449,12 +449,11 @@ def kb_embedding_sets_status(config: Any = None) -> list[Any]:
 
 
 async def kb_embedding_sets_sync(config: Any = None) -> bool:
-    """Migrate, reconcile and build the embedding sets now (e.g. before a deploy); ``True`` when every set is ready."""
-    from ..embeddings.sets import EmbeddingSetStatus
-
+    """Migrate, reconcile and build the embedding sets now (e.g. before a deploy); ``True`` when every configured
+    model's set is ready and complete."""
     with _embedding_set_service(config) as service:
         built = await service.synchronize()
-    return built is not None and all(embedding_set.status is EmbeddingSetStatus.READY for embedding_set in built)
+        return built is not None and service.all_ready()
 
 
 def kb_embedding_sets_drop(model: str, force: bool = False, config: Any = None) -> bool:
