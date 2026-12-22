@@ -1999,9 +1999,40 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
             self._invocable_by_provider[provider_id] = model_ids
 
     def embeddings_available(self) -> bool:
-        """Whether the provider of ``kb_embedding_model`` can serve embeddings (the knowledge base needs them)."""
-        provider, _ref = get_provider_registry(self).provider_for(self.kb_embedding_model)
-        return bool(provider.supports_embeddings)
+        """Whether the provider of ``kb_embedding_model`` can embed with it (the knowledge base needs that)."""
+        return get_provider_registry(self).embedding_profile(self.kb_embedding_model) is not None
+
+    def kb_embedding_width_error(self) -> str | None:
+        """Why the knowledge base's embedding column cannot hold ``kb_embedding_model``'s vectors, or ``None``.
+
+        Raises :class:`ConfigurationError` when the model has no embedding profile.
+        """
+        from .db import PGVECTOR_HNSW_MAX_DIMENSIONS, legacy_embedding_dimensions
+
+        profile = get_provider_registry(self).require_embedding_profile(self.kb_embedding_model)
+        width = legacy_embedding_dimensions(self)
+        if profile.dimensions != width:
+            return (
+                f"KB_EMBEDDING_MODEL '{profile.ref}' produces {profile.dimensions}-dimensional vectors, but the "
+                f"knowledge base's embedding column holds {width} (SQLite: always 1536; pgvector: "
+                "AUTOCHAT_KB_EMBEDDING_DIMENSIONS). Choose a model of that width."
+            )
+        if width > PGVECTOR_HNSW_MAX_DIMENSIONS:
+            return (
+                f"AUTOCHAT_KB_EMBEDDING_DIMENSIONS is {width}; pgvector indexes at most "
+                f"{PGVECTOR_HNSW_MAX_DIMENSIONS} dimensions"
+            )
+        return None
+
+    def _enable_rag_error(self) -> str | None:
+        """Why an ``enable_rag`` override cannot turn the knowledge base on, or ``None``."""
+        if not self.embeddings_available():
+            return (
+                "enable_rag can't be turned on: the provider of KB_EMBEDDING_MODEL "
+                f"'{self.kb_embedding_model}' has no embeddings support"
+            )
+        width_error = self.kb_embedding_width_error()
+        return f"enable_rag can't be turned on: {width_error}" if width_error else None
 
     def get_available_models(self) -> List[str]:
         """Model IDs to offer in the settings sidebar's model_id dropdown.
@@ -2340,11 +2371,8 @@ Please feel free to ask me anything, and I'll do my best to help you!"""
                 continue
 
             error = self._validate_override_value(key, value, effective_model_id=effective_model_id)
-            if not error and key == "enable_rag" and value is True and not self.embeddings_available():
-                error = (
-                    "enable_rag can't be turned on: the provider of KB_EMBEDDING_MODEL "
-                    f"'{self.kb_embedding_model}' has no embeddings support"
-                )
+            if not error and key == "enable_rag" and value is True:
+                error = self._enable_rag_error()
             if error:
                 rejection_reasons.append(error)
                 continue
@@ -2542,7 +2570,9 @@ def validate_config(config: ChatConfig) -> None:
 
     # The knowledge base embeds through a provider that supports embeddings
     if config.enable_rag:
-        get_provider_registry(config).require_embeddings(config.kb_embedding_model)
+        error = config.kb_embedding_width_error()
+        if error:
+            raise ConfigurationError(error)
 
     # Raise errors for critical misconfigurations
     if config.feedback_max_history_context < 0:

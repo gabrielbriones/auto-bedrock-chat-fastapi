@@ -63,6 +63,31 @@ class ContextWindowExceededError(LLMClientError):
     pass
 
 
+class EmbeddingError(LLMClientError):
+    """An embeddings request failed; the message is safe to log (no credentials).
+
+    ``retryable`` is ``False`` when the provider rejected the request for good (bad key, invalid input).
+    """
+
+    def __init__(self, message: str, *, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class EmbeddingDimensionError(EmbeddingError):
+    """A model returned vectors whose width differs from its embedding profile's ``dimensions``."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False)
+
+
+class EmbeddingAuthenticationError(EmbeddingError):
+    """The provider rejected the credentials or access to the model: every request fails until that is fixed."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False)
+
+
 class ModelError(AutoLangChatError):
     """Raised when there's an issue with AI model operations"""
 

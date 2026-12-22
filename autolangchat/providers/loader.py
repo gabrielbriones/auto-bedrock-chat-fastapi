@@ -15,6 +15,7 @@ This module must stay free of top-level ``autolangchat.config`` imports.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -37,14 +38,60 @@ from pydantic import (
 )
 
 from ..exceptions import ConfigurationError
-from .base import PROVIDER_ID_PATTERN, AwsCredentials, ModelPricing, ModelProfile, ModelRef, ProviderConfig
+from .base import (
+    PROVIDER_ID_PATTERN,
+    AwsCredentials,
+    EmbeddingModelProfile,
+    ModelPricing,
+    ModelProfile,
+    ModelRef,
+    ProviderConfig,
+)
 from .credentials import ENV_PREFIX, resolve_credential
+from .embedding_profiles import packaged_embedding_profile
 
 logger = logging.getLogger(__name__)
 
 FILE_SETTING = "AUTOCHAT_PROVIDERS_FILE"
 INLINE_SETTING = "AUTOCHAT_PROVIDERS"
 DOCS_HINT = "See docs/wiki/configuration.md (LLM providers)."
+
+
+def _unique_ids(models: list[_IdEntry], what: str) -> list[_IdEntry]:
+    ids = [model.id for model in models]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f"{what} ids must be unique")
+    return models
+
+
+class _IdEntry(BaseModel):
+    """A catalog entry named by a non-blank ``id``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+
+    @field_validator("id")
+    @classmethod
+    def _stripped_id(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class _EmbeddingModelEntry(_IdEntry):
+    """One model of an ``embedding_models:`` list: the :class:`~autolangchat.providers.base.EmbeddingModelProfile`
+    fields. ``dimensions`` is required unless the provider type ships a profile for the id."""
+
+    name: str = ""
+    dimensions: StrictInt | None = Field(default=None, gt=0)
+    batch_size: StrictInt | None = Field(default=None, gt=0)
+    max_input_tokens: StrictInt | None = Field(default=None, gt=0)
+    query_prefix: str = ""
+    document_prefix: str = ""
+    request_dimensions: bool = False
+    max_batches_per_minute: StrictInt | None = Field(default=None, gt=0)
 
 
 class _Entry(BaseModel):
@@ -61,6 +108,7 @@ class _Entry(BaseModel):
     available_models: list[str] = Field(default_factory=list)
     # Served on our own hardware: the chat UI shows no cost and its models always run with the default settings.
     local_inference: bool = False
+    embedding_models: list[_EmbeddingModelEntry] = Field(default_factory=list)
 
     @field_validator("id")
     @classmethod
@@ -68,6 +116,11 @@ class _Entry(BaseModel):
         if not PROVIDER_ID_PATTERN.fullmatch(value):
             raise ValueError("must match [a-z0-9][a-z0-9_-]*")
         return value
+
+    @field_validator("embedding_models")
+    @classmethod
+    def _unique_embedding_models(cls, value: list[_EmbeddingModelEntry]) -> list[_EmbeddingModelEntry]:
+        return _unique_ids(value, "embedding model")
 
     @field_validator("default_model", "fallback_model")
     @classmethod
@@ -92,12 +145,9 @@ class _PricingEntry(BaseModel):
     currency: str = Field(default="USD", min_length=1)
 
 
-class _ModelEntry(BaseModel):
+class _ModelEntry(_IdEntry):
     """One model of an inline ``models:`` catalog: the :class:`~autolangchat.providers.base.ModelProfile` fields."""
 
-    model_config = ConfigDict(extra="forbid")
-
-    id: str
     name: str = ""
     family: str = ""
     max_input_tokens: StrictInt | None = Field(default=None, gt=0)
@@ -109,14 +159,6 @@ class _ModelEntry(BaseModel):
     prompt_caching: bool = False
     chars_per_token: float | None = Field(default=None, gt=0)
     pricing: _PricingEntry | None = None
-
-    @field_validator("id")
-    @classmethod
-    def _stripped_id(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("must not be blank")
-        return value
 
     @field_validator("family")
     @classmethod
@@ -163,10 +205,7 @@ class _HttpEntry(_Entry):
     @field_validator("models")
     @classmethod
     def _unique_models(cls, value: list[_ModelEntry]) -> list[_ModelEntry]:
-        ids = [model.id for model in value]
-        if len(set(ids)) != len(ids):
-            raise ValueError("model ids must be unique")
-        return value
+        return _unique_ids(value, "model")
 
 
 class _BedrockEntry(_Entry):
@@ -271,6 +310,7 @@ def _parse_entry(raw: Any, position: int) -> ProviderConfig:
         exclude={
             "available_models",
             "models",
+            "embedding_models",
             "headers",
             "aws_access_key_id",
             "aws_secret_access_key",
@@ -294,6 +334,9 @@ def _parse_entry(raw: Any, position: int) -> ProviderConfig:
         available_models=available_models,
         models=models,
         model_fields=model_fields,
+        embedding_models=tuple(
+            _embedding_profile(entry.type, entry.id, index, model) for index, model in enumerate(entry.embedding_models)
+        ),
         headers=headers,
         secret_headers=secret_headers,
         aws_credentials=_aws_credentials(entry) if isinstance(entry, _BedrockEntry) else None,
@@ -371,6 +414,25 @@ def _model_profile(provider_id: str, model: _ModelEntry) -> ModelProfile:
         chars_per_token=model.chars_per_token,
         pricing=ModelPricing(**pricing.model_dump()) if pricing else None,
     )
+
+
+def _embedding_profile(
+    provider_type: str, provider_id: str, position: int, model: _EmbeddingModelEntry
+) -> EmbeddingModelProfile:
+    """The declared embedding model, on top of the packaged profile of the same id when there is one."""
+    fields = model.model_dump(include=model.model_fields_set - {"id"}, exclude_none=True)
+    where = f"LLM provider {provider_id!r}: embedding_models.{position}"
+    packaged = packaged_embedding_profile(provider_type, provider_id, model.id)
+    if packaged is None and model.dimensions is None:
+        raise ConfigurationError(
+            f"{where}.dimensions is required for '{model.id}', which has no packaged profile. {DOCS_HINT}"
+        )
+    try:
+        if packaged is not None:
+            return dataclasses.replace(packaged, **fields)
+        return EmbeddingModelProfile(ref=ModelRef(provider_id, model.id), **fields)
+    except ValueError as exc:
+        raise ConfigurationError(f"{where}: {exc}. {DOCS_HINT}") from None
 
 
 def parse_provider_configs(data: Any) -> list[ProviderConfig]:
