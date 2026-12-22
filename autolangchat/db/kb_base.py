@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from ..models import KBDocument, KBDocumentListFilters
+
+if TYPE_CHECKING:
+    from .embedding_set_base import BaseEmbeddingSetStore
 
 logger = logging.getLogger(__name__)
 
@@ -218,6 +221,11 @@ class BaseKBStore(ABC):
     # ------------------------------------------------------------------
     # Lifecycle / stats
     # ------------------------------------------------------------------
+
+    @property
+    def embedding_sets(self) -> BaseEmbeddingSetStore:
+        """The embedding sets of this knowledge base, on the same database connection."""
+        raise NotImplementedError(f"{type(self).__name__} does not support embedding sets")
 
     @abstractmethod
     def get_stats(self) -> Dict[str, Any]:

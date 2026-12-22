@@ -14,6 +14,7 @@ Install the optional dependencies::
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 from pathlib import Path
@@ -112,6 +113,12 @@ class PgVectorKBStore(BaseKBStore):
     def _register_on(self, conn):
         """Register pgvector type on *conn* (idempotent)."""
         self._register_vector(conn)
+
+    @functools.cached_property
+    def embedding_sets(self):
+        from .embedding_set_postgres import PgVectorEmbeddingSetStore
+
+        return PgVectorEmbeddingSetStore(self._pool)
 
     # ------------------------------------------------------------------
     # Schema bootstrap
