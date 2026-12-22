@@ -289,7 +289,9 @@ packaged one under `embedding_models`. `openai_compatible` has no packaged profi
 
 `request_dimensions: true` sends `dimensions` with each request, for models whose output width is configurable (set on
 the packaged Titan v2 and `text-embedding-3-*` profiles). A vector whose width differs from the profile fails the
-request. Cohere models get `input_type` `search_query` or `search_document` automatically.
+request. Cohere models get `input_type` `search_query` or `search_document` automatically. Every model declared under
+`embedding_models`, plus `KB_EMBEDDING_MODEL`, is a configured knowledge-base embedding model (one embedding set each;
+see [RAG](rag-feature)).
 
 #### Migrating from `AWS_*` and the global model variables (breaking change)
 
@@ -745,6 +747,16 @@ If none of the above match, the tool call executes unauthenticated (unless `AUTO
 | `AUTOCHAT_KB_POSTGRES_URL`         | _(none)_                 | PostgreSQL connection URL (pgvector backend only) |
 | `AUTOCHAT_KB_POSTGRES_POOL_SIZE`   | `5`                      | Connection pool size for PostgreSQL               |
 | `AUTOCHAT_KB_EMBEDDING_DIMENSIONS` | `1536`                   | Embedding vector dimensions (must match model)    |
+
+### KB Embedding Sets
+
+| Env Variable                                    | Default | Description                                                                           |
+| ----------------------------------------------- | ------- | ------------------------------------------------------------------------------------- |
+| `AUTOCHAT_KB_EMBEDDING_SETS_ENABLED`            | `false` | Synchronize the embedding sets (one per embedding model) in the background at startup |
+| `AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS`      | `3`     | Passes over a failing chunk per build before it is left failed (set `degraded`)       |
+| `AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL` | `30`    | Seconds between build progress log lines                                              |
+
+> See [RAG Feature](rag-feature#embedding-sets) for the lifecycle, the admin API and the `kb embedding-sets` CLI.
 
 > See [RAG Feature](rag-feature) for storage backend details, Docker Compose setup, and production recommendations.
 

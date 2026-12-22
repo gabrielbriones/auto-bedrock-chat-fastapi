@@ -234,6 +234,18 @@ class InvalidEmbeddingSetTransitionError(EmbeddingSetError):
     pass
 
 
+class EmbeddingSetBusyError(EmbeddingSetError):
+    """Raised when an embedding-set change needs the build lock that a running build holds."""
+
+    pass
+
+
+class EmbeddingSetInUseError(EmbeddingSetError):
+    """Raised when dropping an embedding set that is configured or searchable, without forcing it."""
+
+    pass
+
+
 # ---------------------------------------------------------------------------
 # Conversation store
 # ---------------------------------------------------------------------------

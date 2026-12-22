@@ -104,6 +104,23 @@ def _load_mcp_imports():
 logger = logging.getLogger(__name__)
 
 
+def _log_embedding_sets_result(task: asyncio.Task) -> None:
+    """Surface an unexpected failure of the background embedding-set synchronization (it never stops the app)."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.error("Embedding-set synchronization failed", exc_info=task.exception())
+
+
+async def _cancel_task(task: asyncio.Task | None) -> None:
+    """Cancel ``task`` and wait for it to stop, unless it is missing or already done."""
+    if task is None or task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 # Request/Response models for semantic search endpoint
 class SemanticSearchFilters(BaseModel):
     """Filters for semantic search"""
@@ -391,6 +408,17 @@ class AutoLangChatPlugin:
                     "Failed to initialize KB store at startup; " "deferring to _check_kb_status",
                     exc_info=True,
                 )
+
+        # Embedding sets (one per configured embedding model); synchronized in the background by startup().
+        self._embedding_sets = None
+        self._embedding_sets_task: asyncio.Task | None = None
+        if self._kb_store is not None and self.config.kb_embedding_sets_enabled:
+            from .embeddings.service import EmbeddingSetService
+
+            try:
+                self._embedding_sets = EmbeddingSetService.from_config(self.config, self._kb_store)
+            except Exception:
+                logger.error("Embedding sets disabled: they could not be initialized", exc_info=True)
 
         # Feedback store. Constructed eagerly so the WebSocket
         # handler can be wired immediately; the connection pool / SQLite file
@@ -2102,6 +2130,12 @@ class AutoLangChatPlugin:
                 embedding_model=self.config.kb_embedding_model,
                 synthesizer=kb_synthesizer,
             )
+            if getattr(self, "_embedding_sets", None) is not None:
+                from .admin.admin_embedding_set_routes import register_admin_embedding_set_routes
+
+                register_admin_embedding_set_routes(
+                    self.app, prefix=admin_prefix, service=self._embedding_sets, require_admin=require_admin
+                )
         else:
             logger.info(
                 "Admin KB routes skipped: kb_store is not configured " "(ENABLE_RAG=false or backend init failed)"
@@ -2387,6 +2421,11 @@ class AutoLangChatPlugin:
             from .kb_credibility import run_credibility_decay_loop
 
             self._credibility_decay_task = asyncio.create_task(run_credibility_decay_loop(self._kb_store, self.config))
+
+        # 7b. Synchronize the embedding sets in the background: never blocks startup or chat
+        if self._embedding_sets is not None:
+            self._embedding_sets_task = asyncio.create_task(self._embedding_sets.synchronize())
+            self._embedding_sets_task.add_done_callback(_log_embedding_sets_result)
 
         # 8. Start the MCP Streamable HTTP session manager's task group.
         # ``run()`` is an async context manager that must stay entered for
@@ -2722,6 +2761,7 @@ class AutoLangChatPlugin:
         """Perform the actual shutdown work. Only called once, guarded by ``shutdown()``."""
         try:
             await self._cancel_credibility_decay_task()
+            await self._cancel_embedding_sets_task()
             await self.websocket_handler.shutdown()
             await self.tool_manager.shutdown()
 
@@ -2763,15 +2803,13 @@ class AutoLangChatPlugin:
 
     async def _cancel_credibility_decay_task(self) -> None:
         """Cancel and await the background KB credibility-decay task, if running."""
-        if self._credibility_decay_task is None or self._credibility_decay_task.done():
-            return
-
-        self._credibility_decay_task.cancel()
-        try:
-            await self._credibility_decay_task
-        except asyncio.CancelledError:
-            pass
+        await _cancel_task(self._credibility_decay_task)
         self._credibility_decay_task = None
+
+    async def _cancel_embedding_sets_task(self) -> None:
+        """Stop a running embedding-set build; the next start resumes it."""
+        await _cancel_task(getattr(self, "_embedding_sets_task", None))
+        self._embedding_sets_task = None
 
     def _sync_shutdown(self):
         """Synchronous shutdown handler for atexit"""

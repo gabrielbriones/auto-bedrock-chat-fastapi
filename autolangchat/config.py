@@ -1542,6 +1542,29 @@ class ChatConfig(BaseSettings):
         description="Model ID for generating embeddings",
     )
 
+    kb_embedding_sets_enabled: bool = Field(
+        default=False,
+        alias="AUTOCHAT_KB_EMBEDDING_SETS_ENABLED",
+        description=(
+            "Keep one knowledge-base embedding set per configured embedding model: at startup, migrate the existing "
+            "embeddings, reconcile the sets with the configuration and build the missing ones in the background."
+        ),
+    )
+
+    kb_embedding_build_max_attempts: int = Field(
+        default=3,
+        alias="AUTOCHAT_KB_EMBEDDING_BUILD_MAX_ATTEMPTS",
+        ge=1,
+        description="Passes over a failing chunk per embedding-set build before it is left failed (set degraded).",
+    )
+
+    kb_embedding_build_progress_interval: float = Field(
+        default=30.0,
+        alias="AUTOCHAT_KB_EMBEDDING_BUILD_PROGRESS_INTERVAL",
+        gt=0,
+        description="Seconds between progress log lines of an embedding-set build.",
+    )
+
     kb_chunk_size: int = Field(
         default=512,
         alias="KB_CHUNK_SIZE",
