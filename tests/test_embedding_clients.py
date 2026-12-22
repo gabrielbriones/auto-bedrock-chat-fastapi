@@ -132,44 +132,40 @@ class TestBedrockEmbeddings:
         body = json.loads(client._client.invoke_model.call_args.kwargs["body"])
         assert body == {"texts": ["text"], "input_type": "search_query"}
 
-    async def test_a_bedrock_error_becomes_an_embedding_error(self):
+    @staticmethod
+    def _failing(error: Exception, cause: BaseException | None = None) -> BedrockEmbeddings:
+        """A Titan v1 client whose every request raises ``error`` (chained to ``cause``, as boto3 errors are)."""
+        error.__cause__ = cause
         raw = MagicMock()
-        raw.generate_embedding = AsyncMock(side_effect=BedrockClientError("throttled"))
-        client = BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+        raw.generate_embedding = AsyncMock(side_effect=error)
+        return BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+
+    @staticmethod
+    def _client_error(code: str) -> Exception:
+        from botocore.exceptions import ClientError
+
+        return ClientError({"Error": {"Code": code, "Message": "m"}}, "InvokeModel")
+
+    async def test_a_bedrock_error_becomes_an_embedding_error(self):
         with pytest.raises(EmbeddingError, match="throttled"):
-            await client.embed_query("x")
+            await self._failing(BedrockClientError("throttled")).embed_query("x")
 
     @pytest.mark.parametrize(
         "code, retryable", [("ThrottlingException", True), ("AccessDeniedException", False), (None, True)]
     )
     async def test_only_transient_bedrock_errors_are_retryable(self, code, retryable):
-        from botocore.exceptions import ClientError
-
-        cause = ClientError({"Error": {"Code": code, "Message": "m"}}, "InvokeModel") if code else OSError("reset")
-        error = BedrockClientError("Embedding generation failed")
-        error.__cause__ = cause
-        raw = MagicMock()
-        raw.generate_embedding = AsyncMock(side_effect=error)
-        client = BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+        cause = self._client_error(code) if code else OSError("reset")
         with pytest.raises(EmbeddingError) as info:
-            await client.embed_query("x")
+            await self._failing(BedrockClientError("Embedding generation failed"), cause).embed_query("x")
         assert info.value.retryable is retryable
 
     @pytest.mark.parametrize("code", ["AccessDeniedException", "UnrecognizedClientException", "NoCredentials"])
     async def test_rejected_credentials_are_an_authentication_error(self, code):
-        from botocore.exceptions import ClientError, NoCredentialsError
+        from botocore.exceptions import NoCredentialsError
 
-        error = BedrockClientError("Embedding generation failed")
-        error.__cause__ = (
-            NoCredentialsError()
-            if code == "NoCredentials"
-            else ClientError({"Error": {"Code": code, "Message": "m"}}, "InvokeModel")
-        )
-        raw = MagicMock()
-        raw.generate_embedding = AsyncMock(side_effect=error)
-        client = BedrockEmbeddings(raw, _profile(ref=ModelRef("bedrock", "amazon.titan-embed-text-v1")))
+        cause = NoCredentialsError() if code == "NoCredentials" else self._client_error(code)
         with pytest.raises(EmbeddingAuthenticationError):
-            await client.embed_query("x")
+            await self._failing(BedrockClientError("Embedding generation failed"), cause).embed_query("x")
 
     async def test_a_failed_round_waits_for_its_other_requests(self):
         finished = []

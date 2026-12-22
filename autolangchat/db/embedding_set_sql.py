@@ -185,11 +185,10 @@ class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
         contents: Mapping[str, str] | None,
     ) -> None:
         with self._transaction() as cursor:
-            if contents is not None:
-                unchanged = self._unchanged_chunks(cursor, contents)
-                vectors = {chunk_id: vector for chunk_id, vector in vectors.items() if chunk_id in unchanged}
-                if not vectors:
-                    return
+            kept = self._current_chunks(cursor, list(vectors), contents)
+            if not kept:
+                return
+            vectors = {chunk_id: vectors[chunk_id] for chunk_id in kept}
             self._write_vectors(cursor, embedding_set, vectors)
             cursor.executemany(
                 self._sql(
@@ -206,11 +205,9 @@ class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
         contents: Mapping[str, str] | None,
     ) -> None:
         with self._transaction() as cursor:
-            if contents is not None:
-                unchanged = self._unchanged_chunks(cursor, contents)
-                chunk_ids = [chunk_id for chunk_id in chunk_ids if chunk_id in unchanged]
-                if not chunk_ids:
-                    return
+            chunk_ids = self._current_chunks(cursor, chunk_ids, contents)
+            if not chunk_ids:
+                return
             cursor.executemany(
                 self._sql(
                     """
@@ -225,14 +222,16 @@ class SqlEmbeddingSetStore(BaseEmbeddingSetStore):
                 [(embedding_set.id, chunk_id, ChunkEmbeddingStatus.FAILED.value, error) for chunk_id in chunk_ids],
             )
 
-    def _unchanged_chunks(self, cursor: Any, contents: Mapping[str, str]) -> set[str]:
-        """Ids of the chunks that still exist with the content in ``contents`` (by chunk id)."""
-        chunk_ids = list(contents)
+    def _current_chunks(self, cursor: Any, chunk_ids: Sequence[str], contents: Mapping[str, str] | None) -> list[str]:
+        """``chunk_ids`` less the chunks deleted or edited since ``contents`` (text by chunk id) was read."""
+        if contents is None:
+            return list(chunk_ids)
         placeholders = ", ".join("?" * len(chunk_ids))
         cursor.execute(
-            self._sql(f"SELECT id, content FROM chunks WHERE id IN ({placeholders})" + self.LOCK_ROWS), chunk_ids
+            self._sql(f"SELECT id, content FROM chunks WHERE id IN ({placeholders})" + self.LOCK_ROWS), list(chunk_ids)
         )
-        return {row[0] for row in cursor.fetchall() if row[1] == contents[row[0]]}
+        unchanged = {row[0] for row in cursor.fetchall() if row[1] == contents.get(row[0])}
+        return [chunk_id for chunk_id in chunk_ids if chunk_id in unchanged]
 
     # -- the legacy import's record -------------------------------------------------------------------------------
 

@@ -34,17 +34,6 @@ class LegacyEmbeddingImporter:
         if not self._applies():
             self._store.settle_legacy_import(None)
             return None
-        legacy = self._store.legacy_dimensions()
-        if legacy != self._profile.dimensions:
-            logger.warning(
-                "Not importing the existing %s-dimensional embeddings into the set of '%s' (%d dimensions): they come "
-                "from another model, which the set will re-embed",
-                legacy,
-                self._profile.ref,
-                self._profile.dimensions,
-            )
-            self._store.settle_legacy_import(None)
-            return None
         embedding_set = self._store.get_set(self._profile.ref) or self._store.create_set(self._profile)
         imported = self._store.import_legacy_vectors(embedding_set)
         self._store.enqueue_missing_chunks(embedding_set)
@@ -68,4 +57,16 @@ class LegacyEmbeddingImporter:
             and sets[0].status is EmbeddingSetStatus.BUILDING
             and self._store.progress(sets[0]).embedded == 0
         )
-        return (not sets or interrupted) and self._store.legacy_vector_count() > 0
+        if (sets and not interrupted) or self._store.legacy_vector_count() == 0:
+            return False
+        legacy = self._store.legacy_dimensions()
+        if legacy != self._profile.dimensions:
+            logger.warning(
+                "Not importing the existing %s-dimensional embeddings into the set of '%s' (%d dimensions): they come "
+                "from another model, which the set will re-embed",
+                legacy,
+                self._profile.ref,
+                self._profile.dimensions,
+            )
+            return False
+        return True

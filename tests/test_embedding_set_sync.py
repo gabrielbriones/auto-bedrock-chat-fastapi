@@ -348,31 +348,27 @@ class TestService:
             assert await service.synchronize() is None
         assert kb.embedding_sets.list_sets() == []
 
-    async def test_an_unbuildable_model_fails_its_set_only(self, kb):
+    @pytest.mark.parametrize(
+        "failure, stored_error",
+        [
+            (ConfigurationError("no key"), "no key"),
+            # SDK text may name credentials or profiles: only the error type is kept.
+            (BedrockClientError("Unable to locate credentials in profile secret"), "client (BedrockClientError)"),
+        ],
+    )
+    async def test_a_model_without_a_client_fails_its_set_only(self, kb, failure, stored_error):
         _seed(kb, 1)
 
         def factory(profile):
             if profile.ref == OTHER.ref:
-                raise ConfigurationError("no key")
-            return ScriptedClient(profile)
-
-        service = EmbeddingSetService(kb.embedding_sets, _Configured(SMALL, OTHER), factory, NO_WAIT)
-        built = await service.synchronize()
-        assert {str(s.ref): s.status for s in built} == {"local:small": Status.READY, "local:other": Status.FAILED}
-
-    async def test_a_client_that_cannot_be_created_fails_its_set_without_the_sdk_text(self, kb):
-        _seed(kb, 1)
-
-        def factory(profile):
-            if profile.ref == OTHER.ref:
-                raise BedrockClientError("Unable to locate credentials in profile secret-profile")
+                raise failure
             return ScriptedClient(profile)
 
         service = EmbeddingSetService(kb.embedding_sets, _Configured(SMALL, OTHER), factory, NO_WAIT)
         built = {str(s.ref): s for s in await service.synchronize()}
         assert built["local:small"].status is Status.READY
         assert built["local:other"].status is Status.FAILED
-        assert built["local:other"].error == "Could not create the embeddings client (BedrockClientError)"
+        assert stored_error in built["local:other"].error and "secret" not in built["local:other"].error
 
     async def test_all_ready_needs_every_configured_set_ready(self, kb):
         _seed(kb, 2)

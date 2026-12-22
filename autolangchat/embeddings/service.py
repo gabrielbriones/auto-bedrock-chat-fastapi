@@ -138,12 +138,13 @@ class EmbeddingSetService:
         embedding_set = target.embedding_set
         try:
             client = self._client_factory(target.profile)
-        except ConfigurationError as exc:
-            logger.error("Embedding set '%s' cannot be built: %s", embedding_set.ref, exc)
-            return await run_in_thread(self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, str(exc))
         except Exception as exc:
-            # SDK errors (e.g. credential discovery) may carry sensitive text: keep only the error type.
-            error = f"Could not create the embeddings client ({type(exc).__name__})"
+            # SDK errors (e.g. credential discovery) may carry sensitive text: keep only their type.
+            error = (
+                str(exc)
+                if isinstance(exc, ConfigurationError)
+                else f"Could not create the embeddings client ({type(exc).__name__})"
+            )
             logger.error("Embedding set '%s' cannot be built: %s", embedding_set.ref, error)
             return await run_in_thread(self._store.update_status, embedding_set, EmbeddingSetStatus.FAILED, error)
         self._builder = EmbeddingSetBuilder(self._store, client, self._settings)
