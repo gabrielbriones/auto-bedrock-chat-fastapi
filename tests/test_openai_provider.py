@@ -67,7 +67,7 @@ class TestConstruction:
         )
         assert isinstance(registry.get("local"), OpenAIProvider)
         assert registry.get("oai").type == "openai"
-        assert registry.get("local").supports_embeddings is False
+        assert registry.get("local").supports_embeddings is True
 
     def test_openai_defaults_its_base_url(self):
         provider = _provider(type="openai", base_url=None, organization="org-1")
@@ -270,8 +270,8 @@ class TestCatalog:
     def test_no_inference_profile_retry(self):
         assert _provider().retry_ref_for_error(ModelRef("local", "llama"), Exception("anything")) is None
 
-    def test_embeddings_are_not_supported(self):
-        with pytest.raises(ConfigurationError, match="does not support embeddings"):
+    def test_embeddings_need_an_embedding_profile(self):
+        with pytest.raises(ConfigurationError, match="has no embedding profile.*embedding_models"):
             _provider().build_embeddings(ModelRef("local", "llama"))
 
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 import time
 from typing import Any, List
 
@@ -26,6 +27,12 @@ from ..exceptions import BedrockClientError
 from ..model_capabilities import DEFAULT_AWS_REGION
 
 logger = logging.getLogger(__name__)
+
+# Model families whose request and response formats ``generate_embedding`` implements.
+SUPPORTED_MODEL_PREFIXES = ("amazon.titan-embed", "cohere.embed")
+
+# Minimum spacing between requests, in seconds.
+MIN_REQUEST_INTERVAL = 0.1
 
 
 class BedrockEmbeddingClient:
@@ -47,9 +54,17 @@ class BedrockEmbeddingClient:
         self._credentials = credentials
         self.region = region or DEFAULT_AWS_REGION
         self._client = None
+        self._client_lock = threading.Lock()
         self._last_request_time: float = 0
 
-        self._initialize_client()
+    def _runtime_client(self) -> Any:
+        """The boto3 client, created at the first request: its credential discovery may block, so it runs on the
+        request's worker thread rather than wherever this object is built."""
+        if self._client is None:
+            with self._client_lock:
+                if self._client is None:
+                    self._initialize_client()
+        return self._client
 
     def _initialize_client(self) -> None:
         """Initialise the boto3 bedrock-runtime client."""
@@ -73,23 +88,34 @@ class BedrockEmbeddingClient:
 
     async def _handle_rate_limiting(self) -> None:
         """Simple rate limiter — 100 ms minimum between requests."""
-        current_time = time.time()
-        elapsed = current_time - self._last_request_time
-        min_interval = 0.1
-        if elapsed < min_interval:
-            await asyncio.sleep(min_interval - elapsed)
-        self._last_request_time = time.time()
+        now = time.time()
+        # Reserve the slot before sleeping so concurrent callers queue up instead of waking together.
+        slot = max(now, self._last_request_time + MIN_REQUEST_INTERVAL)
+        self._last_request_time = slot
+        if slot > now:
+            await asyncio.sleep(slot - now)
+
+    def _invoke(self, model_id: str, body: str) -> dict:
+        response = self._runtime_client().invoke_model(
+            modelId=model_id, body=body, contentType="application/json", accept="application/json"
+        )
+        return json.loads(response["body"].read())
 
     async def generate_embedding(
         self,
         text: str,
         model_id: str = "amazon.titan-embed-text-v1",
+        *,
+        dimensions: int | None = None,
+        input_type: str = "search_document",
     ) -> List[float]:
         """Generate an embedding vector for a single text.
 
         Args:
             text: Input text to embed.
             model_id: Bedrock embedding model identifier.
+            dimensions: Output width to request (Titan Text Embeddings v2 only; ignored by other models).
+            input_type: Cohere's ``input_type`` (``search_document`` or ``search_query``).
 
         Returns:
             Embedding as a list of floats.
@@ -98,22 +124,19 @@ class BedrockEmbeddingClient:
             BedrockClientError: If the API call fails or returns no embedding.
         """
         try:
-            if model_id.startswith("amazon.titan-embed"):
+            if model_id.startswith("amazon.titan-embed-text-v2") and dimensions:
+                body = json.dumps({"inputText": text, "dimensions": dimensions})
+            elif model_id.startswith("amazon.titan-embed"):
                 body = json.dumps({"inputText": text})
             elif model_id.startswith("cohere.embed"):
-                body = json.dumps({"texts": [text], "input_type": "search_document"})
+                body = json.dumps({"texts": [text], "input_type": input_type})
             else:
                 raise BedrockClientError(f"Unsupported embedding model: {model_id}")
 
             await self._handle_rate_limiting()
 
-            response = self._client.invoke_model(
-                modelId=model_id,
-                body=body,
-                contentType="application/json",
-                accept="application/json",
-            )
-            response_body = json.loads(response["body"].read())
+            # boto3 (the request and its streaming body) is blocking: keep it off the event loop.
+            response_body = await asyncio.to_thread(self._invoke, model_id, body)
 
             if model_id.startswith("amazon.titan-embed"):
                 embedding = response_body.get("embedding")

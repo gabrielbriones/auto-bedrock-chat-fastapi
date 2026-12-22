@@ -11,11 +11,13 @@ from .base import (
     PROVIDER_ID_PATTERN,
     BaseModelProvider,
     ChatModelParams,
+    EmbeddingModelProfile,
     ModelCapabilities,
     ModelProfile,
     ModelProvider,
     ModelRef,
     ProviderConfig,
+    require_embedding_profile,
 )
 from .loader import get_configured_providers
 
@@ -316,16 +318,22 @@ class ProviderRegistry:
         provider, ref = self.provider_for(model)
         return provider.build_embeddings(ref)
 
-    def require_embeddings(self, model: ModelLike) -> ModelRef:
-        """``model`` as a :class:`ModelRef`, or a :class:`ConfigurationError` when its provider can't serve embeddings."""
+    def embedding_profile(self, model: ModelLike) -> EmbeddingModelProfile | None:
+        """The embedding profile of ``model`` from its own provider; ``None`` when it can't embed with it."""
         provider, ref = self.provider_for(model)
-        if not provider.supports_embeddings:
-            raise ConfigurationError(
-                f"KB_EMBEDDING_MODEL '{model}' resolves to provider '{provider.id}' (type '{provider.type}'), "
-                "which has no embeddings support. Embeddings are Bedrock-only for now: set KB_EMBEDDING_MODEL to "
-                "'<bedrock provider id>:<model id>' (a bare id belongs to the default provider)."
-            )
-        return ref
+        return provider.embedding_profile(ref)
+
+    def list_embedding_models(self) -> list[EmbeddingModelProfile]:
+        """The embedding models of every provider."""
+        return [profile for provider in self._providers.values() for profile in provider.list_embedding_models()]
+
+    def require_embeddings(self, model: ModelLike) -> ModelRef:
+        """``model`` as a :class:`ModelRef`, or a :class:`ConfigurationError` when its provider can't embed with it."""
+        return self.require_embedding_profile(model).ref
+
+    def require_embedding_profile(self, model: ModelLike) -> EmbeddingModelProfile:
+        """The embedding profile of ``model``, or a :class:`ConfigurationError` when its provider can't embed with it."""
+        return require_embedding_profile(*self.provider_for(model))
 
     async def health(self, model: ModelLike) -> None:
         provider, ref = self.provider_for(model)

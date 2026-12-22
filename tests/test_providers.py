@@ -338,33 +338,33 @@ class TestBedrockProvider:
         assert "temperature" not in mock_cls.call_args.kwargs
         llm.ainvoke.assert_awaited_once()
 
-    async def test_embeddings_client_binds_resolved_model_and_strips_provider_prefix(self):
+    async def test_embeddings_client_is_bound_to_its_model_and_strips_provider_prefix(self):
         config = _config()
         raw_client = MagicMock()
-        raw_client.generate_embedding = AsyncMock(return_value=[0.1, 0.2])
-        raw_client.generate_embeddings_batch = AsyncMock(return_value=[[0.1, 0.2]])
+        raw_client.generate_embedding = AsyncMock(return_value=[0.1] * 1024)
 
         with patch("autolangchat.rag.bedrock_embeddings.BedrockEmbeddingClient", return_value=raw_client) as mock_cls:
             client = get_provider_registry(config).build_embeddings("cohere.embed-english-v3")
 
         mock_cls.assert_called_once_with(config, "us-east-1")
         assert client.model_id == "cohere.embed-english-v3"
+        assert client.dimensions == 1024
 
         await client.generate_embedding("hello")
-        raw_client.generate_embedding.assert_awaited_with("hello", "cohere.embed-english-v3")
+        raw_client.generate_embedding.assert_awaited_with(
+            "hello", "cohere.embed-english-v3", dimensions=None, input_type="search_query"
+        )
 
-        await client.generate_embeddings_batch(["a", "b"])
-        raw_client.generate_embeddings_batch.assert_awaited_with(["a", "b"], "cohere.embed-english-v3", batch_size=25)
+        assert await client.generate_embeddings_batch(["a", "b"], batch_size=10) == [[0.1] * 1024] * 2
+        raw_client.generate_embedding.assert_awaited_with(
+            "b", "cohere.embed-english-v3", dimensions=None, input_type="search_document"
+        )
 
-        await client.generate_embedding("hello", model_id="bedrock:amazon.titan-embed-text-v2:0")
-        raw_client.generate_embedding.assert_awaited_with("hello", "amazon.titan-embed-text-v2:0")
+        await client.generate_embedding("hello", model_id="bedrock:cohere.embed-english-v3")
+        await client.generate_embedding("hello", model_id="cohere.embed-english-v3")
 
-        await client.generate_embeddings_batch(["a"], model_id="bedrock:amazon.titan-embed-text-v2:0", batch_size=10)
-        raw_client.generate_embeddings_batch.assert_awaited_with(["a"], "amazon.titan-embed-text-v2:0", batch_size=10)
-
-        await client.generate_embedding("hello", model_id="amazon.titan-embed-text-v2:0")
-        raw_client.generate_embedding.assert_awaited_with("hello", "amazon.titan-embed-text-v2:0")
-
+        with pytest.raises(ConfigurationError, match="cannot embed with 'bedrock:amazon.titan-embed-text-v2:0'"):
+            await client.generate_embedding("hello", model_id="bedrock:amazon.titan-embed-text-v2:0")
         with pytest.raises(ConfigurationError, match="other"):
             await client.generate_embedding("hello", model_id=ModelRef("other", "m1"))
 

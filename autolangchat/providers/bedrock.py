@@ -15,12 +15,14 @@ error and returns a region-prefixed id derived from the settings.
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 from typing import Any
 
 from .. import model_capabilities
 from ..config import DEFAULT_MODEL_REGION, MODEL_ID_REGION_PREFIXES, resolve_model_region, split_model_id
+from ..embeddings.client import EmbeddingClient, EmbeddingPurpose
 from ..exceptions import ConfigurationError
 from ..model_capabilities import (
     build_bedrock_kwargs,
@@ -34,11 +36,13 @@ from ..model_capabilities import (
 from .base import (
     BaseModelProvider,
     ChatModelParams,
+    EmbeddingModelProfile,
     ModelCapabilities,
     ModelProfile,
     ModelRef,
     ProviderConfig,
     bind_tools,
+    require_embedding_profile,
 )
 from .credentials import resolve_credential
 
@@ -106,54 +110,65 @@ def retry_model_id_with_inference_profile(
     return f"{prefix}.{model_id}"
 
 
-class _BedrockEmbeddingsAdapter:
-    """Binds a resolved :class:`ModelRef` to :class:`BedrockEmbeddingClient`.
+class BedrockEmbeddings(EmbeddingClient):
+    """Bedrock embeddings through :class:`~autolangchat.rag.bedrock_embeddings.BedrockEmbeddingClient`.
 
-    Uses ``ref.model_id`` as the default when callers omit ``model_id`` and
-    strips this provider's prefix from provider-qualified per-call ids
-    (e.g. ``bedrock:amazon.titan-embed-text-v2:0``) before calling Bedrock.
+    Bedrock embeds one text per ``InvokeModel`` request, so a batch is one concurrent round of requests.
     """
 
-    def __init__(self, client: Any, ref: ModelRef):
+    _COHERE_INPUT_TYPES = {EmbeddingPurpose.QUERY: "search_query", EmbeddingPurpose.DOCUMENT: "search_document"}
+    # Bedrock error codes worth retrying; any other ``ClientError`` (access denied, validation) is final.
+    _TRANSIENT_ERROR_CODES = frozenset(
+        {
+            "ThrottlingException",
+            "ServiceUnavailableException",
+            "InternalServerException",
+            "ModelNotReadyException",
+            "ModelTimeoutException",
+        }
+    )
+
+    # Codes and botocore errors that reject the credentials or model access rather than one input.
+    _AUTHENTICATION_ERROR_CODES = frozenset(
+        {"AccessDeniedException", "UnrecognizedClientException", "ExpiredTokenException", "InvalidSignatureException"}
+    )
+
+    def __init__(self, client: Any, profile: EmbeddingModelProfile):
+        super().__init__(profile)
         self._client = client
-        self._ref = ref
 
-    @property
-    def model_id(self) -> str:
-        return self._ref.model_id
+    @staticmethod
+    def _error_code(exc: BaseException) -> str | None:
+        response = getattr(exc.__cause__ or exc, "response", None)
+        return response.get("Error", {}).get("Code") if isinstance(response, dict) else None
 
-    def _resolve_model_id(self, model_id: str | ModelRef | None) -> str:
-        if model_id is None or (isinstance(model_id, str) and not model_id.strip()):
-            return self._ref.model_id
-        resolved = ModelRef.parse(
-            model_id,
-            default_provider_id=self._ref.provider_id,
-            provider_ids={self._ref.provider_id},
-        )
-        if resolved.provider_id != self._ref.provider_id:
-            raise ConfigurationError(
-                f"Embeddings client for provider '{self._ref.provider_id}' "
-                f"cannot invoke model on provider '{resolved.provider_id}'"
-            )
-        return resolved.model_id
+    def _is_retryable(self, exc: BaseException) -> bool:
+        code = self._error_code(exc)
+        return code is None or code in self._TRANSIENT_ERROR_CODES
 
-    async def generate_embedding(self, text: str, model_id: str | ModelRef | None = None) -> list[float]:
-        return await self._client.generate_embedding(text, self._resolve_model_id(model_id))
+    def _is_authentication_error(self, exc: BaseException) -> bool:
+        from botocore.exceptions import NoCredentialsError
 
-    async def generate_embeddings_batch(
-        self,
-        texts: list[str],
-        model_id: str | ModelRef | None = None,
-        batch_size: int = 25,
-    ) -> list[list[float]]:
-        return await self._client.generate_embeddings_batch(
-            texts,
-            self._resolve_model_id(model_id),
-            batch_size=batch_size,
+        return isinstance(exc.__cause__ or exc, NoCredentialsError) or (
+            self._error_code(exc) in self._AUTHENTICATION_ERROR_CODES
         )
 
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._client, name)
+    async def _embed(self, texts: list[str], purpose: EmbeddingPurpose) -> list[list[float]]:
+        dimensions = self.dimensions if self.profile.request_dimensions else None
+        # Let every request of the round settle first, so a retry never overlaps requests still in flight.
+        results = await asyncio.gather(
+            *(
+                self._client.generate_embedding(
+                    text, self.model_id, dimensions=dimensions, input_type=self._COHERE_INPUT_TYPES[purpose]
+                )
+                for text in texts
+            ),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        return list(results)
 
 
 class BedrockProvider(BaseModelProvider):
@@ -214,11 +229,17 @@ class BedrockProvider(BaseModelProvider):
         llm = ChatBedrockConverse(**kwargs)
         return bind_tools(llm, ref.model_id, tools, self.capabilities(ref).tool_calling, logger)
 
-    def build_embeddings(self, ref: ModelRef) -> Any:
-        from ..rag.bedrock_embeddings import BedrockEmbeddingClient
+    def build_embeddings(self, ref: ModelRef) -> EmbeddingClient:
+        from ..rag.bedrock_embeddings import SUPPORTED_MODEL_PREFIXES, BedrockEmbeddingClient
 
+        profile = require_embedding_profile(self, ref)
+        if not ref.model_id.startswith(SUPPORTED_MODEL_PREFIXES):
+            raise ConfigurationError(
+                f"Bedrock embedding model '{ref.model_id}' is not supported: only the "
+                f"{' and '.join(SUPPORTED_MODEL_PREFIXES)} families are"
+            )
         extra = (self._aws,) if self._aws is not None else ()
-        return _BedrockEmbeddingsAdapter(BedrockEmbeddingClient(self._settings, self._region, *extra), ref)
+        return BedrockEmbeddings(BedrockEmbeddingClient(self._settings, self._region, *extra), profile)
 
     def list_models(self) -> list[ModelProfile]:
         return [self._profile(ModelRef(self.id, model_id)) for model_id in sorted(model_capabilities._PROFILES)]

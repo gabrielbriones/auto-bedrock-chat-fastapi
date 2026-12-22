@@ -13,7 +13,7 @@ uses :class:`ModelRef` to normalize model ids during validation.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
@@ -52,6 +52,9 @@ OPENAI_CONTEXT_OVERFLOW_PHRASES = (
     "exceeded max context length",
     "longer than the model's context length",
 )
+
+# Conservative characters per token used to clip embedding inputs to a model's ``max_input_tokens``.
+EMBEDDING_CHARS_PER_TOKEN = 3
 
 
 @dataclass(frozen=True)
@@ -188,6 +191,58 @@ class ModelProfile:
 
 
 @dataclass(frozen=True)
+class EmbeddingModelProfile:
+    """Provider-neutral description of one embedding model: the settings its knowledge-base embedding set uses.
+
+    Vectors are only comparable with vectors of the same model, so every embedding set is built from one profile.
+    ``dimensions`` is the width of every vector; ``request_dimensions`` sends it with each request, for models whose
+    output width is configurable (Titan Text Embeddings v2, OpenAI ``text-embedding-3-*``). ``batch_size`` caps the
+    texts sent per request and ``max_input_tokens`` the length of each text (longer texts are clipped).
+    ``query_prefix`` / ``document_prefix`` are prepended for models trained with them (E5, BGE, nomic-embed).
+    ``max_batches_per_minute`` throttles embedding-set builds (``None``: no limit); queries are never throttled.
+    """
+
+    ref: ModelRef
+    dimensions: int
+    name: str = ""
+    batch_size: int = 16
+    max_input_tokens: int | None = None
+    query_prefix: str = ""
+    document_prefix: str = ""
+    request_dimensions: bool = False
+    max_batches_per_minute: int | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name:
+            object.__setattr__(self, "name", self.ref.model_id)
+        for name in ("dimensions", "batch_size"):
+            if not _is_positive_number(getattr(self, name), int):
+                raise ValueError(f"{name} must be a positive integer, got {getattr(self, name)!r}")
+        for name in ("max_input_tokens", "max_batches_per_minute"):
+            value = getattr(self, name)
+            if value is not None and not _is_positive_number(value, int):
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+
+    def prepare_query(self, text: str) -> str:
+        """``text`` as the model expects a search query."""
+        return self._clip(self.query_prefix + text)
+
+    def prepare_document(self, text: str) -> str:
+        """``text`` as the model expects a document (a knowledge-base chunk)."""
+        return self._clip(self.document_prefix + text)
+
+    def batches(self, texts: Sequence[str]) -> Iterator[list[str]]:
+        """``texts`` in request-sized batches, in order."""
+        for start in range(0, len(texts), self.batch_size):
+            yield list(texts[start : start + self.batch_size])
+
+    def _clip(self, text: str) -> str:
+        if self.max_input_tokens is None:
+            return text
+        return text[: self.max_input_tokens * EMBEDDING_CHARS_PER_TOKEN]
+
+
+@dataclass(frozen=True)
 class ChatModelParams:
     """Per-call generation parameters. ``None`` omits the parameter from the request."""
 
@@ -269,6 +324,9 @@ class ProviderConfig:
     # Profile fields each declared model's entry set (by model id); a declared model that is also in the provider's
     # packaged catalog overrides only those fields.
     model_fields: Mapping[str, frozenset[str]] = field(default_factory=dict, repr=False, compare=False)
+    # Declared embedding models (``embedding_models:`` of the entry), already merged with the packaged profile of the
+    # same id; they add to and override the provider's packaged embedding catalog.
+    embedding_models: tuple[EmbeddingModelProfile, ...] = ()
     # Plain extra headers; a header whose value is ``env:<VAR>`` goes to ``secret_headers`` once resolved.
     headers: Mapping[str, str] = field(default_factory=dict, repr=False)
     secret_headers: Mapping[str, SecretStr] = field(default_factory=dict, repr=False, compare=False)
@@ -314,7 +372,13 @@ class ModelProvider(Protocol):
         """A LangChain chat model (``ainvoke``/``astream``), bound to ``tools`` when the model supports them."""
 
     def build_embeddings(self, ref: ModelRef) -> Any:
-        """An embeddings client exposing ``generate_embedding``/``generate_embeddings_batch`` for ``ref``."""
+        """An :class:`~autolangchat.embeddings.EmbeddingClient` for ``ref``, configured by its embedding profile."""
+
+    def list_embedding_models(self) -> list[EmbeddingModelProfile]:
+        """The embedding models this provider has a profile for: packaged ones plus the entry's declared ones."""
+
+    def embedding_profile(self, ref: ModelRef) -> EmbeddingModelProfile | None:
+        """The embedding profile of ``ref``, or ``None`` when this provider has none."""
 
     def list_models(self) -> list[ModelProfile]:
         """The static model catalog of this provider."""
@@ -353,6 +417,24 @@ class ModelProvider(Protocol):
         """``exc`` as text that is safe to show or log (no credentials)."""
 
 
+def require_embedding_profile(provider: ModelProvider, ref: ModelRef) -> EmbeddingModelProfile:
+    """The embedding profile of ``ref`` on ``provider``; a :class:`ConfigurationError` when it can't embed with it."""
+    if not provider.supports_embeddings:
+        raise ConfigurationError(
+            f"Embedding model '{ref.model_id}' resolves to provider '{provider.id}' (type '{provider.type}'), "
+            "which has no embeddings support. Use '<provider id>:<model id>' of a provider that has "
+            "(a bare id belongs to the default provider)."
+        )
+    profile = provider.embedding_profile(ref)
+    if profile is None:
+        raise ConfigurationError(
+            f"Embedding model '{ref.model_id}' has no embedding profile on provider '{provider.id}': declare it under "
+            "that provider's embedding_models with its dimensions (a bare id belongs to the default provider). "
+            "See docs/wiki/configuration.md (LLM providers)."
+        )
+    return profile
+
+
 class BaseModelProvider:
     """Defaults shared by adapters; subclasses implement the model-specific methods."""
 
@@ -364,6 +446,7 @@ class BaseModelProvider:
     def __init__(self, config: ProviderConfig):
         self.id = config.id
         self.label = config.label or config.id
+        self._declared_embedding_models = config.embedding_models
 
     @property
     def catalog_label(self) -> str:
@@ -401,6 +484,18 @@ class BaseModelProvider:
 
     def build_embeddings(self, ref: ModelRef) -> Any:
         raise ConfigurationError(f"Provider '{self.id}' (type '{self.type}') does not support embeddings")
+
+    def list_embedding_models(self) -> list[EmbeddingModelProfile]:
+        if not self.supports_embeddings:
+            return []
+        from .embedding_profiles import packaged_embedding_profiles  # deferred: it imports this module
+
+        catalog = {profile.ref.model_id: profile for profile in packaged_embedding_profiles(self.type, self.id)}
+        catalog.update((profile.ref.model_id, profile) for profile in self._declared_embedding_models)
+        return sorted(catalog.values(), key=lambda profile: profile.ref.model_id)
+
+    def embedding_profile(self, ref: ModelRef) -> EmbeddingModelProfile | None:
+        return next((profile for profile in self.list_embedding_models() if profile.ref.model_id == ref.model_id), None)
 
     async def discover_models(self) -> set[str] | None:
         return None
